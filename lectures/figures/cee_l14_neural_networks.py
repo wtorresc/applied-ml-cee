@@ -1187,7 +1187,8 @@ def compare(fits: Fits, data: Data, lines: dict, out_dir: Path) -> dict[str, obj
         out_dir: Figure directory.
 
     Returns:
-        Unrounded errors by model, budget and design (the slides round each value once), counts of designs where one model beats the other, and the split.
+        Unrounded errors by model, budget and design (the slides round each value once),
+        counts of designs where one model beats the other, and the split.
     """
     models = ("gp", "networks", "one_network")
     table: dict[str, dict[int, dict]] = {k: {} for k in models}
