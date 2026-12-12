@@ -1,8 +1,8 @@
 """List every number in a deck that no value in its numbers.json renders to.
 
-Every number on a slide comes from the figure script's ``numbers.json``. The decks
-used to be filled from templates with «key» markers; now the decks are their own
-source, so this tool checks the link the templates used to carry. A number counts as found when
+The figure script records computed results in ``numbers.json``. Worked examples, external
+statistics and numbers recalled from other lectures may have a separate source.
+A number counts as found when
 some leaf of numbers.json, formatted the way slides format numbers (fixed decimals, a share as a
 percentage or a value already in percent, thousands separators, scientific), gives the same
 text.

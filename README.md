@@ -13,10 +13,11 @@ The course design, with its learning goals, schedule, homework, and grading, is 
 | Path | Contents |
 |---|---|
 | `lectures/build/` | The 28 finished decks, as PDF and PowerPoint. |
-| `lectures/` | Deck sources in Markdown, one figure script per lecture, diagrams, and the build tools. Every number on a slide comes from a figure script. |
+| `lectures/` | Deck sources in Markdown, one figure script per lecture, diagrams, and the build tools. Computed results are recorded in each lecture's `numbers.json`. |
 | `notebooks/` | One notebook per lecture, written in marimo (reactive `.py` files). `00_index.md` maps the concepts across lectures. |
 | `ipynb/` | The same notebooks exported to Jupyter. |
 | `scripts/` | One `fetch_*.sh` per dataset. Each states its source and licence and checks what it downloads. |
+| `tests/` | Small regression tests for data preparation, methods, scores and exports. |
 | `pixi.toml`, `pixi.lock` | The pinned environment the numbers were made with. |
 
 Datasets are not stored in this repository. Each fetch script downloads its data from the original
@@ -100,6 +101,31 @@ pixi run -e aml-env python notebooks/cee_l02_nearest_neighbors.py
 
 The Jupyter exports in `ipynb/` open in any Jupyter environment. The environment file targets Linux
 with an NVIDIA GPU. The notebooks choose the device at run time and also run on a CPU.
+
+## Checking a change
+
+Run these commands from the repository root. The regression tests use small fixtures and
+the installed packages. They need no downloads or model checkpoints.
+
+```bash
+pixi run -e aml-env test
+pixi run -e aml-env python -m marimo check notebooks/*.py
+pixi run -e aml-env python lectures/tools/check_estimators.py lectures/figures/*.py notebooks/*.py
+pixi exec --spec ruff ruff check .
+pixi exec --spec ruff ruff format --check .
+pixi exec --spec shellcheck shellcheck scripts/*.sh
+```
+
+Edit notebooks in `notebooks/` and run `pixi run -e aml-env export-ipynb` to refresh Jupyter.
+Keep the `fetch_*.sh` commands as the entry points for downloads. Their Python derivations
+live in `scripts/derive_*.py`.
+
+After a change to a dataset or shared helper, rerun each affected figure script. For example,
+after fetching the river data with `bash scripts/fetch_usgs.sh`, run
+`make -C lectures verify-cee_l11_conformal_shift`. This writes a separate run to
+`lectures/build/verify/` and compares it with the published results. Investigate changed
+values before updating slide text, the corresponding notebook and the published files.
+See the [methodology and code review](REVIEW.md) for the checks performed and remaining issues.
 
 ## Credits
 
