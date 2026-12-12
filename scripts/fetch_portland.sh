@@ -61,38 +61,6 @@ done
 
 # Derived: 5-minute station records in local (Pacific) time. Readings with a missing volume or
 # occupancy are left out; speed is the volume-weighted mean of the lanes' 20-second speeds.
-pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I - "$raw" \
-  "$derived/portland_i205_5min.csv" <<'PY'
-import sys
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
-
-raw, out = Path(sys.argv[1]), Path(sys.argv[2])
-station = {1953: 1143, 1954: 1143, 1955: 1143, 1393: 1051, 1394: 1051, 1395: 1051}
-frames = []
-for det, st in station.items():
-    d = pd.read_csv(raw / f"detector_{det}.csv")
-    assert (d["detectorid"] == det).all()
-    d["station"] = st
-    frames.append(d)
-d = pd.concat(frames, ignore_index=True)
-d["time"] = (pd.to_datetime(d["starttime"], utc=True).dt.tz_convert("America/Los_Angeles")
-             .dt.tz_localize(None))
-d = d.dropna(subset=["volume", "occupancy"])
-d["slot"] = d["time"].dt.floor("5min")
-d["vs"] = d["volume"] * d["speed"]
-d["vs_n"] = d["volume"].where(d["speed"].notna(), 0)
-g = d.groupby(["station", "slot"])
-agg = pd.DataFrame({
-    "volume": g["volume"].sum(),
-    "occupancy": g["occupancy"].mean(),
-    "speed": g["vs"].sum() / g["vs_n"].sum().replace(0, np.nan),
-    "readings": g["volume"].size(),
-}).reset_index().rename(columns={"slot": "time"})
-part = out.with_name(out.name + ".part")  # written beside, then renamed: never truncated
-agg.to_csv(part, index=False, float_format="%.3f")
-part.replace(out)
-print(f"{out}: {len(agg)} station records, {agg['time'].min()} to {agg['time'].max()}")
-PY
+pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I \
+  "$root/scripts/derive_portland.py" "$raw" \
+  "$derived/portland_i205_5min.csv"

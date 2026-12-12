@@ -46,24 +46,5 @@ for entry in "${files[@]}"; do
 done
 
 # Derived: reshape the hourly table to (building, day, hour). Pure reshaping; no filtering.
-pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I - "$raw" "$derived" <<'EOF'
-import sys
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
-
-raw, derived = Path(sys.argv[1]), Path(sys.argv[2])
-df = pd.read_csv(raw / "electricity_cleaned.csv", index_col="timestamp", parse_dates=True)
-hours = pd.date_range("2016-01-01", "2017-12-31 23:00", freq="h")
-assert df.index.equals(hours), "expected every hour of 2016-2017, in order"
-kwh = df.to_numpy(np.float32).T.reshape(df.shape[1], len(hours) // 24, 24)
-assert kwh.shape == (df.shape[1], 731, 24), kwh.shape
-dates = hours[::24].strftime("%Y-%m-%d").to_numpy()
-out = derived / "bdg2_daily_electricity.npz"
-part = out.with_name(out.name + ".part")  # written beside, then renamed: never truncated
-with part.open("wb") as fh:  # a file object: savez would add .npz to a path
-    np.savez_compressed(fh, kwh=kwh, building_id=df.columns.to_numpy(str), date=dates.astype(str))
-part.replace(out)
-print(f"wrote {out}: {kwh.shape[0]} buildings x {kwh.shape[1]} days x 24 hours")
-EOF
+pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I \
+  "$root/scripts/derive_bdg2.py" "$raw" "$derived"

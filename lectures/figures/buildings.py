@@ -58,10 +58,11 @@ def load_bdg2(
     Raises:
         FileNotFoundError: If the data are missing (run ``bash scripts/fetch_bdg2.sh``).
     """
-    d = np.load(require(npz, "fetch_bdg2.sh"))
-    kwh, names = d["kwh"], d["building_id"]
-    dates = pd.DatetimeIndex(pd.to_datetime(d["date"]))
-    assert kwh.shape == (len(names), len(dates), 24), kwh.shape
+    with np.load(require(npz, "fetch_bdg2.sh")) as data:
+        kwh, names = data["kwh"], data["building_id"]
+        dates = pd.DatetimeIndex(pd.to_datetime(data["date"]))
+    if kwh.shape != (len(names), len(dates), 24):
+        raise ValueError(f"unexpected building and day dimensions: {kwh.shape}")
     meta = pd.read_csv(require(meta_csv, "fetch_bdg2.sh")).set_index("building_id").loc[names]
     return kwh, names, dates, meta
 

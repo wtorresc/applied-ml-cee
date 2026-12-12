@@ -38,24 +38,6 @@ for start in $(seq 1900 10 2020); do
   chmod a-w "$out"
 done
 
-pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I - "$raw" \
-  "$derived/usgs_05572000_daily.csv" <<'PY'
-import sys
-from pathlib import Path
-
-import pandas as pd
-
-raw, out = Path(sys.argv[1]), Path(sys.argv[2])
-frames = [pd.read_csv(p) for p in sorted(raw.glob("daily_*.csv"))]
-d = pd.concat([f for f in frames if len(f)], ignore_index=True)
-assert (d["unit_of_measure"] == "ft^3/s").all(), d["unit_of_measure"].unique()
-assert (d["monitoring_location_id"] == "USGS-05572000").all()
-d["date"] = pd.to_datetime(d["time"])
-d = d.sort_values("date").drop_duplicates("date")
-d = d[d["date"] <= "2025-12-31"]
-d["discharge_m3s"] = d["value"] * 0.3048 ** 3
-part = out.with_name(out.name + ".part")  # written beside, then renamed: never truncated
-d[["date", "discharge_m3s", "approval_status"]].to_csv(part, index=False, float_format="%.4f")
-part.replace(out)
-print(f"{out}: {len(d)} days, {d['date'].min().date()} to {d['date'].max().date()}")
-PY
+pixi run --manifest-path "$root/pixi.toml" -e aml-env python -I \
+  "$root/scripts/derive_usgs.py" "$raw" \
+  "$derived/usgs_05572000_daily.csv"
