@@ -61,7 +61,7 @@ from torch import nn
 import aml_style
 import craslab
 import title_art
-from common import parse_out_dir, seed_all, write_numbers
+from common import parse_out_dir, seed_all, write_run_numbers
 
 SEED = 22
 VOXEL = 0.03  # m: one point per voxel for labelling
@@ -1426,8 +1426,7 @@ def main() -> None:
     log(f"registration in {time.perf_counter() - t0:.0f} s")
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_2", "iou", "basin", "deviation"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     log(f"done in {time.perf_counter() - t0:.0f} s")
 
 

@@ -115,11 +115,8 @@ $(BUILD)/fig/cee_l25_agents/.stamp: $(LTOWN)
 $(BUILD)/fig/cee_l26_reinforcement_learning/.stamp: $(NBI)
 $(BUILD)/fig/cee_l27_fairness/.stamp: $(NBI) figures/cee_l06_linear_classifiers.py \
   $(DATA)/raw/svi/SVI_2022_Illinois_county.csv
-# L28's GPU ledger reads each GPU lecture's recorded run time (and the file's time) from its
-# numbers.json, so a rerun of any of them makes L28 stale. The files have no rule of their own
-# (build those lectures first; in a parallel make, build L28 last), and only those that exist are
-# prerequisites: while one is being rebuilt (its directory removed), the other decks and L28's
-# deck still build, and a rerun of L28 itself stops with its script's FileNotFoundError.
+# The ledger consumes recorded run times. A standalone L28 build can use the
+# published numbers without retraining models. Full builds wait for the producers.
 GPU_NUMBERS := $(foreach s,cee_l16_segmentation cee_l17_transformers cee_l18_vision_foundation \
   cee_l19_language_models cee_l20_time_series cee_l21_graph_networks cee_l22_point_clouds \
   cee_l25_agents,$(BUILD)/fig/$(s)/numbers.json)
@@ -128,6 +125,10 @@ $(BUILD)/fig/cee_l28_ai_infrastructure/.stamp: \
   $(addprefix $(DATA)/raw/grid/,EIA930_BALANCE_2024_Jan_Jun.csv EIA930_BALANCE_2024_Jul_Dec.csv) \
   $(addprefix $(DATA)/derived/gpu_power/,rtx3090ti_2026-11-20.csv rtx3090ti_2026-11-20.json) \
   $(wildcard $(GPU_NUMBERS))
+ifneq ($(filter all,$(or $(MAKECMDGOALS),all)),)
+$(BUILD)/fig/cee_l28_ai_infrastructure/.stamp: $(GPU_NUMBERS:%/numbers.json=%/.stamp)
+endif
+
 # Rerun a figure script into build/verify/<stem>/ and diff its numbers.json against the
 # one the deck was written from (tools/diff_numbers.py: numbers equal within 1e-12 and of one type,
 # the timing keys it lists ignored; exit 1 on any difference). build/fig/<stem>/ and its stamp are

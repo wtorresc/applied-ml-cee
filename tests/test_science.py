@@ -1,8 +1,13 @@
 """Small numerical and experimental checks that need no course datasets."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import cee_l11_conformal_shift as river
+import cee_l28_ai_infrastructure as energy
 import numpy as np
 import pandas as pd
 
@@ -98,3 +103,35 @@ class MetricTest(unittest.TestCase):
                 probes.threshold_for(np.array([0.1, 0.2]), np.array(labels))
         with self.assertRaises(ValueError):
             probes.threshold_for(np.array([0.5]), np.ones(1), 0)
+
+
+class LedgerTest(unittest.TestCase):
+    """Distinguish the recorded experiment from the checkout that reads it."""
+
+    def test_run_windows_survive_copy(self) -> None:
+        """Two runs half an hour apart share the board for 30 minutes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lectures = {"a": ("first", "busy"), "b": ("second", "busy")}
+            for stem, end in (("first", 7200), ("second", 9000)):
+                (root / stem).mkdir()
+                record = {"minutes": 60, "run_end_unix_seconds": end}
+                (root / stem / "numbers.json").write_text(json.dumps(record))
+            with mock.patch.multiple(energy, FIG_DIR=root, GPU_LECTURES=lectures):
+                runs = energy.gpu_runs()
+        board = {"training_w": 400, "inference_w": 100, "limit_w": 450}
+        ledger = energy.gpu_ledger(runs, board)
+        self.assertEqual(ledger["overlap_minutes"], 30)
+        self.assertAlmostEqual(ledger["kwh"], 0.625)
+        self.assertAlmostEqual(ledger["kwh_sum"], 0.8)
+
+    def test_no_file_time_fallback(self) -> None:
+        """A legacy record cannot silently acquire a fictitious end time."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "numbers.json").write_text('{"minutes": 10}')
+            with (
+                mock.patch.multiple(energy, FIG_DIR=root, GPU_LECTURES={"a": (".", "busy")}),
+                self.assertRaisesRegex(ValueError, "run_end_unix_seconds"),
+            ):
+                energy.gpu_runs()

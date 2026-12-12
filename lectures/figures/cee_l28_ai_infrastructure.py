@@ -28,9 +28,9 @@ Data (``scripts/fetch_grid.sh``, ``scripts/measure_gpu_power.py``):
 - The course's own GPU, measured: an RTX 3090 Ti's power every 0.5 s while training (ResNet-18)
   and while generating (Qwen3.5-2B), November 20, 2026. Each GPU lecture's figure-script time is
   read from its own record (``minutes`` in ``build/fig/<stem>/numbers.json``), and its clock
-  window ends at that file's modification time. Runs
-  that overlapped on the one GPU are capped at its power limit while they overlap. Only the
-  GPU's energy is counted. Rebuild this lecture after any GPU lecture reruns.
+  window ends at the recorded Unix time. During overlap, cap the sum of the estimated
+  draws at the board power limit. Only the GPU's energy is counted.
+  Rebuild this lecture after any GPU lecture reruns.
 
 Assumptions, labelled where they are used: the data centre draws 300 MW at its meter all year;
 its power usage effectiveness (PUE) is 1.2; its own cooling water (WUE) is swept, 0 to 2 L per
@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import textwrap
 from datetime import UTC, datetime
 from pathlib import Path
@@ -448,17 +449,29 @@ def gpu_power() -> dict:
     }
 
 
+def _positive_time(record: dict[str, object], key: str, path: Path) -> float:
+    """Read a finite positive time without coercing strings or booleans."""
+    value = record.get(key)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{path}: invalid {key} ({value!r}). Rebuild these figures.")
+    return float(value)
+
+
 def gpu_runs() -> dict[str, dict]:
     """Each GPU lecture's last figure-script run, from its own numbers.json in ``FIG_DIR``.
 
     Returns:
         Per lecture: ``minutes`` (its recorded ``minutes``), the ``kind`` of work, and the run's
-        clock window in POSIX seconds: ``end``, the file's modification time (a script writes
-        numbers.json last), and ``start``, ``minutes`` before it.
+        clock window in POSIX seconds. The end time travels with the results.
 
     Raises:
         FileNotFoundError: If a GPU lecture's figures are not built (or are being rebuilt).
-        ValueError: If a lecture's numbers.json records no ``minutes``.
+        ValueError: If a duration or end time is missing or invalid.
     """
     runs = {}
     for name, (stem, kind) in GPU_LECTURES.items():
@@ -468,11 +481,9 @@ def gpu_runs() -> dict[str, dict]:
                 f"{path} not found: build {name}'s figures (make build/fig/{stem}/.stamp in "
                 "lectures/), then rerun this script"
             )
-        recorded = json.loads(path.read_text(encoding="utf-8")).get("minutes")
-        if recorded is None:
-            raise ValueError(f"{path} records no minutes: rerun {name}'s figure script")
-        minutes = float(recorded)
-        end = path.stat().st_mtime
+        record = json.loads(path.read_text(encoding="utf-8"))
+        minutes = _positive_time(record, "minutes", path)
+        end = _positive_time(record, "run_end_unix_seconds", path)
         runs[name] = {
             "minutes": minutes,
             "kind": kind,

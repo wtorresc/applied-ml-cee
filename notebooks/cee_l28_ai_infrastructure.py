@@ -948,8 +948,9 @@ def _(gpu, mo):
     fine-tuning with generation and is counted as busy, an upper estimate (§5.6 brackets it);
     L24 runs on the CPU and is left out.
 
-    **Runs that shared the GPU.** Each run's clock window ends when its `numbers.json` was written
-    (a script's last step) and starts its recorded minutes earlier. Where windows overlap, the
+    **Runs that shared the GPU.** Each run ends at the Unix time recorded in
+    `numbers.json` and starts its recorded minutes earlier. A checkout can change file
+    modification times, so those times would give a misleading estimate of overlap. Where windows overlap, the
     scripts shared the one GPU, and adding their energies counts those minutes twice; the board
     cannot draw more than its power limit, so over the runs' clock time the energy is at most the
     running scripts' watts, capped at the limit.
@@ -965,10 +966,9 @@ def _(GPU_FIG_DIR, GPU_LECTURES, KIND_WATTS, check, gpu, json, pd, ref, rnd):
         _path = GPU_FIG_DIR / _stem / "numbers.json"
         if not _path.exists():  # being rebuilt: L28's numbers wait for it
             raise FileNotFoundError(f"{_path} not found: build {_name}'s figures, then L28's")
-        _rec = json.loads(_path.read_text(encoding="utf-8")).get("minutes")
-        assert _rec is not None, f"{_path} records no minutes"
-        _min = float(_rec)
-        _end = _path.stat().st_mtime  # POSIX seconds
+        _rec = json.loads(_path.read_text(encoding="utf-8"))
+        _min = _rec["minutes"]
+        _end = _rec["run_end_unix_seconds"]
         runs[_name] = {"minutes": _min, "kind": _kind, "start": _end - 60 * _min, "end": _end}
     _watts = {_k: gpu[_v] for _k, _v in KIND_WATTS.items()}
     by_lecture = {
@@ -2443,7 +2443,7 @@ def _(GPU_LECTURES, KIND_WATTS, ROOT, gpu, ledger, mo, pd, runs):
     ### 5.6 The ledger's inputs, checked
 
     The ledger (§4.2) reads each lecture's minutes from its figure script's own record of its
-    last run (`minutes` in its `numbers.json`), and the run's window from that file's time:
+    last run. The `minutes` and `run_end_unix_seconds` fields determine the window.
 
     | Lecture | Work | Minutes | Window (UTC) | kWh at its watts |
     |:--------|:-----|--------:|:-------------|-----------------:|

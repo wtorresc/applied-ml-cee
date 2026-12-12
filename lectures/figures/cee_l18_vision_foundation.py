@@ -43,7 +43,7 @@ import aml_style
 import crack3d
 import spacenet8
 import title_art
-from common import DATA_DIR, parse_out_dir, seed_all, write_numbers
+from common import DATA_DIR, parse_out_dir, seed_all, write_run_numbers
 from probes import fit_probe, scores, threshold_for
 from sdnet import load, load_cache, load_vit, photo_split, read_tile
 
@@ -922,8 +922,7 @@ def main() -> None:
     print(f"SAM in {time.perf_counter() - t0:.0f} s", flush=True)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_2", "shots", "sam", "picture_1"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     print(f"done in {time.perf_counter() - t0:.0f} s")
 
 

@@ -78,7 +78,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import aml_style
 import title_art
-from common import DATA_DIR, parse_out_dir, require, seed_all, write_numbers
+from common import DATA_DIR, parse_out_dir, require, seed_all, write_run_numbers
 from osha import TRAIN_YEARS, osha
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")  # read when huggingface_hub is imported
@@ -1679,8 +1679,7 @@ def main() -> None:
     scorecard_figure(t, out_dir)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_2", "bits", "coding", "scorecard"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     print(f"done in {time.perf_counter() - t0:.0f} s")
 
 

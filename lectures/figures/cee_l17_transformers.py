@@ -53,7 +53,7 @@ from transformers import (
 import aml_style
 import concrete
 import title_art
-from common import parse_out_dir, seed_all, write_numbers, write_tex_macros
+from common import parse_out_dir, seed_all, write_run_numbers, write_tex_macros
 from osha import TRAIN_YEARS, osha, training
 from probes import fit_probe, scores, threshold_for
 from sdnet import (
@@ -1169,8 +1169,7 @@ def main() -> None:
         out_dir,
         Path(__file__).name,
     )
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     print(f"done in {time.perf_counter() - t0:.0f} s")
 
 

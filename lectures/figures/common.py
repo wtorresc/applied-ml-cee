@@ -1,8 +1,9 @@
 """The command line, seeding, data paths, and output writers shared by the figure scripts.
 
-Every figure script writes ``numbers.json`` (each number its slides quote) with
-``write_numbers``, and the LaTeX macros its TikZ diagrams read, ``numbers.tex``, with
-``write_tex_macros``. Datasets and simulators used by more than one lecture have their own
+Figure scripts record computed results in ``numbers.json`` with ``write_numbers``.
+The GPU experiments use ``write_run_numbers`` to include timing for Lecture 28.
+The ``write_tex_macros`` helper supplies ``numbers.tex`` for TikZ diagrams.
+Datasets and simulators used by more than one lecture have their own
 modules: ``concrete.py``, ``bridges.py``, ``buildings.py``, ``ltown.py``.
 """
 
@@ -13,6 +14,7 @@ import json
 import os
 import random
 import sys
+import time
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
@@ -219,6 +221,24 @@ def write_numbers(numbers: Mapping[str, object], out_dir: Path) -> Path:
     text = json.dumps(jsonable(dict(numbers)), indent=2, ensure_ascii=False, allow_nan=False)
     path.write_text(text + "\n", encoding="utf-8")
     return path
+
+
+def write_run_numbers(numbers: Mapping[str, object], out_dir: Path, started: float) -> Path:
+    """Record the duration and end time for the Lecture 28 energy estimate.
+
+    Args:
+        numbers: Results of one figure script.
+        out_dir: Where to write the results.
+        started: Reading of time.perf_counter() at the start of the run.
+
+    Returns:
+        The path to numbers.json. The monotonic clock measures elapsed
+        time. Unix time locates overlapping runs even after a checkout.
+    """
+    record = dict(numbers)
+    record["minutes"] = (time.perf_counter() - started) / 60
+    record["run_end_unix_seconds"] = time.time()
+    return write_numbers(record, out_dir)
 
 
 def tex_num(x: float, spec: str = "") -> str:

@@ -50,7 +50,7 @@ from torch import nn
 import aml_style
 import ltown
 import title_art
-from common import parse_out_dir, require, seed_all, write_numbers
+from common import parse_out_dir, require, seed_all, write_run_numbers
 
 SEED = 21
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1291,8 +1291,7 @@ def main() -> None:
     numbers["picture_reach"] = picture(g, out_dir)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_3", "hops", "error_map", "real"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     log(f"done in {time.perf_counter() - t0:.0f} s")
 
 

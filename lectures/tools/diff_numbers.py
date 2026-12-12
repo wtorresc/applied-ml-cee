@@ -34,6 +34,7 @@ TOL = 1e-12
 TIMING_KEYS = frozenset(
     {
         "minutes",  # every script's run time; L15-L16, L25 stages
+        "run_end_unix_seconds",  # Wall clock used by the L28 ledger
         "seconds",  # L19-L23 stages
         "embed_minutes",  # L15
         "resnet18_deck_seconds",  # L17

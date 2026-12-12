@@ -26,6 +26,12 @@ class NumberTest(unittest.TestCase):
             self.assertTrue(diff_numbers.diff_leaf(old, new, "count"))
         self.assertFalse(diff_numbers.diff_leaf(1.0, 1.0 + 1e-14, "loss"))
 
+    def test_data_times(self) -> None:
+        """Ignore elapsed time while retaining physical durations and ledger entries."""
+        self.assertTrue(diff_numbers.ignored("run_end_unix_seconds", "run_end_unix_seconds"))
+        self.assertFalse(diff_numbers.ignored("fourier.seconds", "seconds"))
+        self.assertFalse(diff_numbers.ignored("ledger.a.minutes", "minutes"))
+
     def test_key_collision(self) -> None:
         """An integer and its label must not overwrite one another."""
         with self.assertRaisesRegex(ValueError, "duplicate key"):

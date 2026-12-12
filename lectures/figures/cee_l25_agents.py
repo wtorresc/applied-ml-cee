@@ -71,7 +71,7 @@ from matplotlib.patches import FancyBboxPatch, Patch
 import aml_style
 import ltown
 import title_art
-from common import parse_out_dir, seed_all, write_numbers
+from common import parse_out_dir, seed_all, write_run_numbers
 
 SEED = 25
 GPU_NEED_GB = {"0.8B": 3.0, "2B": 7.0}  # weights in bf16 plus room to generate
@@ -1955,13 +1955,12 @@ def main() -> None:
         "balance_max": max(tools.balance.values()),
         "balance_file_accuracy": balance_file,
         "simulations": len(tools.sims),
-        "minutes": (time.perf_counter() - t0) / 60,
     }  # fmt: skip
-    write_numbers(numbers, out_dir)
     for k, v in models.items():  # identical conversations on a rerun
         d = v["determinism"]
         assert d["rerun_identical"] == d["rerun_n"], (k, d)
         assert d["first_attempts_identical"] == d["first_attempts_n"], (k, d)
+    write_run_numbers(numbers, out_dir, t0)
     log(f"done in {time.perf_counter() - t0:.0f} s")
 
 

@@ -1003,5 +1003,6 @@
       "example_footprint_px": 1142
     }
   },
-  "minutes": 14.030993246900016
+  "minutes": 14.030993246900016,
+  "run_end_unix_seconds": 1795150613.9141037
 }

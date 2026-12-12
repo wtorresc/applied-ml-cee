@@ -56,7 +56,7 @@ import aml_style
 import crack3d
 import spacenet8
 import title_art
-from common import parse_out_dir, seed_all, write_numbers
+from common import parse_out_dir, seed_all, write_run_numbers
 from crack3d import MASK_CUT, MM_PER_PX, SEVERITIES, SPLITS, Branch, H, Split, W
 from sdnet import DARK_LINE, IMAGENET_MEAN, IMAGENET_STD, WEIGHTS
 from spacenet8 import Tile
@@ -2252,8 +2252,7 @@ def main() -> None:
     numbers["sn8"] = sn8_section(out_dir)
     title_art_figure(branches, TITLE_STEM, out_dir)
     aml_style.thumbnails(out_dir, ("unet_maps", "shift", "widths", "nms"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60  # read by Lecture 28's GPU ledger
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     print(f"done in {time.perf_counter() - t0:.0f} s")
 
 

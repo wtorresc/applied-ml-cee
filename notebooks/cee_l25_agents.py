@@ -2573,7 +2573,7 @@ def _(MODELS, agree, as_json, first_difference, inject, qs, replay_runs, slide, 
     # Every model's tallies from the replayed conversations, against numbers.json. Left out:
     # the timings, and the tokens per generation (which only the model itself can count)
     replay_models = {name: as_json(stage(replay_runs[name], qs, inject)) for name in MODELS}
-    TIMINGS = ("seconds_per_episode", "minutes", "tokens")
+    TIMINGS = ("seconds_per_episode", "minutes", "run_end_unix_seconds", "tokens")
     for _name, _mine in replay_models.items():
         _theirs = {k: v for k, v in slide(f"models/{_name}").items() if k not in TIMINGS}
         assert agree(_mine, _theirs), (_name, first_difference(_mine, _theirs))

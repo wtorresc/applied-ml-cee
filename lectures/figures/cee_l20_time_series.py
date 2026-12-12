@@ -60,7 +60,7 @@ from torch import nn
 import aml_style
 import camels
 import title_art
-from common import DATA_DIR, parse_out_dir, require, seed_all, write_numbers
+from common import DATA_DIR, parse_out_dir, require, seed_all, write_run_numbers
 
 # Read when huggingface_hub is imported (by chronos): no usage reports from this script.
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -2296,8 +2296,7 @@ def main() -> None:
     )
     title_art_figure(r, uh, np.asarray(numbers["spectrum"]["modes_that_hour"]), out_dir)
     aml_style.thumbnails(out_dir, ("windows", "response", "spectrogram", "data_size"))
-    numbers["minutes"] = (time.perf_counter() - t0) / 60
-    write_numbers(numbers, out_dir)
+    write_run_numbers(numbers, out_dir, t0)
     log(f"done in {time.perf_counter() - t0:.0f} s")
 
 
