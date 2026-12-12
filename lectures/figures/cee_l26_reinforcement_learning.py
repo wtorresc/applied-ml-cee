@@ -61,8 +61,8 @@ from torch import nn
 
 import aml_style
 import title_art
-from bridges import NBI_CSV, POOR
-from common import parse_out_dir, pct, require, rnd, seed_all, write_numbers
+from bridges import POOR, read_inventory
+from common import parse_out_dir, pct, rnd, seed_all, write_numbers
 
 SEED = 26
 
@@ -102,11 +102,8 @@ def load_records() -> pd.DataFrame:
     Raises:
         FileNotFoundError: If the derived CSV is missing (run ``bash scripts/fetch_nbi.sh``).
     """
-    df = pd.read_csv(require(NBI_CSV, "fetch_nbi.sh"), dtype={"structure": str})
-    df = df.dropna(subset=["rating"]).sort_values(["structure", "nbi_year"], kind="stable")
-    df["s"] = df["rating"].clip(lower=RATINGS[0]).astype(int)
-    assert df["s"].between(RATINGS[0], RATINGS[-1]).all(), "a rating outside 0-9"
-    assert df[["inspection_year", "inspection_month", "year_built"]].notna().all().all()
+    df = read_inventory().sort_values(["structure", "nbi_year"], kind="stable")
+    df["s"] = df["rating"].clip(lower=RATINGS[0]).to_numpy().astype(int, casting="same_value")
     return df.reset_index(drop=True)
 
 
@@ -136,10 +133,10 @@ def rating_pairs(df: pd.DataFrame) -> pd.DataFrame:
     keep = (pair["next_year"] == pair["nbi_year"] + YEARS_PER_STEP) & pair["months"].between(
         *GAP_MONTHS
     )
-    pair = pair[keep].copy()
+    pair = pair.loc[keep].copy()
     assert pair["months"].between(*GAP_MONTHS).all(), "a pair outside 18-30 months"
-    pair["s2"] = pair["s2"].astype(int)
-    pair["months"] = pair["months"].astype(int)
+    pair["s2"] = pair["s2"].to_numpy().astype(int, casting="same_value")
+    pair["months"] = pair["months"].to_numpy().astype(int, casting="same_value")
     pair["work"] = pair["next_rec"].fillna(0) != pair["year_reconstructed"].fillna(0)
     pair["age"] = pair["inspection_year"] - pair["year_built"]
     return pair.reset_index(drop=True)

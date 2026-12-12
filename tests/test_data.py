@@ -1,14 +1,19 @@
 """Check the contracts between dataset derivations and lecture readers."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import derive_camels
 import derive_craslab
 import derive_ltpp
+import derive_nbi_us
 import derive_portland
 import derive_usgs
 import numpy as np
 import pandas as pd
+
+import bridges
 
 
 class FlowTest(unittest.TestCase):
@@ -52,6 +57,40 @@ class InventoryTest(unittest.TestCase):
                 with self.subTest(column=column, value=value), self.assertRaises(ValueError):
                     derive_craslab.checked_codes(invalid)
 
+    def test_bridge_ratings_and_dates(self) -> None:
+        """Keep leading zeroes in identifiers and reject inconsistent records."""
+        record = pd.DataFrame(
+            {
+                "structure": ["001"],
+                "nbi_year": 2024,
+                "inspection_year": 2023,
+                "inspection_month": 2,
+                "year_built": 1970,
+                "rating": 4,
+                "deck": 4,
+                "superstructure": 7,
+                "substructure": 6,
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "records.csv"
+            record.to_csv(path, index=False)
+            self.assertEqual(bridges.read_inventory(path).loc[0, "structure"], "001")
+            record.assign(superstructure=np.nan).to_csv(path, index=False)
+            self.assertEqual(bridges.read_inventory(path).loc[0, "rating"], 4)
+            for invalid in (
+                record.assign(rating=5),
+                record.assign(rating=4.1),
+                record.assign(deck=np.nan, superstructure=np.nan, substructure=np.nan),
+                record.assign(deck=10),
+                record.assign(inspection_month=13),
+                record.assign(inspection_year=2023.5),
+                pd.concat([record, record]),
+            ):
+                invalid.to_csv(path, index=False)
+                with self.assertRaises(ValueError):
+                    bridges.read_inventory(path)
+
 
 class DerivationTest(unittest.TestCase):
     """Check conversions in the Python steps called from download scripts."""
@@ -94,6 +133,15 @@ class DerivationTest(unittest.TestCase):
         self.assertEqual(result.loc[0, "volume"], 14)
         self.assertEqual(result.loc[0, "time"], pd.Timestamp("2011-09-15"))
         self.assertTrue(np.isnan(result.loc[1, "speed"]))
+
+    def test_inventory_codes(self) -> None:
+        """Only the documented field-specific exceptions can become missing."""
+        values = pd.Series(["H", "4.5"], index=[9, 3])
+        result = derive_nbi_us.number(values, "deck_width_m", 2018)
+        self.assertTrue(pd.isna(result.at[9]))
+        self.assertEqual(result.at[3], 4.5)
+        with self.assertRaises(ValueError):
+            derive_nbi_us.number(values, "length_m", 2018)
 
     def test_roughness_follow_up(self) -> None:
         """Check the slope units and the minimum span and visit count."""
