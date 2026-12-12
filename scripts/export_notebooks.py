@@ -8,7 +8,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+import nbformat
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOKS_DIR = ROOT / "notebooks"
@@ -36,7 +39,14 @@ def _patch_kernelspec(ipynb_path: Path) -> None:
         ipynb_path: The exported notebook, patched in place.
     """
     nb = json.loads(ipynb_path.read_text(encoding="utf-8"))
+    if not isinstance(nb, dict) or not isinstance(nb.get("metadata", {}), dict):
+        raise ValueError("expected a notebook object with a metadata object")
+    if nb.get("nbformat") != 4 or not isinstance(nb.get("cells"), list):
+        raise ValueError("expected a version 4 Jupyter notebook with a list of cells")
+    if not all(isinstance(cell, dict) for cell in nb["cells"]):
+        raise ValueError("expected a JSON object for every notebook cell")
     nb.setdefault("metadata", {})["kernelspec"] = PYTHON3_KERNELSPEC
+    nbformat.validate(nb)
     text = json.dumps(nb, indent=1, ensure_ascii=False) + "\n"
     ipynb_path.write_text(text, encoding="utf-8")
 
@@ -88,13 +98,22 @@ def export_one(src: Path, dst: Path) -> bool:
     if not check_one(src):
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [*MARIMO, "export", "ipynb", str(src), "-o", str(dst)]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        print(f"FAIL  {src.name}\n      {result.stderr.strip()}", file=sys.stderr)
-        return False
-    _patch_kernelspec(dst)
-    print(f"OK    {src.name}  ->  {dst.resolve().relative_to(ROOT)}")
+    # Export and validate beside the destination. A failed conversion must
+    # leave the last usable Jupyter notebook in place.
+    with tempfile.TemporaryDirectory(dir=dst.parent) as directory:
+        staged = Path(directory) / dst.name
+        cmd = [*MARIMO, "export", "ipynb", str(src), "-o", str(staged)]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.returncode:
+            print(f"FAIL  {src.name}\n      {result.stderr.strip()}", file=sys.stderr)
+            return False
+        try:
+            _patch_kernelspec(staged)
+        except (OSError, ValueError, nbformat.ValidationError) as exc:
+            print(f"FAIL  {src.name}\n      {exc}", file=sys.stderr)
+            return False
+        staged.replace(dst)
+    print(f"OK    {src.name}  ->  {dst}")
     return True
 
 

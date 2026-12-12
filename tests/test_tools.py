@@ -1,10 +1,16 @@
 """Regression tests for course publication and number checks."""
 
+import contextlib
+import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import check_estimators
 import diff_numbers
+import export_notebooks
 
 import common
 
@@ -27,6 +33,17 @@ class NumberTest(unittest.TestCase):
 class BuildTest(unittest.TestCase):
     """Catch errors before students open an exported notebook or slide."""
 
+    def test_alias(self) -> None:
+        """Use the estimator's canonical name for a renamed import."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.py"
+            path.write_text(
+                "from sklearn.linear_model import LogisticRegression as LR\nLR()\nLR(C=5)\n"
+            )
+            self.assertEqual(
+                check_estimators.findings(path), [f"{path}:2: LogisticRegression(...) without C"]
+            )
+
     def test_missing_file(self) -> None:
         """Give the download and Python derivation in execution order."""
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FileNotFoundError) as error:
@@ -35,3 +52,26 @@ class BuildTest(unittest.TestCase):
         self.assertLess(
             message.index("bash scripts/fetch.sh"), message.index("python scripts/derive.py")
         )
+
+    def test_invalid_export_keeps_last_good_copy(self) -> None:
+        """Even a successful process can leave unusable notebook JSON."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "lecture.ipynb"
+            dest.write_text("previous export")
+            for invalid in ("{", "[]", '{"metadata": null}', '{"nbformat":4,"nbformat_minor":5}'):
+
+                def export(
+                    cmd: list[str], output: str = invalid, **_kwargs: object
+                ) -> subprocess.CompletedProcess:
+                    Path(cmd[-1]).write_text(output)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with (
+                    self.subTest(output=invalid),
+                    mock.patch.object(export_notebooks, "check_one", return_value=True),
+                    mock.patch.object(export_notebooks.subprocess, "run", side_effect=export),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertFalse(export_notebooks.export_one(dest.with_suffix(".py"), dest))
+                    self.assertEqual(dest.read_text(), "previous export")
+                    self.assertEqual(list(dest.parent.iterdir()), [dest])

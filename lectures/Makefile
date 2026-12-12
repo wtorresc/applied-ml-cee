@@ -14,7 +14,7 @@
 #
 # Figures: figures/<stem>.py (matplotlib, run in the pixi env `aml-env`) and
 # figures/diagrams/<stem>/*.tex (TikZ, lualatex) -> build/fig/<stem>/*.png. Each figure script also writes
-# numbers.json with every number quoted on the slides.
+# numbers.json with the computed results used on the slides.
 
 SHELL        := /bin/bash
 STEMS        := $(basename $(wildcard cee_*.md))
@@ -53,14 +53,24 @@ LTPP     := $(DATA)/derived/ltpp_iri_sections.csv $(addprefix $(DATA)/derived/lt
 # A feature cache is its .npy and the .json beside it (model, revision, preprocessing), which the
 # loader checks before it trusts the array.
 cache    = $(foreach c,$(1),$(DATA)/derived/$(c).npy $(DATA)/derived/$(c).json)
-# Old figures are removed first, so a figure a script no longer draws cannot linger in a deck.
-# The script's printed output goes to build/fig/<stem>.log (beside the directory, so it survives
-# the next run's rm); warnings and errors still reach the terminal.
+# Start with an empty directory so obsolete figures cannot linger. Keep the last
+# successful numbers and figures available if a check, download or training run fails.
 $(BUILD)/fig/%/.stamp: figures/%.py $(SHARED)
 	$(PY) tools/check_estimators.py figures/$*.py
-	rm -rf $(BUILD)/fig/$*
-	$(PY) figures/$*.py --out $(BUILD)/fig/$* > $(BUILD)/fig/$*.log
-	touch $@
+	mkdir -p $(BUILD)/fig
+	set -eu; \
+	  dest="$(BUILD)/fig/$*"; \
+	  stage=$$(mktemp -d "$$dest.XXXXXX"); \
+	  trap 'rm -rf "$$stage"' EXIT; \
+	  $(PY) figures/$*.py --out "$$stage/new" > "$$dest.log"; \
+	  test -s "$$stage/new/numbers.json"; \
+	  touch "$$stage/new/.stamp"; \
+	  if test -d "$$dest"; then mv "$$dest" "$$stage/old"; fi; \
+	  if ! mv "$$stage/new" "$$dest"; then \
+	    trap - EXIT; \
+	    if test -d "$$stage/old"; then mv "$$stage/old" "$$dest"; fi; \
+	    exit 1; \
+	  fi
 
 $(BUILD)/fig/cee_l01_framing/.stamp: $(CONCRETE) $(NBI) $(BDG2)
 $(BUILD)/fig/cee_l02_nearest_neighbors/.stamp: $(CONCRETE)
@@ -160,14 +170,17 @@ $(BUILD)/%.pptx: %.md $(TEMPLATE) template/aml-code.theme tools/postprocess_pptx
 
 # PDF via LibreOffice, tagged for screen readers. Equations come out typeset because each
 # equation box carries a typeset fallback picture (tools/math_fallback.py). One LibreOffice
-# profile per deck: instances that share a profile fail under make -j. The old PDF is removed
-# first: soffice can exit 0 without writing one, and the check below must not find a stale copy.
+# profile per deck for make -j. LibreOffice can exit successfully without
+# writing a file. Check the fresh export before replacing the published PDF.
 $(BUILD)/%.pdf: $(BUILD)/%.pptx $(BUILD)/fonts.conf
-	rm -f $@
-	FONTCONFIG_FILE=$(CURDIR)/$(BUILD)/fonts.conf soffice \
-	  -env:UserInstallation=file://$(CURDIR)/$(BUILD)/lo-profile/$* \
-	  --headless --convert-to 'pdf:impress_pdf_Export:{"UseTaggedPDF":{"type":"boolean","value":"true"}}' --outdir $(BUILD) $< > /dev/null
-	@test -s $@ || (echo "LibreOffice wrote no PDF for $<" >&2; exit 1)
+	set -eu; \
+	  stage=$$(mktemp -d "$(BUILD)/$*.XXXXXX"); \
+	  trap 'rm -rf "$$stage"' EXIT; \
+	  FONTCONFIG_FILE=$(abspath $(BUILD))/fonts.conf soffice \
+	    -env:UserInstallation=file://$(abspath $(BUILD))/lo-profile/$* \
+	    --headless --convert-to 'pdf:impress_pdf_Export:{"UseTaggedPDF":{"type":"boolean","value":"true"}}' --outdir "$$stage" $< > /dev/null; \
+	  test -s "$$stage/$*.pdf" || { echo "LibreOffice wrote no PDF for $<" >&2; exit 1; }; \
+	  mv "$$stage/$*.pdf" "$@"
 
 # Lets LibreOffice find the Atkinson fonts that ship with TeX Live.
 $(BUILD)/fonts.conf:

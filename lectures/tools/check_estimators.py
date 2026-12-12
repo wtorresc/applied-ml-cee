@@ -1,7 +1,6 @@
 """Fail when an estimator is built without the parameter that defines its method.
 
-A library default can differ from the method a
-slide names.
+A library default can differ from the method a slide names.
 
 scikit-learn's ``RandomForestRegressor()`` tries every input at every split (``max_features=1.0``):
 that is bagging, not a random forest; ``LinearSVC()`` minimizes the squared hinge, not the hinge;
@@ -114,11 +113,23 @@ def findings(path: Path) -> list[str]:
     """Calls in ``path`` that leave a defining parameter to the library default."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     dicts = dict_keys(tree)
+    aliases = {
+        alias.asname: alias.name
+        for statement in ast.walk(tree)
+        if isinstance(statement, ast.ImportFrom)
+        for alias in statement.names
+        if alias.asname and alias.name in REQUIRED
+    }
     out = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        if isinstance(node.func, ast.Name):
+            name = aliases.get(node.func.id, node.func.id)
+        elif isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+        else:
+            continue
         if name not in REQUIRED:
             continue
         stated = given(node, dicts)
