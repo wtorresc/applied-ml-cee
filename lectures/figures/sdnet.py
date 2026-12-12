@@ -12,13 +12,16 @@ neighbours" filter.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Mapping
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from torchvision.models import ResNet18_Weights, resnet18
+from torchvision.models import ResNet18_Weights, ViT_B_16_Weights, resnet18
 from torchvision.transforms.v2 import functional as tvf
 
 from common import DATA_DIR, require
@@ -33,9 +36,63 @@ SIZE: int = 224  # ResNet-18's input size; tiles are 256 px
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)  # what the weights expect
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 WEIGHTS = ResNet18_Weights.IMAGENET1K_V1
+VIT_FEATURES = DATA_DIR / "derived" / "sdnet2018_vit_b_16.npy"
+VIT_WEIGHTS = ViT_B_16_Weights.IMAGENET1K_V1
+VIT_CACHE = {  # what the ViT cache's JSON must record (scripts/derive_sdnet2018_vit.py)
+    "weights": "torchvision ViT_B_16_Weights.IMAGENET1K_V1",
+    "url": VIT_WEIGHTS.url,
+    "preprocess": f"resize {SIZE}x{SIZE} bilinear antialias; "
+    f"ImageNet mean {IMAGENET_MEAN} std {IMAGENET_STD}",
+    "layer": "class token after the encoder's final layer norm (heads replaced by identity)",
+}
 # The hand-made filter: the 8 neighbours minus the centre, so a pixel darker than its
 # neighbours (a crack is a dark line) gives a positive response.
 DARK_LINE: np.ndarray = np.array([[1.0, 1.0, 1.0], [1.0, -8.0, 1.0], [1.0, 1.0, 1.0]]) / 8.0
+
+
+# The published caches predate index fingerprints. They were built only
+# against this exact CSV. A row permutation silently moves labels otherwise.
+_ORIGINAL_INDEX_SHA256 = "edba8da1294eed84ddc6c624828913bae0ef0e3e88f86586070552dda787de92"
+
+
+def load_cache(
+    path: Path,
+    expected: Mapping[str, object],
+    shape: tuple[int, int],
+    script: str,
+) -> np.ndarray:
+    """Read one frozen feature matrix aligned with the tile index.
+
+    Args:
+        path: Feature array with JSON metadata beside it.
+        expected: Required model, weights, layer and preprocessing.
+        shape: Number of tiles and feature dimension.
+        script: Script to regenerate this cache.
+
+    Returns:
+        A finite float32 matrix in tile order.
+
+    Raises:
+        ValueError: If the metadata, tile order or actual matrix is invalid.
+    """
+    meta_path = require(path.with_suffix(".json"), script)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    required = {**expected, "shape": list(shape)}
+    bad = [key for key, value in required.items() if meta.get(key) != value]
+    if bad:
+        raise ValueError(f"{path.name}: incompatible metadata for {bad}")
+    index = require(TILES_CSV, "fetch_sdnet2018.sh", "derive_sdnet2018.py")
+    digest = hashlib.sha256(index.read_bytes()).hexdigest()
+    if digest != meta.get("index_sha256", _ORIGINAL_INDEX_SHA256):
+        raise ValueError(f"{path.name}: tile index changed. Rerun scripts/{script}")
+    features = np.load(require(path, script), allow_pickle=False)
+    if features.shape != shape or features.dtype != np.float32:
+        raise ValueError(
+            f"{path.name}: expected float32 {shape}, got {features.dtype} {features.shape}"
+        )
+    if not np.isfinite(features).all():
+        raise ValueError(f"{path.name}: non-finite features")
+    return features
 
 
 def load() -> tuple[pd.DataFrame, np.ndarray]:
@@ -48,22 +105,23 @@ def load() -> tuple[pd.DataFrame, np.ndarray]:
         ValueError: If the cache was made with other weights or preprocessing than this
             module's.
     """
-    hint = "fetch_sdnet2018.sh; then derive_sdnet2018.py"
-    df = pd.read_csv(require(TILES_CSV, hint))
-    feats = np.load(require(FEATURES, hint))
-    meta = json.loads(require(FEATURES.with_suffix(".json"), hint).read_text())
+    index = require(TILES_CSV, "fetch_sdnet2018.sh", "derive_sdnet2018.py")
+    df = pd.read_csv(index)
+    if df["path"].duplicated().any() or not df["cracked"].isin([0, 1]).all():
+        raise ValueError("SDNET2018 requires unique tile paths and binary labels")
     want = {
         "weights": "torchvision ResNet18_Weights.IMAGENET1K_V1",
         "url": WEIGHTS.url,
         "preprocess": f"resize {SIZE}x{SIZE} bilinear antialias; "
         f"ImageNet mean {IMAGENET_MEAN} std {IMAGENET_STD}",
-        "shape": [len(df), 512],
+        "layer": "global average pool (fc replaced by identity)",
     }
-    bad = {k: (meta.get(k), v) for k, v in want.items() if meta.get(k) != v}
-    if bad:
-        raise ValueError(f"feature cache does not match this preprocessing: {bad}")
-    assert feats.shape == (len(df), 512), feats.shape
-    return df, feats
+    return df, load_cache(FEATURES, want, (len(df), 512), "derive_sdnet2018.py")
+
+
+def load_vit(rows: int) -> np.ndarray:
+    """Read ViT-B/16 class tokens for the same tiles in Lectures 17 and 18."""
+    return load_cache(VIT_FEATURES, VIT_CACHE, (rows, 768), "derive_sdnet2018_vit.py")
 
 
 def photo_split(df: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
@@ -76,15 +134,21 @@ def photo_split(df: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
     Returns:
         ``"train"``, ``"val"``, or ``"test"`` for every tile.
     """
+    if not df["surface"].isin(SURFACES).all() or df["photo"].isna().any():
+        raise ValueError("every tile needs a known surface and photo")
+    if (df.groupby("photo")["surface"].nunique() > 1).any():
+        raise ValueError("a photo belongs to multiple surfaces")
+    # The returned array follows row positions, even for a filtered index.
     part = np.empty(len(df), dtype=object)
     for surface in SURFACES:
-        g = df[df["surface"] == surface]
-        photos = np.array(sorted(g["photo"].unique()))
+        rows = (df["surface"] == surface).to_numpy()
+        ids = df.loc[rows, "photo"]
+        photos = np.array(sorted(ids.unique()))
         rng.shuffle(photos)
         a, b = (round(f * len(photos)) for f in SPLIT)
         role = dict.fromkeys(photos[:a], "train") | dict.fromkeys(photos[a:b], "val")
         role |= dict.fromkeys(photos[b:], "test")
-        part[g.index] = g["photo"].map(role).to_numpy()
+        part[rows] = ids.map(role).to_numpy()
     return part
 
 
@@ -98,10 +162,10 @@ def read_tile(path: str, gray: bool = False) -> np.ndarray:
     Returns:
         uint8 (256, 256, 3), or float (256, 256) if ``gray``.
     """
-    im = Image.open(RAW / path)
-    if gray:
-        return np.array(im.convert("L"), dtype=np.float64)
-    return np.array(im.convert("RGB"))  # a writable copy, so torch.from_numpy can share it
+    with Image.open(RAW / path) as image:
+        if gray:
+            return np.array(image.convert("L"), dtype=np.float64)
+        return np.array(image.convert("RGB"))
 
 
 def mosaic(df: pd.DataFrame, photo: str, px: int) -> tuple[np.ndarray, pd.DataFrame]:

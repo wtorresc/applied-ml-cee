@@ -37,13 +37,17 @@ Give the answers before moving on.
 ::: {.column}
 | Option | Labels needed |
 |:-------|:--------------|
-| Zero-shot: describe the classes in words | none |
+| Fixed prompt, fixed cutoff | none to fit |
 | Probe on a pretrained model | a few photos |
-| Lecture 15's screen | 137 photos, labelled |
+| Lecture 15's screen | 137 train + 47 validation |
 :::
 ::::::
 
 ::: notes
+With a prompt chosen in advance we can score a photo without local labels. In the experiment
+we use 47 labelled validation photos to choose among four prompts. This costs labels even
+when the cutoff stays at 0.5.
+
 Labelling is the cost an owner sees first: an inspector marking every tile of a photo as
 cracked or not takes a while, and someone must check the marks. A foundation model trained on
 image-caption pairs from the web can be asked, in words, which tiles show cracks. Today's
@@ -190,13 +194,12 @@ of this slide got it backwards from the six tiles).
 
 ::: notes
 p(cracked) for every tile from each pair of captions; the pair is chosen on Lecture 15's
-validation photos (close-up), and the test photos scored once: average precision 0.52
-(AUC 0.76), against Lecture 15's ResNet-18 probe 0.67. With no labels the natural threshold is p = 0.5: it
-flags 55% of cracked tiles and sends 22% of tiles to review. Set to flag 90% on labelled validation photos (so
-not label-free anymore), it flags 84% and sends 63% to review, against ResNet-18's 51%.
+validation photos (close-up), and its test average precision is 0.52
+(AUC 0.76), against Lecture 15's ResNet-18 probe 0.67. With that prompt, fix the threshold at p = 0.5: it
+flags 55% of cracked tiles and sends 22% of tiles to review. With a threshold targeting 90% recall on validation photos, it flags 84% and sends 63% to review, against ResNet-18's 51%.
 :::
 
-## A few labels beat no labels
+## Few-shot probes beat the prompt here
 
 ![Test average precision against labelled training photos per surface, 1 to 16 and all: CLIP's probe, the median of ten draws with their range as a band, climbs from 0.63 with one photo per surface to 0.76 with 16 and 0.78 with all; zero-shot CLIP is a flat dashed line at 0.52, below every draw; Lecture 17's ViT-B/16 probe, 0.77, and Lecture 15's ResNet-18 probe, 0.67, are marks at "all".](cee_l18_vision_foundation/shots.png)
 
@@ -223,7 +226,7 @@ wins.
 
 | Adaptation of CLIP | Labels | AP | Tiles to review |
 |:-------------------|:-------|---:|----------------:|
-| Zero-shot, threshold 0.5 | none | 0.52 | 22% |
+| Zero-shot, threshold 0.5 | prompt selection | 0.52 | 22% |
 | Nearest neighbours (k = 50) | all training photos | 0.65 | 55% |
 | Linear probe | all training photos | 0.78 | 39% |
 | Linear probe | 2 + 2 photos per surface | 0.68 | 52% |
@@ -267,7 +270,7 @@ question: can a click on a crack replace Lecture 16's trained U-Net?
 ## Your turn: predict four failures
 
 1. Reword the zero-shot prompts.
-2. Screen with zero-shot and no labels at all.
+2. Use the selected prompt with a fixed threshold of 0.5.
 3. Click 1, 3, or 5 times on a crack's centreline.
 4. Click once inside a building (SpaceNet 8).
 
@@ -298,19 +301,18 @@ per class, prompt ensembling). Here the validation choice was also the test's be
 not be.
 :::
 
-## No labels, no threshold
+## A fixed cutoff misses many cracks
 
 | Zero-shot CLIP, test photos | Cracks flagged | Tiles to review |
 |:----------------------------|---------------:|----------------:|
-| Threshold 0.5 (no labels at all) | 55% | 22% |
+| Threshold 0.5 (fixed) | 55% | 22% |
 | Threshold set on 47 labelled validation photos | 84% | 63% |
 | … on 2 labelled photos per surface (10 draws) | 71–92% | 39–78% |
 | By surface, the 47-photo threshold: decks / walls / pavements | 82% / 86% / 85% | 62% / 62% / 64% |
 
 ::: notes
-Second reveal. Without labels, the only threshold is the softmax's 0.5, and it misses nearly
-half the cracks: nothing ties 0.5 to the inspector's 90%. Setting the threshold for 90% needs
-labelled photos, so zero-shot is not label-free once a target is set. With all 47 validation
+Second reveal. The prompt uses labels from all 47 validation photos in every row. The fixed cutoff misses nearly
+half the cracks: nothing ties 0.5 to the inspector's 90%. The smaller samples vary only the threshold fit. With all 47 validation
 photos it sends 63% of tiles to review; with two labelled photos per surface, what it flags
 depends on which two (71% to 92% of the cracks over ten draws, median 86%; a median 65% of
 tiles to review), against a median 52% for a probe fitted on two photos per surface with the
@@ -373,18 +375,18 @@ they over- and under-represent comes along. The environmental note: one embeddin
 
 ## Vote: what screens the new decks?
 
-- **A.** Zero-shot CLIP, threshold 0.5: no labels, start today.
+- **A.** Zero-shot CLIP, use the existing prompt and a fixed threshold of 0.5.
 - **B.** Label 2 photos per surface, probe CLIP, set the threshold on a few more.
 - **C.** Lecture 15's ResNet-18 screen, trained on SDNET2018.
-- **D.** Wait until 137 photos are labelled.
+- **D.** Label 137 training photos and 47 for validation.
 
 Vote alone. Discuss with a neighbor for two minutes. Vote again.
 
 ::: notes
 Peer instruction: individual vote, discussion, revote, then the explanation; never skip it.
-B. A flags only 55% of cracks, with no way to set a threshold an inspector can sign. C was
+B. On this split A flagged 55% of cracks, with no way to set a threshold an inspector can sign. C was
 trained on another owner's photos; its threshold still needs the new owner's. D ends with the
-best screen (AP 0.78, 39% to review) but screens nothing until 137 photos are labelled. B ranks
+best screen (AP 0.78, 39% to review) but needs all 184 labelled photos. B ranks
 about as well as Lecture 15's screen from six photos (AP 0.68 against 0.67), but its threshold
 needs more than two photos per surface: with two, the share of cracks flagged ranged from 79%
 to 95% over ten draws; with four, 83% to 93%. B refits as labels accumulate toward D's. B also

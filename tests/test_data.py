@@ -3,17 +3,20 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import derive_camels
 import derive_craslab
 import derive_ltpp
 import derive_nbi_us
 import derive_portland
+import derive_sdnet2018
 import derive_usgs
 import numpy as np
 import pandas as pd
 
 import bridges
+import sdnet
 
 
 class FlowTest(unittest.TestCase):
@@ -90,6 +93,49 @@ class InventoryTest(unittest.TestCase):
                 invalid.to_csv(path, index=False)
                 with self.assertRaises(ValueError):
                     bridges.read_inventory(path)
+
+
+class FeatureTest(unittest.TestCase):
+    """Validate the mapping between feature rows, tile labels and photographs."""
+
+    def test_photo_split(self) -> None:
+        """Split by photograph even when the frame has a filtered index."""
+        tiles = pd.DataFrame(
+            {"surface": "deck", "photo": np.repeat(np.arange(10), 2)}, index=np.arange(50, 70)
+        )
+        rng = np.random.default_rng(123)
+        part = sdnet.photo_split(tiles, rng)
+        self.assertEqual(set(part), {"train", "val", "test"})
+        self.assertTrue(tiles.assign(part=part).groupby("photo").part.nunique().eq(1).all())
+        with self.assertRaises(ValueError):
+            sdnet.photo_split(tiles.assign(surface="other"), rng)
+
+    def test_feature_cache(self) -> None:
+        """Exercise the actual writer and reader together with a tiny index."""
+        with tempfile.TemporaryDirectory() as tmp:
+            csv = Path(tmp) / "tiles.csv"
+            matrix = Path(tmp) / "features.npy"
+            index = pd.DataFrame({"path": ["a", "b"], "cracked": [0, 1]})
+            index.to_csv(csv, index=False)
+            x = np.array([[1], [2]], dtype=np.float32)
+            meta = {"layer": "head"}
+            with (
+                mock.patch.object(sdnet, "TILES_CSV", csv),
+                mock.patch.object(derive_sdnet2018, "TILES_CSV", csv),
+            ):
+                derive_sdnet2018.write_cache(matrix, x, meta, index)
+                args = (matrix, meta, (2, 1), "derive_sdnet2018.py")
+                np.testing.assert_array_equal(sdnet.load_cache(*args), x)
+                for invalid in (x.astype(float), x * np.nan, x.T):
+                    np.save(matrix, invalid)
+                    with self.assertRaises(ValueError):
+                        sdnet.load_cache(*args)
+                np.save(matrix, x)
+                index.iloc[::-1].to_csv(csv, index=False)
+                with self.assertRaisesRegex(ValueError, "index changed"):
+                    sdnet.load_cache(*args)
+                with self.assertRaisesRegex(ValueError, "index changed"):
+                    derive_sdnet2018.write_cache(matrix, x, meta, index)
 
 
 class DerivationTest(unittest.TestCase):

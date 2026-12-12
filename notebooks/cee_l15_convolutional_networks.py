@@ -230,10 +230,18 @@ def _(mo):
 
 
 @app.cell
-def _(FEATURES, SURFACES, TILES_CSV, np, pd):
+def _(FEATURES, SURFACES, TILES_CSV, hashlib, np, pd):
+    import json as _json
+
     df = pd.read_csv(TILES_CSV)
+    _meta = _json.loads(FEATURES.with_suffix(".json").read_text())
+    # The original feature caches predate fingerprints and use this exact tile order.
+    _original = "edba8da1294eed84ddc6c624828913bae0ef0e3e88f86586070552dda787de92"
+    if hashlib.sha256(TILES_CSV.read_bytes()).hexdigest() != _meta.get("index_sha256", _original):
+        raise ValueError("tile index changed since the feature cache was made")
     feats = np.load(FEATURES)  # ResNet-18 (ImageNet) pooled features, one row per tile
-    assert feats.shape == (len(df), 512), feats.shape
+    if feats.shape != (len(df), 512) or feats.dtype != np.float32 or not np.isfinite(feats).all():
+        raise ValueError("expected 512 finite float32 features per tile")
     y = df["cracked"].to_numpy()
     _by = df.groupby("surface").agg(
         photos=("photo", "nunique"), tiles=("path", "size"), cracked=("cracked", "mean")
@@ -277,15 +285,20 @@ def _(
 
     def photo_split(df, rng):
         """Whole photos to train/val/test, 60/20/20% of each surface's photos."""
+        if not df["surface"].isin(SURFACES).all() or df["photo"].isna().any():
+            raise ValueError("every tile needs a known surface and photo")
+        if (df.groupby("photo")["surface"].nunique() > 1).any():
+            raise ValueError("a photo belongs to multiple surfaces")
         part = np.empty(len(df), dtype=object)
         for surface in SURFACES:
-            g = df[df["surface"] == surface]
+            rows = (df["surface"] == surface).to_numpy()
+            g = df.loc[rows]
             photos = np.array(sorted(g["photo"].unique()))
             rng.shuffle(photos)
             a, b = (round(f * len(photos)) for f in SPLIT)
             role = dict.fromkeys(photos[:a], "train") | dict.fromkeys(photos[a:b], "val")
             role |= dict.fromkeys(photos[b:], "test")
-            part[g.index] = g["photo"].map(role).to_numpy()
+            part[rows] = g["photo"].map(role).to_numpy()
         return part
 
     return backbone, mosaic, photo_split, preprocess, read_tile
@@ -784,10 +797,16 @@ def _(
     def threshold_for(p, y, recall=RECALL):
         """The highest threshold that flags at least `recall` of the cracked tiles (p >= t).
 
-        Flag the top ceil(recall n) scores; floor((1 - 0.9) n) would be one too small whenever
-        n is a multiple of 10 (1 - 0.9 is 0.0999... in floating point)."""
+        Use the decimal target exactly so 0.07 of 100 positives means seven.
+        """
+        import math
+        from fractions import Fraction
+
         pos = np.sort(p[y == 1])
-        return float(pos[len(pos) - int(np.ceil(recall * len(pos) - 1e-9))])
+        if not len(pos) or not 0 < recall <= 1:
+            raise ValueError("need positive labels and recall in (0, 1]")
+        required = math.ceil(Fraction(str(recall)) * len(pos))
+        return float(pos[-required])
 
     def scores(p, y, t):
         flag = p >= t

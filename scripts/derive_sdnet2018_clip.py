@@ -21,7 +21,6 @@ Usage: PYTHONHASHSEED=0 pixi run -e aml-env python scripts/derive_sdnet2018_clip
 
 from __future__ import annotations
 
-import json
 import os
 
 # Read once, when huggingface_hub is first imported (by transformers): no usage reports.
@@ -31,7 +30,7 @@ import numpy as np
 import pandas as pd
 import torch
 import transformers
-from derive_sdnet2018 import DERIVED, RAW, TILES_CSV
+from derive_sdnet2018 import DERIVED, RAW, TILES_CSV, write_cache
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
@@ -85,12 +84,6 @@ def main() -> None:
     torch.manual_seed(0)
     df = pd.read_csv(TILES_CSV)
     feats = features(df["path"].tolist())
-    if not np.isfinite(feats).all():
-        raise ValueError("non-finite features")
-    part = FEATURES.with_suffix(".npy.part")
-    with part.open("wb") as fh:
-        np.save(fh, feats)
-    part.rename(FEATURES)
     meta = {
         "model": MODEL,
         "revision": REVISION,
@@ -98,10 +91,8 @@ def main() -> None:
         "layer": LAYER,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
-        "shape": list(feats.shape),
     }
-    FEATURES.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"{FEATURES.name}: {feats.shape}")
+    write_cache(FEATURES, feats, meta, df)
 
 
 if __name__ == "__main__":

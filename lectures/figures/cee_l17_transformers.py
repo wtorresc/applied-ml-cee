@@ -42,7 +42,7 @@ from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, trainers
 from torch import nn
 from torch.nn import functional as F  # noqa: N812 (PyTorch's convention)
 from torch.utils.data import DataLoader, Dataset
-from torchvision.models import ViT_B_16_Weights, vit_b_16
+from torchvision.models import vit_b_16
 from transformers import (
     AutoModelForMaskedLM,
     AutoTokenizer,
@@ -53,30 +53,21 @@ from transformers import (
 import aml_style
 import concrete
 import title_art
-from common import DATA_DIR, parse_out_dir, require, seed_all, write_numbers, write_tex_macros
+from common import parse_out_dir, seed_all, write_numbers, write_tex_macros
 from osha import TRAIN_YEARS, osha, training
 from probes import fit_probe, scores, threshold_for
 from sdnet import (
-    IMAGENET_MEAN,
-    IMAGENET_STD,
     SIZE,
+    VIT_WEIGHTS,
     backbone,
     load,
+    load_vit,
     photo_split,
     preprocess,
     read_tile,
 )
 
 SEED = 17
-VIT_FEATURES = DATA_DIR / "derived" / "sdnet2018_vit_b_16.npy"
-VIT_WEIGHTS = ViT_B_16_Weights.IMAGENET1K_V1
-VIT_CACHE = {  # what the ViT cache's JSON must record (scripts/derive_sdnet2018_vit.py)
-    "weights": "torchvision ViT_B_16_Weights.IMAGENET1K_V1",
-    "url": VIT_WEIGHTS.url,
-    "preprocess": f"resize {SIZE}x{SIZE} bilinear antialias; "
-    f"ImageNet mean {IMAGENET_MEAN} std {IMAGENET_STD}",
-    "layer": "class token after the encoder's final layer norm (heads replaced by identity)",
-}
 TAUS = (0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0)  # attention temperatures tried (squared z-units)
 TOP_KEYS = 8  # keys shown in the one picture
 PATCH = 16  # ViT-B/16's patch, pixels
@@ -95,34 +86,6 @@ VERIFY_TILE = "D/CD/7001-21.jpg"  # Lecture 15's filter tile: the block is check
 def device() -> torch.device:
     """The GPU if there is one."""
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def load_cache(path: Path, want: dict[str, object], rows: int, hint: str) -> np.ndarray:
-    """A feature cache, loaded only if its JSON records the model and preprocessing expected.
-
-    The same check as ``sdnet.load`` makes for Lecture 15's cache (duplicated in Lecture 18's
-    script until ``sdnet`` offers it).
-
-    Args:
-        path: The ``.npy`` cache; its metadata is the ``.json`` beside it.
-        want: Fields the metadata must record exactly (weights, preprocessing, layer).
-        rows: Tiles in the index: the cache must have one row per tile.
-        hint: The script that writes the cache.
-
-    Returns:
-        The features, one row per tile.
-
-    Raises:
-        ValueError: If a field or the shape differs from what is expected.
-    """
-    meta = json.loads(require(path.with_suffix(".json"), hint).read_text())
-    bad = {k: (meta.get(k), v) for k, v in want.items() if meta.get(k) != v}
-    if bad:
-        raise ValueError(f"{path.name} was not made as this script expects: {bad}")
-    feats = np.load(require(path, hint))
-    if feats.shape[0] != rows or list(feats.shape) != meta.get("shape"):
-        raise ValueError(f"{path.name}: shape {feats.shape}, metadata {meta.get('shape')}")
-    return feats
 
 
 # --------------------------------------------------------------------------------------------
@@ -1153,12 +1116,7 @@ def vision_numbers(out_dir: Path) -> dict[str, object]:
         The vision half of numbers.json.
     """
     tiles, rfeat = load()
-    vfeat = load_cache(
-        VIT_FEATURES,
-        VIT_CACHE | {"shape": [len(tiles), 768]},
-        len(tiles),
-        "scripts/derive_sdnet2018_vit.py",
-    )
+    vfeat = load_vit(len(tiles))
     part = photo_split(tiles, np.random.default_rng((0, 15)))  # Lecture 15's split, exactly
     y = tiles["cracked"].to_numpy()
     res, vit_s = screen(rfeat, y, part, tiles), screen(vfeat, y, part, tiles)

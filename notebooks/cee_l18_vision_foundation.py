@@ -402,9 +402,13 @@ def _(mo):
 
     | Option | Labels needed |
     |:-------|:--------------|
-    | Zero-shot: describe the classes in words | none |
+    | Fixed prompt, fixed cutoff | none to fit |
     | Probe on a pretrained model | a few photos |
-    | Lecture 15's screen | 137 photos, labelled |
+    | Lecture 15's screen | 137 train + 47 validation |
+
+    A prompt picked in advance needs no local labels to score a tile. In this experiment
+    we compare four prompts using the 47 validation photos. That choice uses labels even
+    when we then fix the cutoff at 0.5.
 
     Labelling is the cost an owner sees first: an inspector marking every tile of a photo as
     cracked or not takes a while, and someone must check the marks. A foundation model trained
@@ -442,15 +446,20 @@ def _(
 
     def photo_split(df, rng):
         """Whole photos to train/val/test: 60/20/20% of each surface's photos (Lecture 15)."""
+        if not df["surface"].isin(SURFACES).all() or df["photo"].isna().any():
+            raise ValueError("every tile needs a known surface and photo")
+        if (df.groupby("photo")["surface"].nunique() > 1).any():
+            raise ValueError("a photo belongs to multiple surfaces")
         part = np.empty(len(df), dtype=object)
         for surface in SURFACES:
-            g = df[df["surface"] == surface]
+            rows = (df["surface"] == surface).to_numpy()
+            g = df.loc[rows]
             photos = np.array(sorted(g["photo"].unique()))
             rng.shuffle(photos)
             a, b = (round(f * len(photos)) for f in SPLIT)
             role = dict.fromkeys(photos[:a], "train") | dict.fromkeys(photos[a:b], "val")
             role |= dict.fromkeys(photos[b:], "test")
-            part[g.index] = g["photo"].map(role).to_numpy()
+            part[rows] = g["photo"].map(role).to_numpy()
         return part
 
     def load_tiles():
@@ -459,8 +468,13 @@ def _(
         Raises:
             ValueError: If a cache was made with other weights, model, or preprocessing.
         """
+        import hashlib
+
         hint = "run `bash scripts/fetch_sdnet2018.sh`, then `python scripts/derive_sdnet2018.py`"
         df = pd.read_csv(require(TILES_CSV, hint))
+        digest = hashlib.sha256(TILES_CSV.read_bytes()).hexdigest()
+        # Legacy caches used this exact tile table before recording fingerprints.
+        original = "edba8da1294eed84ddc6c624828913bae0ef0e3e88f86586070552dda787de92"
         imagenet = f"resize 224x224 bilinear antialias; ImageNet mean {MEAN} std {STD}"
         caches = (  # what each cache's JSON must record: model, preprocessing, layer, shape
             (R18_FEATURES, hint, {"weights": "torchvision ResNet18_Weights.IMAGENET1K_V1",
@@ -485,8 +499,11 @@ def _(
             bad = {k: (meta.get(k), v) for k, v in want.items() if meta.get(k) != v}
             if bad:
                 raise ValueError(f"{path.name} was not made as this notebook expects: {bad}")
+            if digest != meta.get("index_sha256", original):
+                raise ValueError(f"{path.name} was made for a different tile index")
             f = np.load(require(path, hint_f))
-            assert f.shape == tuple(want["shape"]), f.shape
+            if f.shape != tuple(want["shape"]) or f.dtype != np.float32 or not np.isfinite(f).all():
+                raise ValueError(f"{path.name} has an invalid feature matrix")
             feats.append(f)
         return df, *feats
 
@@ -508,7 +525,7 @@ def _(SURFACES, load_tiles, np, photo_split):
     print(f"{len(tiles):,} tiles from {tiles['photo'].nunique()} photos; photos per set {_photos}")
     print(f"training photos per surface: {train_photos}; test tiles {int(is_test.sum()):,}")
     assert len(tiles) == 56_092 and tiles["photo"].nunique() == 230
-    assert _photos == {"train": 137, "val": 47, "test": 46}  # "137 labelled photos"
+    assert _photos == {"train": 137, "val": 47, "test": 46}
     assert train_photos == {"deck": 32, "wall": 43, "pavement": 62}  # the notes: 32, 43, 62
     assert int(is_test.sum()) == 11_208
     assert (
@@ -555,11 +572,15 @@ def _(
     def threshold_for(p, y, recall=RECALL):
         """The highest threshold that flags at least ``recall`` of the cracked tiles (p >= t).
 
-        Flag the top ceil(recall n) scores; floor((1 - 0.9) n) would be one too small whenever n
-        is a multiple of 10 (1 - 0.9 is 0.0999... in floating point).
+        Use the decimal target exactly so 0.07 of 100 positives means seven.
         """
+        from fractions import Fraction
+
         pos = np.sort(p[y == 1])
-        return float(pos[len(pos) - math.ceil(recall * len(pos) - 1e-9)])
+        if not len(pos) or not 0 < recall <= 1:
+            raise ValueError("need positive labels and recall in (0, 1]")
+        required = math.ceil(Fraction(str(recall)) * len(pos))
+        return float(pos[-required])
 
     def scores(p, y, t):
         """Ranking and decision metrics of probabilities ``p`` for labels ``y`` at threshold ``t``."""
@@ -621,11 +642,13 @@ def _(
                                          0.9064061384725196),
     }  # fmt: skip
     for _k, _v in _want.items():
-        close(
-            full_probes[_k],
-            dict(zip(("auc", "ap", "recall", "review", "acc"), _v, strict=True)),
-            EXACT,
-        )
+        _expected = dict(zip(("auc", "ap", "recall", "review", "acc"), _v, strict=True))
+        # The ResNet ranking moves by 1.64e-6 in AP on one CPU thread.
+        # Keep the same tolerance as Lecture 17 for that metric alone.
+        if _k == "ResNet-18 probe (Lecture 15)":
+            _ap = _expected.pop("ap")
+            assert abs(full_probes[_k]["ap"] - _ap) <= 1e-5
+        close(full_probes[_k], _expected, EXACT)
         assert full_probes[_k]["n"] == 11_208 and shown(100 * full_probes[_k]["prevalence"], "14")
     _r18 = full_probes["ResNet-18 probe (Lecture 15)"]
     # Lecture 15's screen, quoted today: AP 0.67, 51% of tiles to review
@@ -1236,7 +1259,7 @@ def _(mo):
     ### Your turn: predict four failures
 
     1. Reword the zero-shot prompts.
-    2. Screen with zero-shot and no labels at all.
+    2. Use the selected prompt with a fixed threshold of 0.5.
     3. Click 1, 3, or 5 times on a crack's centreline (SAM, §6).
     4. Click once inside a building (SpaceNet 8, §6).
 
@@ -1302,7 +1325,7 @@ def _(
     zs = {
         "val_ap": _val_ap,
         "best": _best,
-        "at_half": scores(_p[is_test], y_tile[is_test], 0.5),  # no labels at all
+        "at_half": scores(_p[is_test], y_tile[is_test], 0.5),  # no threshold tuning
         "at_90": scores(_p[is_test], y_tile[is_test], _t90),  # threshold set on labelled val photos
         "t90": _t90,
         "by_surface": {
@@ -1368,12 +1391,11 @@ def _(PROMPTS, mo, zs):
     |:------------------------------|-------------:|
 {_rows}
 
-    The pair is chosen on the validation photos ({zs["best"]}), and the test photos are scored
-    once: average precision {zs["at_half"]["ap"]:.2f} (AUC {zs["at_half"]["auc"]:.2f}), against
-    Lecture 15's ResNet-18 probe, 0.67. With no labels the natural threshold is $p = 0.5$: it
+    The pair is chosen on the validation photos ({zs["best"]}), and its test average precision is {zs["at_half"]["ap"]:.2f} (AUC {zs["at_half"]["auc"]:.2f}), against
+    Lecture 15's ResNet-18 probe, 0.67. With that prompt, fix the threshold at $p = 0.5$: it
     flags {100 * zs["at_half"]["recall"]:.0f}% of cracked tiles and sends
     {100 * zs["at_half"]["review"]:.0f}% of tiles to review. Set to flag 90% on labelled
-    validation photos (so not label-free anymore), it flags {100 * zs["at_90"]["recall"]:.0f}%
+    validation photos, it flags {100 * zs["at_90"]["recall"]:.0f}%
     and sends {100 * zs["at_90"]["review"]:.0f}% to review, against ResNet-18's 51%.
     """)
     return
@@ -1549,19 +1571,18 @@ def _(SURFACE_NOUN, few_shot, mo, zs):
     _z2, _p2 = few_shot[2]["zero_shot"], few_shot[2]
     _pct = lambda _v: f"{100 * _v:.0f}"  # noqa: E731
     mo.md(f"""
-    ### Reveal 2: no labels, no threshold
+    ### Reveal 2: a fixed cutoff misses many cracks
 
     | Zero-shot CLIP, test photos | Cracks flagged | Tiles to review |
     |:----------------------------|---------------:|----------------:|
-    | Threshold 0.5 (no labels at all) | {_pct(zs["at_half"]["recall"])}% | {_pct(zs["at_half"]["review"])}% |
+    | Threshold 0.5 (fixed) | {_pct(zs["at_half"]["recall"])}% | {_pct(zs["at_half"]["review"])}% |
     | Threshold set on 47 labelled validation photos | {_pct(zs["at_90"]["recall"])}% | {_pct(zs["at_90"]["review"])}% |
     | ... on 2 labelled photos per surface (10 draws) | {_pct(_z2["recall"]["range"][0])}–{_pct(_z2["recall"]["range"][1])}% | {_pct(_z2["review"]["range"][0])}–{_pct(_z2["review"]["range"][1])}% |
     | By surface, the 47-photo threshold: decks / walls / pavements | {_rec} | {_rev} |
 
-    Without labels, the only threshold is the softmax's 0.5, and it misses
+    The prompt uses labels from all 47 validation photos in every row. The fixed cutoff misses
     {_pct(1 - zs["at_half"]["recall"])}% of the cracks: nothing ties 0.5 to the inspector's 90%.
-    Setting the threshold for 90% needs labelled photos, so zero-shot is not label-free once a
-    target is set. With all 47 validation photos it sends {_pct(zs["at_90"]["review"])}% of tiles
+    The smaller samples vary only the threshold fit. With all 47 validation photos it sends {_pct(zs["at_90"]["review"])}% of tiles
     to review; with two labelled photos per surface (the draws of the few-label probes, below),
     what it flags depends on which two: {_pct(_z2["recall"]["range"][0])}% to
     {_pct(_z2["recall"]["range"][1])}% of the cracks over ten draws (median
@@ -1598,7 +1619,7 @@ def _(SURFACE_NOUN, few_shot, shown, zs):
 @app.cell
 def _(mo):
     mo.md(r"""
-    ### A few labels beat no labels
+    ### Few-shot probes beat the prompt here
 
     Probes (Lecture 15's logistic regression) on CLIP's image embeddings, fitted as an owner
     with $k$ labelled photos per surface would fit them, $k$ = 1, 2, 4, 8, 16. For each $k$, ten
@@ -2020,7 +2041,7 @@ def _(PALETTE, SHOTS, SHOT_DRAWS, few_shot, full_probes, plt, shown, train_photo
                      [few_shot[_k]["ap"]["range"][1] for _k in _ks], color=PALETTE[0], alpha=0.15)  # fmt: skip
     _ax.plot(_ks, [_med[_k] for _k in _ks], color=PALETTE[0], marker="o", lw=2,
              label=f"CLIP probe, k photos per surface ({len(SHOT_DRAWS)} draws; band: range)")  # fmt: skip
-    _ax.axhline(_zero, color=PALETTE[1], ls="--", lw=2, label="CLIP zero-shot: no labels")
+    _ax.axhline(_zero, color=PALETTE[1], ls="--", lw=2, label="CLIP, prompt chosen on validation")
     for (_name, _ap), _mk, _col in zip(
         ((("CLIP probe, all photos"), _all), ("ViT-B/16 probe (Lecture 17)", _vit),
          ("ResNet-18 probe (Lecture 15)", _r18)),
@@ -2152,7 +2173,7 @@ def _(few_shot, full_probes, knn_res, mo, shown, zs):
 
     | Adaptation of CLIP | Labels | AP | Tiles to review |
     |:-------------------|:-------|---:|----------------:|
-    | Zero-shot, threshold 0.5 | none | {zs["at_half"]["ap"]:.2f} | {100 * zs["at_half"]["review"]:.0f}% |
+    | Zero-shot, threshold 0.5 | prompt selection | {zs["at_half"]["ap"]:.2f} | {100 * zs["at_half"]["review"]:.0f}% |
     | Nearest neighbours (k = {knn_res["k"]}) | all training photos | {knn_res["ap"]:.2f} | {100 * knn_res["review"]:.0f}% |
     | Linear probe | all training photos | {_clip["ap"]:.2f} | {100 * _clip["review"]:.0f}% |
     | Linear probe | 2 + 2 photos per surface | {_two["ap"]["median"]:.2f} | {100 * _two["review"]["median"]:.0f}% |
@@ -2721,10 +2742,10 @@ def _(cache_check, mo):
 
     ### Vote: what screens the new decks?
 
-    - **A.** Zero-shot CLIP, threshold 0.5: no labels, start today.
+    - **A.** Zero-shot CLIP, use the existing prompt and a fixed threshold of 0.5.
     - **B.** Label 2 photos per surface, probe CLIP, set the threshold on a few more.
     - **C.** Lecture 15's ResNet-18 screen, trained on SDNET2018.
-    - **D.** Wait until 137 photos are labelled.
+    - **D.** Label 137 training photos and 47 for validation.
 
     Vote alone. Discuss with a neighbour for two minutes. Vote again.
     """)
@@ -2740,8 +2761,7 @@ def _(few_shot, full_probes, mo, zs):
         **B.** A flags only {100 * zs["at_half"]["recall"]:.0f}% of cracks, with no way to set a
         threshold an inspector can sign. C was trained on another owner's photos; its threshold
         still needs the new owner's. D ends with the best screen (AP {_clip["ap"]:.2f},
-        {100 * _clip["review"]:.0f}% of tiles to review) but screens nothing until 137 photos are
-        labelled. B ranks about as well as Lecture 15's screen from six photos (AP
+        {100 * _clip["review"]:.0f}% of tiles to review) but needs all 184 labelled photos. B ranks about as well as Lecture 15's screen from six photos (AP
         {few_shot[2]["ap"]["median"]:.2f} against 0.67), but its threshold needs more than two
         photos per surface: with two, the share of cracks flagged ranged from
         {100 * few_shot[2]["recall"]["range"][0]:.0f}% to

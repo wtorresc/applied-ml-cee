@@ -8,6 +8,7 @@ import pandas as pd
 
 import camels
 import common
+import probes
 
 
 class ForecastTest(unittest.TestCase):
@@ -78,3 +79,22 @@ class MetricTest(unittest.TestCase):
         self.assertEqual(camels.nse(obs, np.full(4, 2)), 0)
         with self.assertRaises(ValueError):
             camels.nse(np.ones(4), obs)
+
+    def test_recall_rank(self) -> None:
+        """Round decimal targets up exactly and include ties at the cutoff."""
+        p = np.linspace(0, 1, 100)
+        y = np.ones(100)
+        self.assertEqual(probes.threshold_for(p, y, 0.07), p[-7])
+        self.assertEqual(probes.threshold_for(p, y, 0.070000000001), p[-8])
+        self.assertEqual(probes.threshold_for(np.array([0.4, 0.4, 0.8]), y[:3], 0.5), 0.4)
+
+    def test_invalid_probe_inputs(self) -> None:
+        """Reject overlapping splits and invalid target populations."""
+        mask = np.array([True, False])
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            probes.fit_probe(np.ones((2, 1)), np.array([0, 1]), mask, mask)
+        for labels in ([0, 0], [1, 2], [1]):
+            with self.assertRaises(ValueError):
+                probes.threshold_for(np.array([0.1, 0.2]), np.array(labels))
+        with self.assertRaises(ValueError):
+            probes.threshold_for(np.array([0.5]), np.ones(1), 0)

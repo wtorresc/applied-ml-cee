@@ -12,7 +12,7 @@ Reads the tile index ``data/derived/sdnet2018_tiles.csv`` and the tiles under
 - ``sdnet2018_vit_b_16.json``: the weights, preprocessing, and library versions.
 
 The weights' terms are those of ResNet-18's (BSD-3 code; ImageNet weights for research and
-education), which suit this course (candidate, 2026-11-16 and 2026-11-18).
+education), which suit this course.
 
 Usage: PYTHONHASHSEED=0 pixi run -e aml-env python scripts/derive_sdnet2018_vit.py
 (on the GPU, a few minutes; decoding the JPEGs dominates)
@@ -20,13 +20,11 @@ Usage: PYTHONHASHSEED=0 pixi run -e aml-env python scripts/derive_sdnet2018_vit.
 
 from __future__ import annotations
 
-import json
-
 import numpy as np
 import pandas as pd
 import torch
 import torchvision
-from derive_sdnet2018 import DERIVED, MEAN, SIZE, STD, TILES_CSV, Tiles
+from derive_sdnet2018 import DERIVED, MEAN, SIZE, STD, TILES_CSV, Tiles, write_cache
 from torch.utils.data import DataLoader
 from torchvision.models import ViT_B_16_Weights, vit_b_16
 
@@ -57,12 +55,6 @@ def main() -> None:
     torch.manual_seed(0)
     df = pd.read_csv(TILES_CSV)
     feats = features(df["path"].tolist())
-    if not np.isfinite(feats).all():
-        raise ValueError("non-finite features")
-    part = FEATURES.with_suffix(".npy.part")
-    with part.open("wb") as fh:
-        np.save(fh, feats)
-    part.rename(FEATURES)
     meta = {
         "weights": "torchvision ViT_B_16_Weights.IMAGENET1K_V1",
         "url": WEIGHTS.url,
@@ -70,10 +62,8 @@ def main() -> None:
         "layer": "class token after the encoder's final layer norm (heads replaced by identity)",
         "torch": torch.__version__,
         "torchvision": torchvision.__version__,
-        "shape": list(feats.shape),
     }
-    FEATURES.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"{FEATURES.name}: {feats.shape}")
+    write_cache(FEATURES, feats, meta, df)
 
 
 if __name__ == "__main__":

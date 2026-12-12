@@ -17,8 +17,8 @@ writes, in ``data/derived/``:
   the resolution the weights were trained at) and normalized with ImageNet's mean and std.
 - ``sdnet2018_resnet18.json``: the weights, preprocessing, and library versions.
 
-The weights' licence (BSD-3 code, ImageNet terms for research and education) suits this course
-(candidate, 2026-11-16). On the 28-core CPU this takes about 6 minutes at 14 threads.
+The weights' licence (BSD-3 code, ImageNet terms for research and education) suits this course.
+On the 28-core CPU this takes about 6 minutes at 14 threads.
 
 Usage: PYTHONHASHSEED=0 pixi run -e aml-env python scripts/derive_sdnet2018.py [--threads 14]
 (string hashing is fixed only when PYTHONHASHSEED is set before Python starts; nothing
@@ -28,6 +28,7 @@ here depends on it, but the course's scripts all run that way)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -159,6 +160,45 @@ def features(paths: list[str], threads: int) -> np.ndarray:
     return feats.astype(np.float32)
 
 
+def write_cache(
+    path: Path, features: np.ndarray, metadata: dict[str, object], index: pd.DataFrame
+) -> None:
+    """Write a feature cache together with its tile order and provenance.
+
+    Args:
+        path: Destination .npy file.
+        features: Matrix produced in index order.
+        metadata: Model, layer, preprocessing and software versions.
+        index: The exact tile table used for inference.
+
+    Raises:
+        ValueError: If the matrix is invalid or the index changed during inference.
+    """
+    if features.ndim != 2 or len(features) != len(index):
+        raise ValueError(f"{path}: expected one feature vector per tile")
+    if features.dtype != np.float32 or not np.isfinite(features).all():
+        raise ValueError(f"{path}: expected finite float32 features")
+    csv = TILES_CSV.read_bytes()
+    if csv != index.to_csv(index=False).encode("utf-8"):
+        raise ValueError("tile index changed during feature extraction")
+    record = {
+        **metadata,
+        "shape": list(features.shape),
+        "index_sha256": hashlib.sha256(csv).hexdigest(),
+    }
+    meta_path = path.with_suffix(".json")
+    meta_part = meta_path.with_suffix(".json.part")
+    meta_part.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    part = path.with_suffix(".npy.part")
+    with part.open("wb") as stream:
+        np.save(stream, features, allow_pickle=False)
+    # Leave no old metadata that could validate a new matrix after interruption.
+    meta_path.unlink(missing_ok=True)
+    part.replace(path)
+    meta_part.replace(meta_path)
+    print(f"{path.name}: {features.shape}")
+
+
 def main() -> None:
     """Write the tile index and the feature cache."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -176,12 +216,6 @@ def main() -> None:
     print(f"{TILES_CSV.name}: {len(df):,} tiles, {df['photo'].nunique()} photos")
 
     feats = features(df["path"].tolist(), threads)
-    if not np.isfinite(feats).all():
-        raise ValueError("non-finite features")
-    part = FEATURES.with_suffix(".npy.part")
-    with part.open("wb") as fh:
-        np.save(fh, feats)
-    part.rename(FEATURES)
     meta = {
         "weights": "torchvision ResNet18_Weights.IMAGENET1K_V1",
         "url": ResNet18_Weights.IMAGENET1K_V1.url,
@@ -189,10 +223,8 @@ def main() -> None:
         "layer": "global average pool (fc replaced by identity)",
         "torch": torch.__version__,
         "torchvision": torchvision.__version__,
-        "shape": list(feats.shape),
     }
-    FEATURES.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"{FEATURES.name}: {feats.shape}")
+    write_cache(FEATURES, feats, meta, df)
 
 
 if __name__ == "__main__":

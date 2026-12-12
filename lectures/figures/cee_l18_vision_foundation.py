@@ -24,7 +24,6 @@ split is Lecture 15's, exactly.
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from dataclasses import dataclass
@@ -39,15 +38,14 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 from torch.nn import functional as F  # noqa: N812 (PyTorch's convention)
-from torchvision.models import ViT_B_16_Weights
 
 import aml_style
 import crack3d
 import spacenet8
 import title_art
-from common import DATA_DIR, parse_out_dir, require, seed_all, write_numbers
+from common import DATA_DIR, parse_out_dir, seed_all, write_numbers
 from probes import fit_probe, scores, threshold_for
-from sdnet import IMAGENET_MEAN, IMAGENET_STD, SIZE, load, photo_split, read_tile
+from sdnet import load, load_cache, load_vit, photo_split, read_tile
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")  # read when huggingface_hub is imported
 import transformers
@@ -64,14 +62,6 @@ CLIP_CACHE = {  # what the cache's JSON must record: model, revision, preprocess
     "preprocess": "CLIPImageProcessor: shorter side 336, centre crop 336, CLIP mean/std",
     "layer": "get_image_features(...).pooler_output: the projected image embedding (768), "
     "not normalized",
-}
-VIT_FEATURES = DATA_DIR / "derived" / "sdnet2018_vit_b_16.npy"
-VIT_CACHE = {  # Lecture 17's cache: torchvision's ViT-B/16 on Lecture 15's preprocessing
-    "weights": "torchvision ViT_B_16_Weights.IMAGENET1K_V1",
-    "url": ViT_B_16_Weights.IMAGENET1K_V1.url,
-    "preprocess": f"resize {SIZE}x{SIZE} bilinear antialias; "
-    f"ImageNet mean {IMAGENET_MEAN} std {IMAGENET_STD}",
-    "layer": "class token after the encoder's final layer norm (heads replaced by identity)",
 }
 SURFACE_NOUN = {"deck": "bridge deck", "wall": "concrete wall", "pavement": "pavement"}
 # Prompt sets: (clean, cracked). "{s}" is the tile's surface; the set is chosen on validation.
@@ -100,34 +90,6 @@ KNN_LADDER = (1, 2, 5, 10, 25, 50, 100, 200, 400, 800, 1600, 3200)
 def device() -> torch.device:
     """The GPU if there is one."""
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def load_cache(path: Path, want: dict[str, object], rows: int, hint: str) -> np.ndarray:
-    """A feature cache, loaded only if its JSON records the model and preprocessing expected.
-
-    The same check as ``sdnet.load`` makes for Lecture 15's cache (duplicated in Lecture 17's
-    script until ``sdnet`` offers it).
-
-    Args:
-        path: The ``.npy`` cache; its metadata is the ``.json`` beside it.
-        want: Fields the metadata must record exactly (model, revision, preprocessing, layer).
-        rows: Tiles in the index: the cache must have one row per tile.
-        hint: The script that writes the cache.
-
-    Returns:
-        The features, one row per tile.
-
-    Raises:
-        ValueError: If a field or the shape differs from what is expected.
-    """
-    meta = json.loads(require(path.with_suffix(".json"), hint).read_text())
-    bad = {k: (meta.get(k), v) for k, v in want.items() if meta.get(k) != v}
-    if bad:
-        raise ValueError(f"{path.name} was not made as this script expects: {bad}")
-    feats = np.load(require(path, hint))
-    if feats.shape[0] != rows or list(feats.shape) != meta.get("shape"):
-        raise ValueError(f"{path.name}: shape {feats.shape}, metadata {meta.get('shape')}")
-    return feats
 
 
 # --------------------------------------------------------------------------------------------
@@ -183,7 +145,7 @@ def zero_shot(
 
 
 def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarray) -> dict:
-    """Each prompt set on validation photos; the best one tested once, at two thresholds."""
+    """Choose the prompt by validation AP. Compare test prompts only as a sensitivity check."""
     y = df["cracked"].to_numpy()
     surf = df["surface"].to_numpy()
     val, test = part == "val", part == "test"
@@ -199,7 +161,7 @@ def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarra
         "val_ap": val_ap,
         "best": best,
         "prompts": list(PROMPTS[best]),
-        "at_half": scores(p[test], y[test], 0.5),  # no labels at all
+        "at_half": scores(p[test], y[test], 0.5),  # no threshold tuning
         "at_90": scores(p[test], y[test], t90),  # threshold set on labelled validation photos
         "t90": t90,
         "by_surface": {
@@ -756,7 +718,7 @@ def shots_figure(
         color=aml_style.PALETTE[1],
         ls="--",
         lw=2,
-        label="CLIP zero-shot: no labels",
+        label="CLIP, prompt chosen on validation",
     )
     for (name, ap), mk, col in zip(
         refs.items(),
@@ -947,13 +909,10 @@ def main() -> None:
     part = photo_split(df, np.random.default_rng((0, 15)))  # Lecture 15's split, exactly
     feats = {
         "clip": load_cache(
-            CLIP_FEATURES, CLIP_CACHE | {"shape": [len(df), 768]}, len(df),
-            "scripts/derive_sdnet2018_clip.py",
+            CLIP_FEATURES, CLIP_CACHE, (len(df), 768),
+            "derive_sdnet2018_clip.py",
         ),
-        "vit": load_cache(
-            VIT_FEATURES, VIT_CACHE | {"shape": [len(df), 768]}, len(df),
-            "scripts/derive_sdnet2018_vit.py",
-        ),
+        "vit": load_vit(len(df)),
         "resnet": rfeat,
     }  # fmt: skip
     numbers = clip_numbers(clip(), feats["clip"], df, part, out_dir)
