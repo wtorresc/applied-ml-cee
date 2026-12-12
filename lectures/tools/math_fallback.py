@@ -60,7 +60,7 @@ def _a(tag: str) -> str:
     return f"{{{NS['a']}}}{tag}"
 
 
-def _val(el: ET.Element | None, child: str, default: str | None = None) -> str | None:
+def _val(el: ET.Element | None, child: str, default: str = "") -> str:
     """``m:val`` of an OMML property child, e.g. ``chr`` of ``m:naryPr``."""
     if el is None:
         return default
@@ -265,7 +265,8 @@ def _fraction(el: ET.Element, in_eqarr: bool) -> str:
     kind = _val(el.find(_m("fPr")), "type", "bar")
     num, den = _sub(el, "num", in_eqarr), _sub(el, "den", in_eqarr)
     if kind == "lin":
-        return f"{num}/{den}"
+        # A bare slash changes 1/(n+1) into 1/n+1. Keep both groups.
+        return rf"\tfrac{{{num}}}{{{den}}}"
     if kind == "skw":
         return f"{{}}^{{{num}}}\\!/\\!{{}}_{{{den}}}"
     if kind == "noBar":
@@ -417,16 +418,16 @@ def _overlay(base: Level, ppr: ET.Element | None) -> Level:
     size, bullet, spc = base.size, base.bullet, base.spc_bef
     defr = ppr.find(_a("defRPr"))
     if defr is not None and defr.get("sz"):
-        size = int(defr.get("sz"))
+        size = int(defr.attrib["sz"])
     if ppr.find(_a("buNone")) is not None:
         bullet = None
-    elif ppr.find(_a("buChar")) is not None:
-        bullet = ppr.find(_a("buChar")).get("char")
+    elif (char := ppr.find(_a("buChar"))) is not None:
+        bullet = char.get("char")
     elif ppr.find(_a("buAutoNum")) is not None:
         bullet = "#"
     pts = ppr.find(f"{_a('spcBef')}/{_a('spcPts')}")
     if pts is not None:
-        spc = int(pts.get("val")) / 100
+        spc = int(pts.attrib["val"]) / 100
     return Level(mar_l, indent, size, bullet, spc)
 
 
@@ -516,7 +517,7 @@ def _text_run(r: ET.Element) -> tuple[str, int | None]:
         if rpr.get("i") in {"1", "true"}:
             text = rf"\textit{{{text}}}"
         if rpr.get("sz"):
-            size = int(rpr.get("sz"))
+            size = int(rpr.attrib["sz"])
     return text, size
 
 

@@ -18,7 +18,9 @@ it, in later decades, and on the weeks that matter?
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
@@ -94,6 +96,8 @@ def design(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> pd.DataFrame:
     Returns:
         One row per issue day: the ``FEATURES`` and the target ``y``.
     """
+    # A shift counts rows. Restore missing dates before computing lags or labels.
+    q = q.asfreq("D")
     lq = np.log(q.clip(lower=floor_m3s))
     doy = q.index.dayofyear
     X = pd.DataFrame(
@@ -109,7 +113,11 @@ def design(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> pd.DataFrame:
         index=q.index,
     )
     X["y"] = lq.shift(-H)
-    return X.dropna()
+    # Freeze the fit and the calibration before issuing the next period's
+    # first forecast. Its issue date must follow every label used upstream.
+    target_year = (X.index + pd.Timedelta(days=H)).year
+    crosses = X.index.year.isin([FIT[1], CAL[1]]) & (target_year > X.index.year)
+    return X.loc[~crosses].dropna()
 
 
 def design_matrix(d: pd.DataFrame) -> np.ndarray:
@@ -118,12 +126,7 @@ def design_matrix(d: pd.DataFrame) -> np.ndarray:
 
 
 def period(d: pd.DataFrame, years: tuple[int, int]) -> pd.DataFrame:
-    """Rows whose forecast is issued in the given years.
-
-    A row belongs to the period of its issue day, so the last seven fit rows (issued Dec 25-31,
-    1969) have targets on Jan 1-7, 1970. No target is shared: :func:`setup` checks that the
-    first calibration target follows the last fit target.
-    """
+    """Select by issue year after design removes labels across split boundaries."""
     return d[(d.index.year >= years[0]) & (d.index.year <= years[1])]
 
 
@@ -133,7 +136,7 @@ def decade(index: pd.DatetimeIndex) -> np.ndarray:
 
 
 def conformal_quantile(
-    scores: np.ndarray, alpha: float = ALPHA, *, presorted: bool = False
+    scores: np.ndarray, alpha: float | Decimal = ALPHA, *, presorted: bool = False
 ) -> float:
     """Split conformal: the ceil((n + 1)(1 - alpha))-th smallest calibration score.
 
@@ -148,7 +151,8 @@ def conformal_quantile(
         two limits adaptive conformal needs.
     """
     n = len(scores)
-    k = int(np.ceil((n + 1) * (1 - alpha)))
+    # Binary roundoff can put an integer rank just above the boundary.
+    k = math.ceil((n + 1) * (1 - Decimal(str(alpha))))
     if k > n:
         return float("inf")
     if k < 1:
@@ -188,13 +192,17 @@ def setup(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> Forecast:
         The fitted and calibrated forecast.
 
     Raises:
-        ValueError: If a calibration target does not follow every fit target.
+        ValueError: If any label is unavailable when the next period starts.
     """
     d = design(q, floor_m3s)
     fit, cal = period(d, FIT), period(d, CAL)
     lag = pd.Timedelta(days=H)
-    if not cal.index[0] + lag > fit.index[-1] + lag:
-        raise ValueError("the first calibration target must follow the last fit target")
+    if fit.empty or cal.empty:
+        raise ValueError("training and calibration each need complete forecasts")
+    if fit.index[-1] + lag >= cal.index[0]:
+        raise ValueError("training labels extend into calibration")
+    if cal.index[-1] + lag >= pd.Timestamp(CAL[1] + 1, 1, 1):
+        raise ValueError("calibration labels extend into deployment")
     w = np.linalg.lstsq(design_matrix(fit), fit["y"].to_numpy(), rcond=None)[0]
     s_cal = np.abs(cal["y"].to_numpy() - design_matrix(cal) @ w)
     return Forecast(d=d, w=w, s_cal=s_cal, qhat=conformal_quantile(s_cal))
@@ -232,6 +240,8 @@ def summary(q: pd.Series, f: Forecast) -> dict[str, object]:
         "n_cal": n_cal,
         "n_test": len(period(f.d, TEST)),
         "last_fit_target": str((fit.index[-1] + pd.Timedelta(days=H)).date()),
+        "first_cal_issue": str(cal.index[0].date()),
+        "last_cal_target": str((cal.index[-1] + pd.Timedelta(days=H)).date()),
         "first_cal_target": str((cal.index[0] + pd.Timedelta(days=H)).date()),
         "guarantee_max_pct": pct(1 - ALPHA + 1 / (n_cal + 1), 2),
         "cal_scores_below_steady_pct": pct(np.mean(f.s_cal < STEADY)),
@@ -258,11 +268,11 @@ def halvings(r: np.ndarray, groups: np.ndarray, rng: np.random.Generator) -> np.
     return np.asarray(covs)
 
 
-def exchangeable_check(f: Forecast) -> tuple[dict[str, object], np.ndarray]:
+def random_split_check(f: Forecast) -> tuple[dict[str, object], np.ndarray]:
     """Within 1970-1979: calibrate on half the weeks, test on the other half, 200 times.
 
-    The same halvings by day, which ignore the order of the days, are the reference for
-    exchangeable days: the spread they leave is what independence alone would give.
+    Compare with random splits by day. Neither resampling scheme establishes
+    exchangeability of future forecasts.
 
     Args:
         f: The forecast.
@@ -312,11 +322,12 @@ def adaptive(r: np.ndarray, index: pd.DatetimeIndex, s_cal: np.ndarray) -> pd.Se
     if not np.all(gaps == 1):
         raise ValueError("the H-day lag needs consecutive days")
     s_sorted = np.sort(s_cal)
-    alpha_t, covered = ALPHA, []
+    target, step = Decimal(str(ALPHA)), Decimal(str(GAMMA))
+    alpha_t, covered = target, []
     for i in range(start, len(r)):
         if i - H >= start:  # the forecast made H days ago is judged today
             err = not covered[i - H - start]
-            alpha_t += GAMMA * (ALPHA - float(err))
+            alpha_t += step * (target - int(err))
         covered.append(bool(r[i] <= conformal_quantile(s_sorted, alpha_t, presorted=True)))
     return pd.Series(covered, index=index[start:])
 
@@ -394,10 +405,9 @@ def decades_figure(cov_fixed: pd.Series, aci: pd.Series, out_dir: Path) -> None:
 def decade_scores(f: Forecast) -> dict[str, object]:
     """Why other decades fall short: each decade's own 90% score, and recalibration on each.
 
-    The 1950s and 1960s are the fit data and the 1970s the calibration data, so their coverage
-    is near 90% by construction. Each decade's 90% conformal score shows how large its errors
-    are; calibrating on each decade of ``OUT_OF_FIT`` in turn, and covering the other eight,
-    shows whether the 1970s are an unusual calibration decade.
+    Only the calibration decade has coverage near 90% by construction.
+    Rotate the calibration decade and score the other eight to see how
+    sensitive coverage is to the choice of the 1970s.
 
     Args:
         f: The forecast.
@@ -737,7 +747,7 @@ def write_tex(raw: Trace, out_dir: Path) -> Path:
     """Write the trace as LaTeX macros for the TikZ diagram, formatted from raw values.
 
     The interval's ends are shown to the precision that the forecast (2 decimals) times or
-    divided by the factor (3 decimals) reproduces: 2.60 and 33.4.
+    divided by the factor (3 decimals) reproduces after rounding.
 
     Args:
         raw: The unrounded trace.
@@ -845,7 +855,9 @@ def scores_figure(f: Forecast, out_dir: Path) -> None:
 def halves_figure(covs: np.ndarray, out_dir: Path) -> None:
     """Coverage over 200 random halvings of the 1970s weeks: centred on 90%, spread by chance."""
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
-    ax.hist(100 * covs, bins=np.arange(85.5, 94.6, 0.5), color=aml_style.PALETTE[0], alpha=0.85)
+    # Cover the whole sample, including unusually poor or good splits.
+    bins = np.arange(np.floor(100 * covs.min()), np.ceil(100 * covs.max()) + 0.5, 0.5)
+    ax.hist(100 * covs, bins=bins, color=aml_style.PALETTE[0], alpha=0.85)
     ax.axvline(100 * covs.mean(), color=aml_style.INK, lw=2)
     ax.axvline(90, color=aml_style.PALETTE[1], lw=1.6, ls="--")
     ax.text(100 * covs.mean() + 0.15, ax.get_ylim()[1] * 0.92, f"mean {100 * covs.mean():.1f}%",
@@ -984,14 +996,14 @@ def main() -> None:
     q = load()
     f = setup(q)
     tr, tr_raw = trace(f)
-    exch, covs = exchangeable_check(f)
+    exch, covs = random_split_check(f)
     decades, cov_fixed, aci = by_decade(f)
     cond, months_fixed, months_mondrian, state_stats = conditional(f, aci)
     by_year = yearly(f)
     roll_numbers, roll = rolling(cov_fixed, aci)
     numbers = {
         "summary": summary(q, f),
-        "exchangeable": exch,
+        "random_splits": exch,
         "decades": decades,
         "decade_scores": decade_scores(f),
         "conditional": cond,

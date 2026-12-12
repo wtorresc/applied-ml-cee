@@ -28,7 +28,7 @@
   \node[insettitle] (ttl) at (0.0,-2.0) {Issued \DayIssued, for \DayTarget};
   \node[note, anchor=north west] (xv) at (0.0,-2.65) {today \Today{} m³/s};
   \node[note, anchor=north] (dv) at (10.45,-2.65) {forecast\\\key{\Pred{} m³/s}};
-  \node[note, anchor=north] (cv) at (14.7,-2.65) {\Kth th of \NCal:\\$\hat{q}$ = \Qhat, $\times/\div$ \Factor\\\Lo{} to \Hi{} m³/s};
+  \node[note, anchor=north] (cv) at (14.7,-2.65) {rank \Kth{} of \NCal:\\$\hat{q}$ = \Qhat, $\times/\div$ \Factor\\\Lo{} to \Hi{} m³/s};
   \node[note, anchor=north east] (ov) at (20.3,-2.65) {came\\\key{\Obs{} m³/s}\\inside};
   \begin{scope}[on background layer]
     \node[inset, fit=(ttl)(xv)(dv)(cv)(ov)(out.east |- cv.south)] {};

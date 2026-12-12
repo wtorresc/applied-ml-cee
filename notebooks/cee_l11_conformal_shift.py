@@ -40,7 +40,7 @@ def _(mo):
     about six seconds on a CPU.
 
     **Your tasks** (from the slides): build the interval by hand, write split conformal and
-    check its guarantee on exchangeable halves, then measure coverage by decade, year, and
+    compare random splits by week and day, then measure coverage by decade, year, and
     river state, and fix what can be fixed.
     """)
     return
@@ -48,8 +48,9 @@ def _(mo):
 
 @app.cell
 def _():
-    import os
+    import math
     import random
+    from decimal import Decimal
     from pathlib import Path
 
     import matplotlib.pyplot as plt
@@ -58,7 +59,6 @@ def _():
     import torch
 
     SEED = 0
-    os.environ["PYTHONHASHSEED"] = str(SEED)
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
@@ -83,6 +83,7 @@ def _():
     return (
         ALPHA,
         CAL,
+        Decimal,
         FEATURES,
         FIT,
         FLOOR_M3S,
@@ -101,6 +102,7 @@ def _():
         SEED,
         STEADY,
         TEST,
+        math,
         np,
         pd,
         plt,
@@ -152,7 +154,11 @@ def _(mo):
     withdrawals and releases for a 90% range of next week's flow. **The setting:** the forecast
     was built in 1980, fit on 1950–1969, calibrated on 1970–1979, and used ever since. The
     forecast: log flow seven days ahead from the log flows of today, 1, 3, and 7 days ago,
-    their 30-day mean, and the season, by least squares (Lecture 5).
+    the 30-day mean of log flow, and the season, by least squares (Lecture 5).
+
+    **When are the labels available?** Drop the last seven issue days of 1969 and
+    1979. Their targets fall in the next period. Keep those days' observed flows
+    for building lagged inputs.
     """)
     return
 
@@ -184,6 +190,8 @@ def _(CAL, FEATURES, FIT, FLOOR_M3S, H, MEAN_DAYS, Path, np, pd):
         Returns:
             One row per issue day: the ``FEATURES`` and the target ``y``.
         """
+        # Restore missing days so a seven-row shift is exactly one week.
+        flow = flow.asfreq("D")
         _lq = np.log(flow.clip(lower=floor_m3s))
         _doy = flow.index.dayofyear
         _rows = pd.DataFrame(
@@ -199,7 +207,10 @@ def _(CAL, FEATURES, FIT, FLOOR_M3S, H, MEAN_DAYS, Path, np, pd):
             index=flow.index,
         )
         _rows["y"] = _lq.shift(-H)
-        return _rows.dropna()
+        # Freeze each stage before the next stage's first issue day.
+        target_year = (_rows.index + pd.Timedelta(days=H)).year
+        crosses = _rows.index.year.isin([FIT[1], CAL[1]]) & (target_year > _rows.index.year)
+        return _rows.loc[~crosses].dropna()
 
     d = make_rows(q, FLOOR_M3S)
 
@@ -224,12 +235,13 @@ def _(CAL, FEATURES, FIT, FLOOR_M3S, H, MEAN_DAYS, Path, np, pd):
     assert (_gap_years.min(), _gap_years.max()) == (1912, 1914)
     assert round(float(q.max()), 1) == 529.5
     assert (int((q <= 0).sum()), int((q < FLOOR_M3S).sum())) == (59, 135)
-    # Rows belong to the period of their issue day. The last fit target (Jan 7, 1970) comes
-    # before the first calibration target (Jan 8, 1970): no target is shared.
+    # Disjoint targets alone would still let future observations enter the fit.
     _lag = pd.Timedelta(days=H)
-    _last_fit, _first_cal = period(d, FIT).index[-1] + _lag, period(d, CAL).index[0] + _lag
-    assert _first_cal > _last_fit
-    assert (str(_last_fit.date()), str(_first_cal.date())) == ("1970-01-07", "1970-01-08")
+    _fit, _cal = period(d, FIT), period(d, CAL)
+    assert _fit.index[-1] + _lag < _cal.index[0]
+    assert _cal.index[-1] + _lag < pd.Timestamp(CAL[1] + 1, 1, 1)
+    assert str((_fit.index[-1] + _lag).date()) == "1969-12-31"
+    assert str((_cal.index[-1] + _lag).date()) == "1979-12-31"
     return d, design, make_rows, period, q
 
 
@@ -246,9 +258,9 @@ def _(mo):
 
 
 @app.cell
-def _(ALPHA, np):
+def _(ALPHA, Decimal, math, np):
     def conformal_quantile(
-        scores: np.ndarray, alpha: float = ALPHA, *, presorted: bool = False
+        scores: np.ndarray, alpha: float | Decimal = ALPHA, *, presorted: bool = False
     ) -> float:
         """Split conformal: the ceil((n + 1)(1 - alpha))-th smallest calibration score.
 
@@ -262,7 +274,9 @@ def _(ALPHA, np):
             minus infinity, an empty interval, for alpha >= 1.
         """
         n = len(scores)
-        k = int(np.ceil((n + 1) * (1 - alpha)))  # rank of the cutoff
+        # Round up only after exact decimal arithmetic. For 9 scores and alpha
+        # 0.7 the rank is 3, while 10 * (1 - 0.7) in binary is just over 3.
+        k = math.ceil((n + 1) * (1 - Decimal(str(alpha))))
         if k > n:
             return float("inf")  # too few scores
         if k < 1:
@@ -300,14 +314,21 @@ def _(mo):
     **Proof.** By exchangeability, $s_{n+1}$ is equally likely to hold each of the $n+1$ ranks
     (ties aside). It is at most $\hat q$ exactly when its rank is at most
     $k = \lceil (n+1)(1-\alpha)\rceil$, with probability $k/(n+1) \in [1-\alpha,\ 1-\alpha+1/(n+1))$.
+    Ties can raise coverage above this upper bound.
     The model must be fixed before calibration (split conformal), and the guarantee is
     **marginal**: averaged over calibration sets and new cases.
 
     **Shift.** Under covariate shift, weight the calibration scores by
-    $w(x) = p_{\text{new}}(x)/p_{\text{cal}}(x)$ (Tibshirani et al., 2019). Under drift, adapt
+    $w(x) = p_{\text{new}}(x)/p_{\text{cal}}(x)$. Include weight $w(x_{\text{new}})$ at
+    $+\infty$, then normalize all $n+1$ weights before taking the quantile. This requires the
+    true density ratio, a stable conditional law of the outcome given the inputs, and no
+    new input mass outside the calibration distribution (Tibshirani et al., 2019,
+    Corollary 1). Under drift, adapt
     the level online (Gibbs & Candès, 2021): $\alpha_{t+1} = \alpha_t + \gamma(\alpha - \mathrm{err}_t)$,
-    which guarantees $\big|\frac1T\sum_t \mathrm{err}_t - \alpha\big| \le
+    which, with immediate feedback, guarantees $\big|\frac1T\sum_t \mathrm{err}_t - \alpha\big| \le
     \frac{\max(\alpha_1, 1-\alpha_1)+\gamma}{\gamma T}$ whatever the data do.
+    Here a forecast is scored seven days later. The code updates only when its outcome
+    arrives. The immediate-feedback bound does not apply unchanged.
     """)
     return
 
@@ -319,25 +340,25 @@ def _(CAL, FIT, conformal_quantile, d, design, np, period):
     s_cal = np.abs(_cal["y"].to_numpy() - design(_cal) @ w)
     qhat = conformal_quantile(s_cal)
     _k = int(np.ceil((len(s_cal) + 1) * 0.9))
-    # Slides: fit 7,305 days, calibrate 3,652; qhat = the 3,288th score = 1.28, a factor of 3.6.
-    assert (len(_fit), len(_cal), _k) == (7305, 3652, 3288)
+    # Slides: fit 7,298 days, calibrate 3,645; qhat = the 3,282nd score = 1.28, a factor of 3.6.
+    assert (len(_fit), len(_cal), _k) == (7298, 3645, 3282)
     assert round(qhat, 2) == 1.28 and round(float(np.exp(qhat)), 1) == 3.6
     # Guarantee: 90.0% to 1 - alpha + 1/(n + 1) = 90.03%.
     assert round(100 * (1 - 0.10 + 1 / (len(s_cal) + 1)), 2) == 90.03
-    # Scores figure: 59.3% below 0.5; the plot stops at the 99.5th percentile, 3.44.
-    assert round(100 * float(np.mean(s_cal < 0.5)), 1) == 59.3
-    assert round(float(np.quantile(s_cal, 0.995)), 2) == 3.44
+    # Scores figure: 59.2% below 0.5; the plot stops at the 99.5th percentile, 3.45.
+    assert round(100 * float(np.mean(s_cal < 0.5)), 1) == 59.2
+    assert round(float(np.quantile(s_cal, 0.995)), 2) == 3.45
     _row = d.loc["2024-06-03"]
     _pred = float((design(d.loc[["2024-06-03"]]) @ w)[0])
     _today, _fc, _lo, _hi, _obs = (
         float(np.exp(_v)) for _v in (_row["lag0"], _pred, _pred - qhat, _pred + qhat, _row["y"])
     )
-    # Diagram: 9.31 m3/s x/÷ 3.586 (qhat 1.277) -> 2.60 to 33.4; today 10.48, came 10.31.
+    # Diagram: 9.30 m3/s x/÷ 3.591 (qhat 1.279) -> 2.59 to 33.4; today 10.48, came 10.31.
     _shown = (round(_today, 2), round(_fc, 2), round(_lo, 2), round(_hi, 1), round(_obs, 2))
-    assert _shown == (10.48, 9.31, 2.6, 33.4, 10.31), _shown
-    assert round(qhat, 3) == 1.277 and round(float(np.exp(qhat)), 3) == 3.586
+    assert _shown == (10.48, 9.30, 2.59, 33.4, 10.31), _shown
+    assert round(qhat, 3) == 1.279 and round(float(np.exp(qhat)), 3) == 3.591
     # The terms the diagram shows reproduce its interval.
-    assert round(9.31 / 3.586, 2) == 2.6 and round(9.31 * 3.586, 1) == 33.4
+    assert round(9.30 / 3.591, 2) == 2.59 and round(9.30 * 3.591, 1) == 33.4
     print(
         f"qhat = {qhat:.3f} (x/÷ {np.exp(qhat):.3f}); June 3, 2024: forecast {_fc:.2f}, "
         f"interval {_lo:.2f} to {_hi:.1f}, came {_obs:.2f} m3/s"
@@ -349,6 +370,9 @@ def _(CAL, FIT, conformal_quantile, d, design, np, period):
 def _(mo):
     mo.md(r"""
     ## 4. Build and verify
+
+    Random splits measure sensitivity to the grouping. Neither split establishes
+    exchangeability or simulates forecasting a later decade.
 
     **Predict:** split the 1970s into two halves by week, 200 times; calibrate on one half and
     test on the other. Mean coverage? Spread? Weeks are held out together because the days of
@@ -380,7 +404,7 @@ def _(CAL, N_HALVINGS, SEED, conformal_quantile, d, design, np, period, w):
         return np.asarray(_covs)
 
     _by_week = halvings(np.asarray((_cal.index - _cal.index[0]).days // 7))
-    _by_day = halvings(np.arange(len(_r)))  # ignores the days' order: exchangeable days
+    _by_day = halvings(np.arange(len(_r)))  # ignores serial dependence
     _summ = {
         _name: (
             round(100 * float(np.mean(_c)), 1),
@@ -389,9 +413,9 @@ def _(CAL, N_HALVINGS, SEED, conformal_quantile, d, design, np, period, w):
         )
         for _name, _c in (("by week", _by_week), ("by day", _by_day))
     }
-    # Slide "Exchangeable halves: 90.1%": 5th to 95th percentile, 86.2% to 93.2% by week;
-    # by day, 88.5% to 91.6%: correlated days widen the spread.
-    assert _summ == {"by week": (90.1, 86.2, 93.2), "by day": (90.1, 88.5, 91.6)}, _summ
+    # Slide "Random weekly splits cover 90.0%": 5th to 95th percentile, 86.8% to 93.4% by week;
+    # by day, 88.4% to 91.7%: correlated days widen the spread.
+    assert _summ == {"by week": (90.0, 86.8, 93.4), "by day": (90.0, 88.4, 91.7)}, _summ
     print({_k: f"mean {_v[0]}%, 5th-95th {_v[1]}% to {_v[2]}%" for _k, _v in _summ.items()})
     return
 
@@ -412,7 +436,7 @@ def _(CAL, FIT, LEVELS, conformal_quantile, d, np, period, qhat, s_cal):
         f"{np.exp(_pers):.1f}, model {np.exp(qhat):.1f}"
     )
     # Exit and vote: the model's 90%, 95% and 99% intervals are x/÷ 3.6, 6.5 and 15.5; the
-    # 99% one is wider than no model at all (13.8).
+    # 99% one is wider than the 90% climatology interval (13.8).
     _by_level = [round(float(np.exp(conformal_quantile(s_cal, _a))), 1) for _a in LEVELS]
     assert _by_level == [3.6, 6.5, 15.5] and _by_level[-1] > round(float(np.exp(_clim)), 1)
     return
@@ -436,6 +460,7 @@ def _(mo):
 @app.cell
 def _(
     ALPHA,
+    Decimal,
     GAMMA,
     H,
     MIN_YEAR_ROWS,
@@ -463,11 +488,12 @@ def _(
     _gaps = (d.index[_start + 1 :] - d.index[_start:-1]).days
     assert np.all(_gaps == 1), "the H-day lag needs consecutive days"
     _s_sorted = np.sort(s_cal)
-    _alpha_t, _covered = ALPHA, []
+    _level, _step = Decimal(str(ALPHA)), Decimal(str(GAMMA))
+    _alpha_t, _covered = _level, []
     for _i in range(_start, len(r_all)):
         if _i - H >= _start:  # the forecast made H days ago is judged today
             _err = not _covered[_i - H - _start]
-            _alpha_t += GAMMA * (ALPHA - float(_err))
+            _alpha_t += _step * (_level - int(_err))
         _covered.append(bool(r_all[_i] <= conformal_quantile(_s_sorted, _alpha_t, presorted=True)))
     aci = pd.Series(_covered, index=d.index[_start:])
     _fixed_dec = (100 * cov_fixed.groupby((cov_fixed.index.year // 10) * 10).mean()).round(1)
@@ -478,8 +504,8 @@ def _(
     # Slides "Later decades fall short" and "One year: 75% inside".
     assert (_fixed_dec[1980], _fixed_dec[2010], round(100 * float(_test.mean()), 1)) == (
         87.5,
-        87.0,
-        87.9,
+        87.1,
+        88.0,
     )
     assert [_fixed_dec[_k] for _k in (1910, 1920, 1930, 1940)] == [88.9, 88.9, 88.8, 89.0]
     assert round(100 * float(_aci_test.mean()), 1) == 89.8 and (_aci_dec.min(), _aci_dec.max()) == (
@@ -489,11 +515,11 @@ def _(
     assert _aci_dec.to_dict() == {1980: 89.9, 1990: 90.6, 2000: 89.2, 2010: 90.2, 2020: 90.1}
     assert (_yearly.min(), int(_yearly.idxmin()), _yearly.max()) == (75.0, 2014, 93.0)
     assert _yearly.drop(2014).min() == 83.0  # the other years: 83% to 93%
-    # Partial decades (open markers on the slide): 1908-1909, 668 forecasts, 91.8%; 2020-2025,
-    # 2,185 forecasts, 89.2% fixed and 90.1% adaptive. Full decades since 1980: 87.0-89.3%.
+    # Partial decades (open markers on the slide): 1908-1909, 668 forecasts, 91.9%; 2020-2025,
+    # 2,185 forecasts, 89.2% fixed and 90.1% adaptive. Full decades since 1980: 87.1-89.3%.
     _rows = pd.Series((d.index.year // 10) * 10).value_counts()
-    assert (_rows[1900], _rows[2020], _fixed_dec[1900], _fixed_dec[2020]) == (668, 2185, 91.8, 89.2)
-    assert [_fixed_dec[_k] for _k in (1980, 1990, 2000, 2010)] == [87.5, 89.3, 88.2, 87.0]
+    assert (_rows[1900], _rows[2020], _fixed_dec[1900], _fixed_dec[2020]) == (668, 2185, 91.9, 89.2)
+    assert [_fixed_dec[_k] for _k in (1980, 1990, 2000, 2010)] == [87.5, 89.3, 88.2, 87.1]
 
     # The one-year yardstick: within each full decade outside the fit years, a year with at
     # least MIN_YEAR_ROWS forecasts, covered by the interval calibrated on the other nine.
@@ -522,7 +548,7 @@ def _(
         }
     ).dropna()
     assert str(_roll.index[0].date()) == "1982-12-30"
-    assert (round(_roll["fixed"].min(), 1), round(_roll["fixed"].max(), 1)) == (81.4, 93.2)
+    assert (round(_roll["fixed"].min(), 1), round(_roll["fixed"].max(), 1)) == (81.5, 93.2)
     assert (round(_roll["aci"].min(), 1), round(_roll["aci"].max(), 1)) == (87.9, 92.1)
     _early = _roll[_roll.index.year < 2000]["fixed"]
     _late = _roll[_roll.index.year >= 2000]["fixed"]
@@ -555,11 +581,11 @@ def _(CAL, conformal_quantile, d, np, pd, r_all):
     _other = [_v for _k, _v in _q90.items() if 1910 <= _k <= 1940 or _k >= 1980]
     _rest = [_v for _c, _v in _recal.items() if _c != CAL[0]]
     # Notes of "Later decades fall short": 90% scores 1.26-1.28 in 1950-1979, 1.33-1.47 in
-    # 1910-1949 and since 1980; calibrated on another full decade 89.3-91.2%, on the 1970s 88.4%.
+    # 1910-1949 and since 1980; calibrated on another full decade 89.3-91.3%, on the 1970s 88.5%.
     assert (round(min(_fitcal), 2), round(max(_fitcal), 2)) == (1.26, 1.28)
     assert (round(min(_other), 2), round(max(_other), 2)) == (1.33, 1.47)
-    assert (round(min(_rest), 1), round(max(_rest), 1)) == (89.3, 91.2)
-    assert round(_recal[CAL[0]], 1) == 88.4 and _recal[CAL[0]] < min(_rest)
+    assert (round(min(_rest), 1), round(max(_rest), 1)) == (89.3, 91.3)
+    assert round(_recal[CAL[0]], 1) == 88.5 and _recal[CAL[0]] < min(_rest)
     pd.DataFrame(
         {
             "90% score": pd.Series(_q90).round(3),
@@ -629,8 +655,8 @@ def _(
             for _k, _m in _groups.items()
         }
     ).T
-    # Slide "90% on average, 28% on rises".
-    assert _tab["inside (%)"].tolist() == [28.1, 93.6, 96.1, 99.7, 81.1]
+    # Slide "88% overall, 28.5% on rises".
+    assert _tab["inside (%)"].tolist() == [28.5, 93.6, 96.1, 99.7, 81.1]
     assert _tab["share of daily forecasts (%)"].tolist() == [14.3, 8.3, 28.9, 48.6, 7.6]
     _months = (100 * pd.Series(_r <= qhat, index=_t.index).groupby(_t.index.month).mean()).round(0)
     assert (_months.min(), int(_months.idxmin())) == (78.0, 10)
@@ -640,9 +666,9 @@ def _(
     _qm = {_m: conformal_quantile(_s[_cal.index.month == _m]) for _m in range(1, 13)}
     _cov_m = pd.Series(_r <= np.array([_qm[_m] for _m in _t.index.month]), index=_t.index)
     _by = (100 * _cov_m.groupby(_t.index.month).mean()).round(0)
-    # Slide "Calibrating by month does not help": 87.6% overall, months 74-95%, rises 29.0%.
-    assert round(100 * float(_cov_m.mean()), 1) == 87.6 and (_by.min(), _by.max()) == (74.0, 95.0)
-    assert round(100 * float(_cov_m.to_numpy()[_groups["rising ×2.7+"]].mean()), 1) == 29.0
+    # Slide "Calibrating by month does not help": 87.8% overall, months 74-95%, rises 29.6%.
+    assert round(100 * float(_cov_m.mean()), 1) == 87.8 and (_by.min(), _by.max()) == (74.0, 95.0)
+    assert round(100 * float(_cov_m.to_numpy()[_groups["rising ×2.7+"]].mean()), 1) == 29.6
     assert int(_by.idxmin()) == 10  # October is lowest for both
     # Exit and vote: wider intervals. 95% covers 62.8% of rises (94.5% of all weeks); 99%
     # covers 89.3% of rises (98.4%); steady weeks 99.7% at 90%.
@@ -654,9 +680,9 @@ def _(
             round(100 * float(np.mean(_r[_rise] <= _cut)), 1),
             round(100 * float(np.mean(_r <= _cut)), 1),
         )
-    assert _wide == {90: (28.1, 87.9), 95: (62.8, 94.5), 99: (89.3, 98.4)}, _wide
-    # Vote B: adaptive conformal covers 39.0% of rises since 2000.
-    assert round(100 * float(aci[_t.index].to_numpy()[_rise].mean()), 1) == 39.0
+    assert _wide == {90: (28.5, 88.0), 95: (62.8, 94.5), 99: (89.3, 98.4)}, _wide
+    # Vote B: adaptive conformal covers 38.9% of rises since 2000.
+    assert round(100 * float(aci[_t.index].to_numpy()[_rise].mean()), 1) == 38.9
     _tab
     return
 
@@ -664,7 +690,7 @@ def _(
 @app.cell
 def _(CAL, FIT, TEST, conformal_quantile, design, make_rows, np, period, q, river_states):
     # "Low flow now" rests on the 0.01 m3/s floor for zero flows: refit and recalibrate with the
-    # floor at 0.03 and 0.1 m3/s. Low flow moves 81.1 -> 84.0 -> 89.7%; all weeks and rises
+    # floor at 0.03 and 0.1 m3/s. Low flow moves 81.1 -> 84.1 -> 89.7%; all weeks and rises
     # barely move.
     _by_floor = {}
     for _floor in (0.01, 0.03, 0.1):
@@ -679,8 +705,8 @@ def _(CAL, FIT, TEST, conformal_quantile, design, make_rows, np, period, q, rive
             for _m in (np.ones(len(_t), bool), _st["low flow now"], _st["rising ×2.7+"])
         )
     assert _by_floor == {
-        0.01: (87.9, 81.1, 28.1),
-        0.03: (88.1, 84.0, 28.1),
+        0.01: (88.0, 81.1, 28.5),
+        0.03: (88.2, 84.1, 28.6),
         0.1: (88.5, 89.7, 28.0),
     }, _by_floor
     print("floor: (all weeks, low flow now, rises) %:", _by_floor)
@@ -717,18 +743,18 @@ def _(H, PALETTE, RISE, d, design, np, plt, qhat, w):
 @app.cell
 def _(mo):
     mo.md(r"""
-    **What the breaks show.** The fit decades (1950s, 1960s) and the calibration decade (1970s)
-    sit near 90% by construction; every other decade falls 1–3 points short. The per-decade
-    scores show why: the 1970s were calm (90% score 1.28, against 1.33–1.47 in 1910–1949
-    and since 1980), and calibrating on any other full decade covers 89.3–91.2% of
-    the rest, the 1970s only 88.4%. The shortfall says as much about the calm calibration decade
+    **What the breaks show.** Only the calibration decade is near 90% by construction.
+    The fit decades also sit near 90%. The other full decades fall 1–3 points short.
+    The calibration decade had relatively small forecast errors (90% score 1.28, against 1.33–1.47 in 1910–1949
+    and since 1980), and calibrating on any other full decade covers 89.3–91.3% of
+    the rest, the 1970s only 88.5%. The shortfall says as much about the calm calibration decade
     as about a changing river. Coverage over a single year swings from 75% to 93%; within a
     decade, a year covered by an interval calibrated on the other nine years ranges from 79.7%
     to 98.4%, so 2014's 75% is below every one of them. On rising weeks the interval covers
-    28%: a rise is caused by rain the model never sees, and no calibration on these inputs can
-    single out the rises. A wider interval only buys them with width: 95% covers 62.8% of
-    rises (×/÷ 6.5), 99% covers 89.3% (×/÷ 15.5, wider than no model at all). "Low flow now"
-    (81.1%) rests on the 0.01 m³/s floor for zero flows: 84.0% at 0.03, 89.7% at 0.1.
+    28.5%. Rises are defined by future flow, so this group is unknown at issue time.
+    Rain forecasts are a candidate input to test. Widening the interval helps at a cost. 95% covers 62.8% of
+    rises (×/÷ 6.5), 99% covers 89.3% (×/÷ 15.5, wider than the 90% climatology interval). "Low flow now"
+    (81.1%) rests on the 0.01 m³/s floor for zero flows: 84.1% at 0.03, 89.7% at 0.1.
     Mondrian conformal by month fixes coverage within groups only when the groups do not drift.
 
     ## 6. Decide
@@ -760,9 +786,9 @@ def _(mo):
         {
             "Discussion of the vote": mo.md(
                 r"""
-                C. B restores the long-run 90% (89.8%) but covers 39.0% of rises; A fell to
-                87.9%; D covers 89.3% of rises only with a range of ×/÷ 15.5, wider than no
-                model at all (×/÷ 13.8). What would change the answer: a dam upstream, or a
+                C. B restores the long-run 90% (89.8%) but covers 38.9% of rises; A fell to
+                88.0%; D covers 89.3% of rises only with a range of ×/÷ 15.5, wider than the 90%
+                climatology interval (×/÷ 13.8). What would change the answer: a dam upstream, or a
                 decade of drought.
                 """
             )
@@ -798,7 +824,7 @@ def _(mo):
         {
             "Answer": mo.md(
                 r"""
-                A 95% interval lifts rises from 28.1% to 62.8%, and all weeks to 94.5%, by
+                A 95% interval lifts rises from 28.5% to 62.8%, and all weeks to 94.5%, by
                 widening every week's range from ×/÷ 3.6 to ×/÷ 6.5; steady weeks were already
                 at 99.7%. Rises stay far below 95% (a 99% interval reaches 89.3%, at ×/÷ 15.5),
                 and every week's range is less useful. Instead: adaptive conformal for the
@@ -854,8 +880,8 @@ def _(mo):
 
     - Split conformal: the $\lceil(n+1)(1-\alpha)\rceil$-th calibration score gives $1-\alpha$
       coverage, if exchangeable.
-    - The guarantee is marginal: 90% on average, 28% on rising weeks.
-    - Calibrated on the calm 1970s, the interval covered 87.9% after 2000.
+    - The guarantee is marginal: 88% overall, 28.5% on rising weeks.
+    - Calibrated on the calm 1970s, the interval covered 88.0% after 2000.
     - Adaptive conformal restores the long-run rate; only better inputs fix what the model
       cannot see.
 

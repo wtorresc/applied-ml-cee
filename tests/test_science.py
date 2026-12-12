@@ -2,10 +2,53 @@
 
 import unittest
 
+import cee_l11_conformal_shift as river
 import numpy as np
+import pandas as pd
 
 import camels
 import common
+
+
+class ForecastTest(unittest.TestCase):
+    """Forecasts may only use labels available before issue time."""
+
+    def test_split_boundaries(self) -> None:
+        """Missing rows must not change the gap measured in calendar days."""
+        days = pd.date_range("1950-01-01", "1980-02-01")
+        flow = pd.Series(np.linspace(1, 10, len(days)), index=days)
+        flow.loc["1969-11-01"] = np.nan
+        forecast = river.setup(flow)
+        sparse = flow.dropna()
+        pd.testing.assert_frame_equal(river.setup(sparse).d, forecast.d)
+        train = river.period(forecast.d, river.FIT)
+        cal = river.period(forecast.d, river.CAL)
+        lag = pd.Timedelta(days=river.H)
+        self.assertEqual(train.index[-1] + lag, pd.Timestamp("1969-12-31"))
+        self.assertLess(train.index[-1] + lag, cal.index[0])
+        self.assertEqual(cal.index[-1] + lag, pd.Timestamp("1979-12-31"))
+        # Perturb the first week of deployment. Neither fitted component moves.
+        flow.loc["1980-01-01":"1980-01-07"] *= 1000
+        updated = river.setup(flow)
+        np.testing.assert_array_equal(forecast.w, updated.w)
+        np.testing.assert_array_equal(forecast.s_cal, updated.s_cal)
+
+    def test_finite_sample_rank(self) -> None:
+        """The ninth of nine is the 90% cutoff and eight scores are too few."""
+        scores = np.arange(9)[::-1]
+        self.assertEqual(river.conformal_quantile(scores), 8)
+        self.assertEqual(river.conformal_quantile(scores, 0.7), 2)
+        self.assertEqual(river.conformal_quantile(scores[:8]), np.inf)
+        self.assertEqual(river.conformal_quantile(scores, 1), -np.inf)
+
+    def test_feedback_is_delayed(self) -> None:
+        """A miss cannot affect any of the next six intervals."""
+        dates = pd.date_range("1980-01-01", periods=river.H + 1)
+        scores = np.full(len(dates), 902)
+        scores[0] = 999
+        covered = river.adaptive(scores, dates, np.arange(1000))
+        self.assertFalse(covered.iloc[: river.H].any())
+        self.assertTrue(covered.iloc[river.H])
 
 
 class MetricTest(unittest.TestCase):

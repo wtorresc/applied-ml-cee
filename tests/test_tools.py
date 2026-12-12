@@ -5,6 +5,7 @@ import io
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,7 @@ import diff_numbers
 import export_notebooks
 
 import common
+import math_fallback
 
 
 class NumberTest(unittest.TestCase):
@@ -43,6 +45,16 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(
                 check_estimators.findings(path), [f"{path}:2: LogisticRegression(...) without C"]
             )
+
+    def test_fraction(self) -> None:
+        """Keep all of a compound denominator under the fraction bar."""
+        fraction = ET.fromstring(
+            f'<m:f xmlns:m="{math_fallback.NS["m"]}">'
+            '<m:fPr><m:type m:val="lin"/></m:fPr>'
+            "<m:num><m:r><m:t>1</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>n+1</m:t></m:r></m:den></m:f>"
+        )
+        self.assertEqual(math_fallback.omml_latex(fraction), r"\tfrac{1}{n+1}")
 
     def test_missing_file(self) -> None:
         """Give the download and Python derivation in execution order."""
