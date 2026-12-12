@@ -4,10 +4,10 @@ A figure script whose numbers feed a deck is run twice and the two numbers.json 
 diffed before the deck is trusted; ``make verify-<stem>`` reruns a script into
 ``build/verify/<stem>/`` and calls this tool against ``build/fig/<stem>/numbers.json``.
 
-- Numbers are equal when they differ by at most 1e-12, relative to the larger magnitude, or
-  absolutely near zero: ``|a - b| <= 1e-12 * max(1, |a|, |b|)``. An int and a float are a
-  difference even at the same value (12 against 12.0: a count turned into a float, as a pandas
-  NaN upcast does). Strings, booleans and nulls must be identical.
+- Integer counts are exact. Floats are equal when they differ by at most 1e-12, relative to the
+  larger magnitude or absolutely near zero: ``|a - b| <= 1e-12 * max(1, |a|, |b|)``.
+  An int and a float are a difference even at the same value (12 against 12.0, as when a pandas
+  NaN changes the column type). Strings, booleans and nulls must be identical.
 - Timings are ignored: a key named in ``TIMING_KEYS``, with everything under it, at any depth,
   except at the paths of ``DATA_PATHS``, which hold data under a timing's name (L20's window
   length ``fourier.seconds``, L28's GPU ledger, whose minutes are the other lectures' recorded
@@ -128,15 +128,18 @@ def diff_leaf(old: object, new: object, where: str) -> list[str]:
         where: Their path, for the message.
 
     Returns:
-        One line, or none when the two agree: numbers within ``TOL`` and of one type (int or
-        float), anything else identical.
+        One line, or none when the two agree: numbers within ``TOL`` and of one type, exact for
+        integers. All other values must be identical.
     """
     if is_number(old) and is_number(new):
-        retyped = type(old) is not type(new)
-        if same_number(float(old), float(new)) and not retyped:
-            return []
-        kind = f", {type(old).__name__} -> {type(new).__name__}" if retyped else ""
-        return [f"{where}: {old!r} -> {new!r} (difference {float(new) - float(old):+.3g}{kind})"]
+        if type(old) is not type(new):
+            return [f"{where}: {old!r} -> {new!r} ({type(old).__name__} -> {type(new).__name__})"]
+        if isinstance(old, int) and isinstance(new, int):
+            if old != new:
+                return [f"{where}: {old} -> {new} (difference {new - old:+d})"]
+        elif not same_number(old, new):
+            return [f"{where}: {old!r} -> {new!r} (difference {new - old:+.3g})"]
+        return []
     if type(old) is type(new) and old == new:
         return []
     return [f"{where}: {json.dumps(old)[:80]} -> {json.dumps(new)[:80]}"]

@@ -101,12 +101,28 @@ def rmse(a: np.ndarray, b: np.ndarray) -> float:
         sqrt(mean((a - b)^2)).
 
     Raises:
-        ValueError: If the shapes differ: (n,) against (n, 1) would otherwise broadcast to an
-            n x n difference and return a meaningless number.
+        TypeError: If the inputs are not real numeric arrays.
+        ValueError: If shapes differ, inputs are empty or non-finite, or integer
+            values would lose precision when converted for subtraction.
+        FloatingPointError: If arithmetic overflows.
     """
-    if np.shape(a) != np.shape(b):
-        raise ValueError(f"rmse of arrays of different shapes: {np.shape(a)} and {np.shape(b)}")
-    return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+    x, y = np.asarray(a), np.asarray(b)
+    if x.shape != y.shape:
+        raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+    if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+        raise TypeError("RMSE requires real numbers")
+    if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("RMSE requires nonempty, finite inputs")
+    # Promote before subtraction. Unsigned differences and integer squares
+    # can wrap without a warning. Preserve the precision of trained models.
+    dtype = np.result_type(x, y, np.float32)
+    if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+        dtype = np.result_type(dtype, np.float64)
+    with np.errstate(over="raise", invalid="raise"):
+        left = x.astype(dtype, casting="same_value", copy=False)
+        right = y.astype(dtype, casting="same_value", copy=False)
+        error = left - right
+        return float(np.sqrt(np.mean(np.square(error))))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -152,11 +168,20 @@ def jsonable(obj: object) -> object:
         The same structure in built-in types.
 
     Raises:
+        ValueError: If two keys have the same string representation.
         TypeError: On a NumPy array. Round and convert it where the number is produced, so the
             precision a slide quotes is visible there.
     """
     if isinstance(obj, dict):
-        return {str(k): jsonable(v) for k, v in obj.items() if not str(k).startswith("_")}
+        result = {}
+        for key, value in obj.items():
+            name = str(key)
+            if name.startswith("_"):
+                continue
+            if name in result:
+                raise ValueError(f"duplicate key after JSON conversion: {name!r}")
+            result[name] = jsonable(value)
+        return result
     if isinstance(obj, (list, tuple)):
         return [jsonable(v) for v in obj]
     if isinstance(obj, np.ndarray):

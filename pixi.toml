@@ -4,10 +4,11 @@ channels = ["conda-forge"]
 name = "aml"
 description = "Applied Machine Learning for CEE: lecture decks (PowerPoint via pandoc), figure scripts, and companion marimo notebooks"
 # linux-64 with an NVIDIA GPU (CUDA 12): the RTX 3090 Ti, driver CUDA 13.2; conda's runtime is 12.9
-platforms = [{ name = "linux-64-cuda-12", platform = "linux-64", cuda = "12" }]
+platforms = [{ name = "linux-64-cuda-12", subdir = "linux-64", cuda = "12" }]
 version = "0.1.0"
 
 [tasks]
+test = { cmd = "python -m unittest discover -s tests -t .", description = "Run regression tests without downloading course datasets" }
 edit = { cmd = "marimo edit notebooks/", description = "Open the marimo notebook editor on the notebooks/ directory" }
 export-ipynb = { cmd = "python scripts/export_notebooks.py", description = "Export all marimo .py notebooks to Jupyter .ipynb" }
 
