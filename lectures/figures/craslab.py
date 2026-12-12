@@ -55,13 +55,6 @@ PAPER_CEILING = 288_024_661
 TARGETS: tuple[str, ...] = ("ceiling", "floor", "wall", "door", "window", "clutter")
 IGNORE = -1
 ROOMS: tuple[str, ...] = ("108", "109", "110", "111", "175")  # 175 is the hallway
-ROOM_NAMES: dict[str, str] = {
-    "108": "water-tank lab",
-    "109": "workshop",
-    "110": "office",
-    "111": "office",
-    "175": "hallway",
-}
 X_SPLITS = (7.5, 10.7)  # m: room 108 | hallway | rooms 109-111
 Y_SPLITS = (3.15, 11.1)  # m: room 111 | 110 | 109, right of the hallway
 WALL_FACES = {"x": (0.4, 7.1, 7.95, 10.3, 11.1, 17.9), "y_right": (-3.95, 3.15, 11.1, 19.95)}
@@ -79,8 +72,7 @@ def load_sample() -> dict[str, np.ndarray]:
         ``xyz`` float32 (n, 3) in m, ``rgb`` uint8 (n, 3), ``intensity`` float32 (n,), and
         ``label`` uint8 (n,), the codes of ``CLASSES``.
     """
-    hint = "fetch_craslab.sh; then scripts/derive_craslab.py"
-    with np.load(require(SAMPLE, hint)) as d:
+    with np.load(require(SAMPLE, "fetch_craslab.sh", "derive_craslab.py")) as d:
         return {k: d[k] for k in ("xyz", "rgb", "intensity", "label")}
 
 

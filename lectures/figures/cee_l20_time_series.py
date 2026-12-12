@@ -627,7 +627,7 @@ def passage(name: str = PASSAGE) -> Passage:
     The train is on the bridge while the deck strain is above 5% of its peak (from a sensor that
     the acceleration does not use).
     """
-    archive = require(KW51 / PASSAGES_ZIP, "scripts/fetch_kw51.sh")
+    archive = require(KW51 / PASSAGES_ZIP, "fetch_kw51.sh")
     with zipfile.ZipFile(archive) as zf, zf.open(f"traindata_201810/{name}.mat") as fh:
         m = sio.loadmat(fh, squeeze_me=True, struct_as_record=False)
     a, g = m["predat_a"], m["predat_sg"]
@@ -647,7 +647,7 @@ def tracked() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         Times (datetime64[s]), frequencies (hours x 14, Hz, NaN where a mode was not
         identified), and the bridge's surface temperature (deg C, sensor tBD31A).
     """
-    archive = require(KW51 / "trackedmodes.zip", "scripts/fetch_kw51.sh")
+    archive = require(KW51 / "trackedmodes.zip", "fetch_kw51.sh")
     with zipfile.ZipFile(archive) as zf, zf.open("trackedmodes/trackedmodes.mat") as fh:
         m = sio.loadmat(fh, squeeze_me=True, struct_as_record=False)["modes"]
     times = np.round((m.sdn - MATLAB_EPOCH) * 86_400).astype("datetime64[s]")

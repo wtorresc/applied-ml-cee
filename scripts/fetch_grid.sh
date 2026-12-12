@@ -59,15 +59,26 @@ fetch "$eia/EIA930_BALANCE_2024_Jul_Dec.csv" EIA930_BALANCE_2024_Jul_Dec.csv \
 # needs; it exports every sheet, and only these three are kept: balancing authorities, states,
 # plants). Rows 1-2 are eGRID's two header rows (a description, then the field codes).
 derived="$root/data/derived/egrid2023"
-if [[ ! -f "$derived/PLNT23.csv" ]]; then
+sheets=(BA23 ST23 PLNT23)
+sheets_ready() {
+  local sheet
+  for sheet in "${sheets[@]}"; do
+    [[ -s "$1/${2}$sheet.csv" ]] || return 1
+  done
+}
+if ! sheets_ready "$derived" ""; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "${tmp:?}"' EXIT
   soffice -env:UserInstallation="file://$tmp/profile" --headless \
     --convert-to 'csv:Text - txt - csv (StarCalc):44,34,UTF8,1,,0,false,true,false,false,false,-1' \
     --outdir "$tmp" "$raw/egrid2023_data_rev2.xlsx" > /dev/null
+  if ! sheets_ready "$tmp" "egrid2023_data_rev2-"; then
+    echo "LibreOffice did not export all three eGRID sheets" >&2
+    exit 1
+  fi
   mkdir -p "$derived"
-  for sheet in BA23 ST23 PLNT23; do
+  for sheet in "${sheets[@]}"; do
     cp "$tmp/egrid2023_data_rev2-$sheet.csv" "$derived/$sheet.csv"
   done
 fi
-echo "ok: $derived ($(ls "$derived" | tr '\n' ' '))"
+printf 'Verified eGRID sheets in %s (%s)\n' "$derived" "${sheets[*]}"

@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+import camels
 import common
 
 
@@ -26,3 +27,11 @@ class MetricTest(unittest.TestCase):
                 common.rmse(array, array)
         with self.assertRaises(TypeError):
             common.rmse(np.array([1j]), np.array([1.0]))
+
+    def test_nse(self) -> None:
+        """Use paired days only, with a nonzero observed variance."""
+        obs = np.array([1, 2, np.nan, 3])
+        self.assertEqual(camels.nse(obs, obs), 1)
+        self.assertEqual(camels.nse(obs, np.full(4, 2)), 0)
+        with self.assertRaises(ValueError):
+            camels.nse(np.ones(4), obs)

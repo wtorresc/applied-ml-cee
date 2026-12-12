@@ -110,10 +110,13 @@ def load_branches(name: str) -> list[Branch]:
             rc = np.asarray(f["geometry"]["coordinates"], dtype=float)
             p = f["properties"]
             a, b = np.asarray(p["width_mm"], float), np.asarray(p["width_mm_rangeimg"], float)
-            assert rc.shape == (len(a), 2) and len(a) == len(b), (g, rc.shape, len(a), len(b))
-            assert np.array_equal(rc, np.round(rc)), g  # pixel centres
-            rc = rc.astype(int)
-            assert (rc[:, 0] < H).all() and (rc[:, 1] < W).all() and (rc >= 0).all(), g
+            if rc.shape != (len(a), 2) or a.shape != b.shape:
+                raise ValueError(f"{g}: different numbers of pixels and widths")
+            if not (np.isfinite(rc).all() and np.array_equal(rc, np.rint(rc))):
+                raise ValueError(f"{g}: pixel coordinates must be finite integers")
+            if (rc < 0).any() or (rc >= [H, W]).any():
+                raise ValueError(f"{g}: pixel outside the image")
+            rc = rc.astype(np.intp)
             out.append(Branch(name, g.stem, rc, a, b))
     return out
 
@@ -202,19 +205,6 @@ def width_mm(d: np.ndarray | float) -> np.ndarray:
     """
     d = np.asarray(d, float)
     return np.where(d > 0, (2 * d - 1) * MM_PER_PX, 0.0)
-
-
-def ruler(mask: np.ndarray, rc: np.ndarray) -> np.ndarray:
-    """The mask ruler: width at the given points from the mask's distance transform.
-
-    Args:
-        mask: A crack mask, (H, W) bool.
-        rc: Points, (n, 2) [row, column].
-
-    Returns:
-        (n,) widths in mm; 0 where a point is off the mask.
-    """
-    return width_mm(distance_transform_edt(mask)[rc[:, 0], rc[:, 1]])
 
 
 def thin(mask: np.ndarray) -> np.ndarray:

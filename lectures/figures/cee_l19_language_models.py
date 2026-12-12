@@ -906,7 +906,7 @@ def mutcd_sections() -> dict[str, tuple[str, str]]:
     """
     if shutil.which("pdftotext") is None:
         raise FileNotFoundError("pdftotext (poppler) is needed to read the MUTCD")
-    pdf = require(MUTCD_PDF, "scripts/fetch_mutcd.sh")
+    pdf = require(MUTCD_PDF, "fetch_mutcd.sh")
     text = subprocess.run(
         ["pdftotext", "-layout", str(pdf), "-"], check=True, capture_output=True, text=True
     ).stdout

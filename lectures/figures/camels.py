@@ -21,7 +21,6 @@ from common import DATA_DIR, require
 DAILY: Path = DATA_DIR / "derived" / "camels_daily.npz"
 ATTRIBUTES: Path = DATA_DIR / "derived" / "camels_attributes.csv"
 HOME = "03338780"  # North Fork Vermilion River near Bismarck, IL (33 miles from campus)
-SNOW = "11264500"  # Merced River at Happy Isles Bridge near Yosemite, CA (91% of P as snow)
 PERIODS: dict[str, tuple[str, str]] = {
     "train": ("1989-10-01", "2004-09-30"),
     "val": ("2004-10-01", "2008-09-30"),
@@ -76,18 +75,20 @@ def load() -> Camels:
     Raises:
         ValueError: If the attribute table's basins differ from the daily file's.
     """
-    z = np.load(require(DAILY, "scripts/derive_camels.py"))
-    attrs = pd.read_csv(require(ATTRIBUTES, "scripts/derive_camels.py"), dtype={"gauge_id": str})
-    if not np.array_equal(attrs["gauge_id"].to_numpy(), z["gauge_id"]):
-        raise ValueError("camels_attributes.csv and camels_daily.npz list different basins")
-    return Camels(
-        gauge_id=z["gauge_id"],
-        dates=z["dates"],
-        forcing=z["forcing"],
-        forcing_names=tuple(z["forcing_names"].tolist()),
-        flow=z["flow_mm"],
-        attrs=attrs,
-    )
+    scripts = ("fetch_camels.sh", "derive_camels.py")
+    attrs = pd.read_csv(require(ATTRIBUTES, *scripts), dtype={"gauge_id": str})
+    with np.load(require(DAILY, *scripts)) as data:
+        gauge_ids = data["gauge_id"]
+        if not np.array_equal(attrs["gauge_id"].to_numpy(), gauge_ids):
+            raise ValueError("CAMELS attributes and daily records list different basins")
+        return Camels(
+            gauge_id=gauge_ids,
+            dates=data["dates"],
+            forcing=data["forcing"],
+            forcing_names=tuple(data["forcing_names"].tolist()),
+            flow=data["flow_mm"],
+            attrs=attrs,
+        )
 
 
 def illinois(cam: Camels) -> list[str]:
@@ -103,7 +104,7 @@ def nse(obs: np.ndarray, sim: np.ndarray) -> float:
     1 is a perfect fit; 0 is no better than the observed mean of the same days.
 
     Raises:
-        ValueError: If the shapes differ or fewer than two days are finite.
+        ValueError: If the shapes differ, too few days are finite or observations are constant.
     """
     obs, sim = np.asarray(obs, float), np.asarray(sim, float)
     if obs.shape != sim.shape:
@@ -112,4 +113,6 @@ def nse(obs: np.ndarray, sim: np.ndarray) -> float:
     if ok.sum() < 2:
         raise ValueError("fewer than two days to score")
     o, s = obs[ok], sim[ok]
+    if np.ptp(o) == 0:
+        raise ValueError("NSE is undefined for constant observations")
     return float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2))

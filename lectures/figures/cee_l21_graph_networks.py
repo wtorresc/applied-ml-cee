@@ -150,7 +150,7 @@ class Graph:
 
 def sensor_names() -> list[str]:
     """The 33 pressure sensors, as BattLeDIM's SCADA files name them (junction names)."""
-    cols = pd.read_csv(require(SCADA[2019], "scripts/fetch_battledim.sh"), sep=";", nrows=0)
+    cols = pd.read_csv(require(SCADA[2019], "fetch_battledim.sh"), sep=";", nrows=0)
     return [c for c in cols.columns if c != "Timestamp"]
 
 
@@ -645,8 +645,8 @@ def scada(g: Graph, year: int, days: int, every: int) -> tuple[pd.DatetimeIndex,
     are the file's; PRV-1 and PRV-2 at the file's settings. Unmeasured nodes are NaN.
     """
     read = {"sep": ";", "decimal": ",", "parse_dates": ["Timestamp"], "index_col": "Timestamp"}
-    p = pd.read_csv(require(SCADA[year], "scripts/fetch_battledim.sh"), **read)
-    lv = pd.read_csv(require(LEVELS[year], "scripts/fetch_battledim.sh"), **read)
+    p = pd.read_csv(require(SCADA[year], "fetch_battledim.sh"), **read)
+    lv = pd.read_csv(require(LEVELS[year], "fetch_battledim.sh"), **read)
     assert list(p.columns) == [g.nodes[i] for i in g.sensors]
     end = p.index[0] + pd.Timedelta(days=days)
     p = p[p.index < end].iloc[::every]
@@ -1204,7 +1204,7 @@ def main() -> None:
     seed_all(SEED)
     torch.use_deterministic_algorithms(True, warn_only=True)
     t0 = time.perf_counter()
-    wn = wntr.network.WaterNetworkModel(str(require(ltown.INP, "scripts/fetch_battledim.sh")))
+    wn = wntr.network.WaterNetworkModel(str(require(ltown.INP, "fetch_battledim.sh")))
     g = build_graph(wn)
     z = zones(g)
     j = g.junctions

@@ -72,12 +72,13 @@ def seed_all(seed: int) -> None:
         )
 
 
-def require(path: Path, fetch_script: str) -> Path:
+def require(path: Path, fetch_script: str, *then: str) -> Path:
     """Return ``path`` if it exists; otherwise say which script downloads it.
 
     Args:
         path: A file under ``data/``.
-        fetch_script: The script that writes it, e.g. ``"fetch_nbi.sh"``.
+        fetch_script: First script to run from the repository root.
+        then: Further derivation scripts in the order they must run.
 
     Returns:
         ``path``.
@@ -85,9 +86,17 @@ def require(path: Path, fetch_script: str) -> Path:
     Raises:
         FileNotFoundError: If ``path`` does not exist.
     """
-    if not path.exists():
-        raise FileNotFoundError(f"{path} not found; run `bash scripts/{fetch_script}`")
-    return path
+    if path.exists():
+        return path
+    commands = []
+    for script in (fetch_script, *then):
+        name = Path(script).name
+        interpreter = "python" if name.endswith(".py") else "bash"
+        command = f"{interpreter} scripts/{name}"
+        if name == "fetch_osha_sir.sh":
+            command += " /path/to/downloaded.zip"
+        commands.append(f"`{command}`")
+    raise FileNotFoundError(f"{path} not found. Run {', then '.join(commands)}")
 
 
 def rmse(a: np.ndarray, b: np.ndarray) -> float:

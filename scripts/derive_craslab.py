@@ -11,8 +11,7 @@ line and a line with the point count. It is streamed once, in chunks, and writes
   uint8 (n,).
 - ``craslab_stats.json``: over all points, the count per classification code. The file gives
   codes only; their names are the paper's Table 4, in ``lectures/figures/craslab.py``, which
-  checks these counts against it. (Until 2026-11-20 it also held each code's bounding box, mean,
-  and a Z histogram over -3 to 3 m that dropped class 0's points above 3 m; nothing read them.)
+  checks these counts against it.
 
 Each output is written to a ``.part`` file and renamed over the old one (``os.replace``), so a
 reader never sees half a file. Colours and codes are checked to be integers in 0-255 before the
@@ -57,13 +56,14 @@ def checked_codes(a: np.ndarray) -> np.ndarray:
         ValueError: If a code is not an integer, or a code or a colour is outside the integers
             0-255 (the sample stores both as uint8, and the cast would wrap or truncate).
     """
-    lab = np.rint(a[:, 7]).astype(np.int64)
-    if not np.allclose(a[:, 7], lab):
-        raise ValueError("non-integer classification codes")
-    for name, v in (("classification code", a[:, 7:8]), ("colour", a[:, 3:6])):
-        if v.min() < 0 or v.max() > 255 or not np.array_equal(v, np.rint(v)):
-            raise ValueError(f"a {name} is not an integer in 0-255: the uint8 cast would wrap")
-    return lab
+    if a.ndim != 2 or a.shape[1] != len(COLUMNS):
+        raise ValueError(f"expected {len(COLUMNS)} columns, got {a.shape}")
+    for name, values in (("colour", a[:, 3:6]), ("classification code", a[:, 7])):
+        if not (np.isfinite(values).all() and np.array_equal(values, np.rint(values))):
+            raise ValueError(f"non-integer {name}")
+        if (values < 0).any() or (values > 255).any():
+            raise ValueError(f"{name} outside 0-255")
+    return a[:, 7].astype(np.int64, casting="same_value")
 
 
 def main() -> None:
@@ -101,15 +101,18 @@ def main() -> None:
     if n != N_POINTS:
         raise ValueError(f"read {n:,} points, the file says {N_POINTS:,}")
     s = np.concatenate(kept)
+    for values in (s[:, :3], s[:, 6]):
+        if not np.isfinite(values).all() or (np.abs(values) > np.finfo(np.float32).max).any():
+            raise ValueError("invalid coordinates or intensity for float32 storage")
     DERIVED.mkdir(parents=True, exist_ok=True)
     part = DERIVED / "craslab_sample.npz.part"
     with part.open("wb") as fh:
         np.savez(
             fh,
             xyz=s[:, :3].astype(np.float32),
-            rgb=s[:, 3:6].astype(np.uint8),  # checked_codes: integers in 0-255
+            rgb=s[:, 3:6].astype(np.uint8, casting="same_value"),
             intensity=s[:, 6].astype(np.float32),
-            label=np.rint(s[:, 7]).astype(np.uint8),
+            label=s[:, 7].astype(np.uint8, casting="same_value"),
         )
     part.replace(DERIVED / "craslab_sample.npz")  # os.replace: atomic within one file system
     out = {

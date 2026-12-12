@@ -23,7 +23,7 @@ def osha() -> pd.DataFrame:
     Read from the published ZIP (latin-1 CSV), never extracted to disk.
     """
     with (
-        zipfile.ZipFile(require(OSHA_ZIP, "scripts/fetch_osha_sir.sh")) as zf,
+        zipfile.ZipFile(require(OSHA_ZIP, "fetch_osha_sir.sh")) as zf,
         zf.open("January2015toNovember2025.csv") as fh,
     ):
         df = pd.read_csv(fh, encoding="latin-1", low_memory=False, dtype={"Primary NAICS": str})

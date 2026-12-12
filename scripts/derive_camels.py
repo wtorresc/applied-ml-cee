@@ -63,6 +63,8 @@ def attributes() -> pd.DataFrame:
     frames = []
     for table in TABLES:
         df = pd.read_csv(RAW / f"camels_{table}.txt", sep=";", dtype={"gauge_id": str})
+        if not df["gauge_id"].str.fullmatch(r"[0-9]{1,8}", na=False).all():
+            raise ValueError(f"camels_{table}.txt: invalid gauge id")
         df["gauge_id"] = df["gauge_id"].str.zfill(8)
         if len(df) != N_BASINS or df["gauge_id"].duplicated().any():
             raise ValueError(f"camels_{table}.txt: {len(df)} rows, expected {N_BASINS} distinct")
@@ -73,7 +75,7 @@ def attributes() -> pd.DataFrame:
             raise ValueError(f"camels_{table}.txt lists different basins from camels_name.txt")
     joined = frames[0].join(frames[1:], how="left")
     listed = (RAW / "kratzert2019_basin_list.txt").read_text().split()
-    if not set(listed) <= set(names) or len(set(listed)) != 531:
+    if not set(listed) <= set(names) or len(listed) != 531 or len(set(listed)) != 531:
         raise ValueError("the 531-basin list does not match CAMELS")
     joined["kratzert531"] = joined.index.isin(listed).astype(int)
     return joined.reset_index()
@@ -107,6 +109,13 @@ def member_index(zf: zipfile.ZipFile) -> tuple[dict[str, str], dict[str, str]]:
     return forcing, flow
 
 
+def _as_float32(values: np.ndarray, field: str) -> np.ndarray:
+    """Allow storage rounding, but never create missing or infinite data."""
+    if not np.isfinite(values).all() or (np.abs(values) > np.finfo(np.float32).max).any():
+        raise ValueError(f"non-finite or out-of-range {field}")
+    return values.astype(np.float32)
+
+
 def read_forcing(raw: bytes, dates: np.ndarray) -> np.ndarray:
     """Parse one Daymet forcing file onto the common calendar.
 
@@ -124,41 +133,58 @@ def read_forcing(raw: bytes, dates: np.ndarray) -> np.ndarray:
     day = pd.to_datetime({"year": df["Year"], "month": df["Mnth"], "day": df["Day"]}).to_numpy(
         "datetime64[D]"
     )
-    keep = (day >= START) & (day <= END)
+    keep = np.isin(day, dates)
     if keep.sum() != len(dates) or not np.array_equal(day[keep], dates):
-        raise ValueError("forcing does not cover every day of 1980-2014 exactly once")
-    return df.loc[keep, list(FORCING_COLUMNS)].to_numpy(np.float32)
+        raise ValueError("forcing does not cover the calendar exactly once")
+    return _as_float32(df.loc[keep, list(FORCING_COLUMNS)].to_numpy(float), "forcing")
 
 
-def read_flow(raw: bytes, dates: np.ndarray, area_km2: float) -> np.ndarray:
+def read_flow(
+    raw: bytes, dates: np.ndarray, area_km2: float, *, gauge: str | None = None
+) -> np.ndarray:
     """Parse one USGS streamflow file onto the common calendar, in mm/day.
 
     Args:
         raw: The file's bytes (gauge, year, month, day, flow in ft3/s, QC flag).
         dates: The common calendar, datetime64[D].
         area_km2: Basin area, km2.
+        gauge: Expected gauge id from the archive index.
 
     Returns:
         Float32 array of length ``len(dates)``; NaN where the record is missing.
 
     Raises:
-        ValueError: If a day appears twice.
+        ValueError: For an invalid area, calendar, station or observation.
     """
+    if not np.isfinite(area_km2) or area_km2 <= 0:
+        raise ValueError("basin area must be positive and finite")
+    calendar = pd.Index(dates)
+    if not calendar.is_unique or calendar.hasnans:
+        raise ValueError("invalid flow calendar")
     df = pd.read_csv(
-        io.BytesIO(raw), sep=r"\s+", header=None, names=["gauge", "y", "m", "d", "cfs", "flag"]
+        io.BytesIO(raw),
+        sep=r"\s+",
+        header=None,
+        names=["gauge", "y", "m", "d", "cfs", "flag"],
+        dtype={"gauge": str, "flag": str},
+        keep_default_na=False,
     )
+    if gauge is not None and not df["gauge"].str.zfill(8).eq(gauge).all():
+        raise ValueError(f"flow record does not match gauge {gauge}")
     day = pd.to_datetime({"year": df["y"], "month": df["m"], "day": df["d"]}).to_numpy(
         "datetime64[D]"
     )
     if len(np.unique(day)) != len(day):
         raise ValueError("a day appears twice in the flow record")
     cfs = df["cfs"].to_numpy(float)
-    missing = (cfs < 0) | df["flag"].astype(str).str.startswith("M").to_numpy()
-    mm = cfs * CFS_TO_M3S * SECONDS_PER_DAY / (area_km2 * 1e6) * 1e3
-    mm[missing] = np.nan
+    missing = (cfs == -999) | df["flag"].str.startswith("M").to_numpy()
+    if (cfs[~missing] < 0).any():
+        raise ValueError("unexpected negative streamflow")
+    positions = calendar.get_indexer(day)
+    keep = (positions >= 0) & ~missing
+    mm = cfs[keep] * CFS_TO_M3S * SECONDS_PER_DAY / (area_km2 * 1e6) * 1e3
     out = np.full(len(dates), np.nan, np.float32)
-    inside = (day >= START) & (day <= END)
-    out[(day[inside] - START).astype(int)] = mm[inside]
+    out[positions[keep]] = _as_float32(mm, "streamflow")
     return out
 
 
@@ -176,7 +202,7 @@ def main() -> None:
             raise ValueError(f"no forcing or flow file for {absent}")
         for i, (gauge, area) in enumerate(zip(gauges, attrs["area_gages2"], strict=True)):
             forcing[i] = read_forcing(zf.read(forcing_files[gauge]), dates)
-            flow[i] = read_flow(zf.read(flow_files[gauge]), dates, float(area))
+            flow[i] = read_flow(zf.read(flow_files[gauge]), dates, float(area), gauge=gauge)
     DERIVED.mkdir(parents=True, exist_ok=True)
     part = DERIVED / "camels_daily.npz.part"
     with part.open("wb") as fh:  # a handle: given a name, NumPy would append ".npz" to it

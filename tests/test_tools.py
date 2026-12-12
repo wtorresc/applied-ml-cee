@@ -1,6 +1,8 @@
 """Regression tests for course publication and number checks."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import diff_numbers
 
@@ -20,3 +22,16 @@ class NumberTest(unittest.TestCase):
         """An integer and its label must not overwrite one another."""
         with self.assertRaisesRegex(ValueError, "duplicate key"):
             common.jsonable({1: 2, "1": 3})
+
+
+class BuildTest(unittest.TestCase):
+    """Catch errors before students open an exported notebook or slide."""
+
+    def test_missing_file(self) -> None:
+        """Give the download and Python derivation in execution order."""
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FileNotFoundError) as error:
+            common.require(Path(tmp) / "features.npy", "scripts/fetch.sh", "derive.py")
+        message = str(error.exception)
+        self.assertLess(
+            message.index("bash scripts/fetch.sh"), message.index("python scripts/derive.py")
+        )
