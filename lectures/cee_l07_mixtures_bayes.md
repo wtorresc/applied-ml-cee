@@ -141,13 +141,13 @@ k-means is the limit of EM with equal, vanishing spreads: hard responsibilities 
 
 ## EM, step by step
 
-![Four panels of Glisan's occupancy histogram with the two weighted Gaussian components, free in blue and congested dashed in orange, and their sum dotted. Start: means 4.9 and 27.4%, both wide and equally weighted. Step 1: means 4.5 and 23.4%, the free component tall and narrow over the main peak, the congested one low over the shoulder near 24%. Step 3: means 4.4 and 23.7%. Converged, step 18: means 4.4 and 23.8%.](cee_l07_mixtures_bayes/em_build.png)
+![Four panels of Glisan's occupancy histogram with the two weighted Gaussian components, free in blue and congested dashed in orange, and their sum dotted. Start: means 4.9 and 27.4%, both wide and equally weighted. Step 1: means 4.5 and 23.4%, the free component tall and narrow over the main peak, the congested one low over the shoulder near 24%. Step 3: means 4.4 and 23.7%. Converged, step 17: means 4.4 and 23.8%.](cee_l07_mixtures_bayes/em_build.png)
 
 ::: notes
 The start puts the means at the 50th and 98th percentiles of occupancy, each with the overall
 standard deviation and weight one half. One E-step and M-step already moves most of the way:
 the responsibilities split the readings at the valley, and each component refits to its share.
-The remaining 17 steps move the congested mean another 0.4 points, from 23.4 to 23.8,
+The remaining 16 steps move the congested mean another 0.4 points, from 23.4 to 23.8,
 and the free mean 0.1. The likelihood rises at every step.
 :::
 
@@ -172,16 +172,15 @@ moves to 9.6%. A few more steps settle it. The notebook checks these numbers.
 def em_gmm_1d(x, mu, sd, pi, tol=1e-10, max_steps=10_000):
     history = []
     for step in range(1, max_steps + 1):
-        logd = np.log(pi) + norm.logpdf(x[:, None], mu, sd)  # n x K
-        ll = logsumexp(logd, axis=1)                 # log p(x_i)
-        r = np.exp(logd - ll[:, None])               # E-step
-        nk = r.sum(axis=0)                           # M-step
-        mu = (r * x[:, None]).sum(axis=0) / nk
-        sd = np.sqrt((r * (x[:, None] - mu) ** 2).sum(axis=0) / nk)
-        pi = nk / len(x)
-        history.append(ll.sum())
-        if step > 1 and history[-1] - history[-2] < tol:
-            return mu, sd, pi, history
+        # E-step in logs, then refit with posterior weights.
+        mu, sd, pi, ll = em_step(x, mu, sd, pi)
+        history.append(ll)  # total log-likelihood before the update
+        if step > 1:
+            gain = ll - history[-2]
+            if gain < -8 * np.spacing(max(1.0, abs(ll))):
+                raise RuntimeError("EM log-likelihood decreased")
+            if gain < tol:
+                return mu, sd, pi, history
     raise RuntimeError("EM did not converge")
 ```
 
@@ -190,9 +189,9 @@ def em_gmm_1d(x, mu, sd, pi, tol=1e-10, max_steps=10_000):
 ::: notes
 Start: means at the 50th and 98th percentiles of occupancy, both spreads equal to the overall
 SD, equal weights. The reference: scikit-learn's GaussianMixture from the same start, with
-reg_covar = 0. The E-step works in logs: logsumexp adds the two components without the
-underflow that summing their densities risks for a reading far from both. Take a show of
-hands on the agreement: 80%? 90%? 99%?
+reg_covar = 0. The E-step centers log densities before adding log priors.
+The M-step checks for collapse. The stopping rule allows eight units of roundoff in the sum.
+Take a show of hands on the agreement. Who expects 80%, 90% or 99%?
 :::
 
 ## No labels, 99.7% agreement
@@ -207,7 +206,7 @@ lane in the 12–14% bin: the station's capacity, at the critical occupancy. At 
 unsupervised crossing (13.7%) and the labels' (13.4%) both fall in that bin; Stark/Washington
 is less tidy (the decisive slide). The label-based number fits P(speed below 45 mph |
 occupancy) with logistic regression and reads off the 0.5 crossing.
-Verified: 18 steps; scikit-learn agrees to 2e-6. Likelihood: -61,637 to -48,881, never falling.
+After 17 steps, scikit-learn agrees to 2e-6. Log-likelihood rose from -61,637 to -48,881.
 Weights 90% and 10%. Flow peaks at 12-14% occupancy. Above: "always free" agrees with the speed
 labels 89.9% of the time; EM, 99.7%.
 :::
@@ -289,8 +288,8 @@ only the labels' does. A threshold learned at one detector is a property of that
 its traffic: it also moves with the share of congested records, from 14.2% to 12.7% at Glisan
 and from 18.0% to 14.5% at Stark/Washington as that share goes from 5% to 30%. With its own EM
 threshold, Stark/Washington has 301 false alarms and misses 161 of 2,241 congested records; with
-Glisan's, 738 and 67. At Stark the congested component is wider (spread 9.0 points, against 4.8
-at Glisan), and EM and the labels differ by 2.1 points, against 0.2 at Glisan.
+Glisan's, 738 and 67. The local fit uses Stark's unlabeled occupancies from the same period.
+Testing performance in future traffic would require a later period.
 :::
 
 ## Borrowed models misfire

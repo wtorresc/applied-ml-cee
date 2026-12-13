@@ -116,8 +116,8 @@
         0.8995,
         0.1005
       ],
-      "steps": 18,
-      "loglik": -48881.13081753574,
+      "steps": 17,
+      "loglik": -48881.13081753553,
       "breakdown_em": 13.7,
       "breakdown_labels": 13.4,
       "labels_minus_em": -0.2,
@@ -154,8 +154,8 @@
         0.8134,
         0.1866
       ],
-      "steps": 105,
-      "loglik": -56401.51699760264,
+      "steps": 109,
+      "loglik": -56401.51699760197,
       "breakdown_em": 15.6,
       "breakdown_labels": 17.7,
       "labels_minus_em": 2.1,
@@ -181,7 +181,7 @@
     }
   },
   "verify": {
-    "steps": 18,
+    "steps": 17,
     "max_abs_diff": 2e-06,
     "records": 17036,
     "start_mu": [
@@ -448,8 +448,8 @@
     "mu_cong": 23.79,
     "sd_cong": 4.77,
     "pi_cong": 0.101,
-    "joint_free": 1.819573656445915e-05,
-    "joint_cong": 0.0028527428183911367,
+    "joint_free": 1.8195735601200352e-05,
+    "joint_cong": 0.0028527429696699903,
     "post_cong": 0.994
   },
   "day": {
@@ -489,7 +489,7 @@
       0,
       1,
       3,
-      18
+      17
     ],
     "means": [
       [

@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -43,6 +43,7 @@ import aml_style
 import title_art
 from common import (
     DATA_DIR,
+    finite_float64,
     parse_out_dir,
     pct,
     require,
@@ -149,6 +150,61 @@ def load() -> pd.DataFrame:
 # EM for a one-dimensional Gaussian mixture (the code slide's listing, with the step factored)
 
 
+def mixture_inputs(
+    x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate a sample and the parameters of a univariate Gaussian mixture.
+
+    Args:
+        x: Observations.
+        mu: Component means.
+        sd: Component standard deviations.
+        pi: Component probabilities.
+
+    Returns:
+        Four finite vectors in double precision.
+
+    Raises:
+        ValueError: If shapes, scales or probabilities are invalid.
+        TypeError: If any input is not real numeric data.
+    """
+    x = finite_float64(x, "observations")
+    mu = finite_float64(mu, "means")
+    sd = finite_float64(sd, "standard deviations")
+    pi = finite_float64(pi, "weights")
+    if x.ndim != 1 or mu.ndim != 1 or sd.shape != mu.shape or pi.shape != mu.shape:
+        raise ValueError("expected a sample vector and three aligned parameter vectors")
+    if (sd <= 0).any():
+        raise ValueError("standard deviations must be positive")
+    if (pi <= 0).any() or not np.isclose(pi.sum(), 1, rtol=0, atol=1e-12):
+        raise ValueError("weights must be positive and sum to one")
+    return x, mu, sd, pi
+
+
+def expectation(
+    x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute posterior weights and log densities for validated mixture inputs.
+
+    Args:
+        x: Sample vector.
+        mu: Component means.
+        sd: Component standard deviations.
+        pi: Component probabilities.
+
+    Returns:
+        Responsibilities of shape (n, K) and log densities of shape (n,).
+    """
+    # Center before adding log priors. In a far tail even log(pi) can round away.
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        log_pdf = norm.logpdf(x[:, None], mu, sd)
+        offset = log_pdf.max(axis=1, keepdims=True)
+        log_joint = (log_pdf - offset) + np.log(pi)
+        normalizer = np.asarray(logsumexp(log_joint, axis=1))
+        r = np.exp(log_joint - normalizer[:, None])
+        return r, offset[:, 0] + normalizer
+
+
 def em_step(
     x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -167,13 +223,23 @@ def em_step(
         The updated means, standard deviations, and weights, and the log-likelihood of ``x``
         under the parameters passed in (before the step).
     """
-    logd = np.log(pi) + norm.logpdf(x[:, None], mu, sd)  # E-step, in logs: n x K
-    ll = logsumexp(logd, axis=1)  # log p(x_i)
-    r = np.exp(logd - ll[:, None])  # responsibilities
-    nk = r.sum(axis=0)  # M-step
-    mu = (r * x[:, None]).sum(axis=0) / nk
-    sd = np.sqrt((r * (x[:, None] - mu) ** 2).sum(axis=0) / nk)
-    return mu, sd, nk / len(x), float(ll.sum())
+    x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+    r, ll = expectation(x, mu, sd, pi)
+    # Sum along contiguous columns so NumPy can use pairwise summation.
+    r = np.asfortranarray(r)
+    nk = r.sum(axis=0)
+    if (nk == 0).any():
+        raise ValueError("EM component has no effective observations")
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        # Center at an observed value in each component before averaging.
+        origin = x[r.argmax(axis=0)]
+        delta = x[:, None] - origin
+        shift = (r * delta).sum(axis=0) / nk
+        mu = origin + shift
+        sd = np.sqrt((r * (delta - shift) ** 2).sum(axis=0) / nk)
+        if (sd == 0).any():
+            raise ValueError("EM component collapsed to zero variance")
+        return mu, sd, nk / nk.sum(), float(ll.sum())
 
 
 def em_gmm_1d(
@@ -200,15 +266,24 @@ def em_gmm_1d(
         length is the number of steps).
 
     Raises:
-        RuntimeError: If EM has not converged after ``max_steps``.
+        ValueError: If parameters or stopping settings are invalid or a component collapses.
+        RuntimeError: If the likelihood falls or EM fails to converge.
     """
-    mu, sd, pi = (np.asarray(v, dtype=float) for v in (mu, sd, pi))
+    if isinstance(tol, bool) or not np.isfinite(tol) or tol <= 0:
+        raise ValueError("tol must be positive and finite")
+    if isinstance(max_steps, bool) or not isinstance(max_steps, (int, np.integer)) or max_steps < 1:
+        raise ValueError("max_steps must be a positive integer")
     history: list[float] = []
-    for step in range(1, max_steps + 1):
+    for step in range(1, int(max_steps) + 1):
         mu, sd, pi, ll = em_step(x, mu, sd, pi)
         history.append(ll)
-        if step > 1 and history[-1] - history[-2] < tol:
-            return mu, sd, pi, history
+        if step > 1:
+            gain = ll - history[-2]
+            # Allow a few units of roundoff in the sum of log densities.
+            if gain < -8 * np.spacing(max(1.0, abs(ll))):
+                raise RuntimeError("EM log-likelihood decreased")
+            if gain < tol:
+                return mu, sd, pi, history
     raise RuntimeError("EM did not converge")
 
 
@@ -227,8 +302,10 @@ def em_steps(
     Returns:
         Means, standard deviations, and weights after ``n`` steps.
     """
-    mu, sd, pi = (np.asarray(v, dtype=float) for v in (mu, sd, pi))
-    for _ in range(n):
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 0:
+        raise ValueError("n must be a nonnegative integer")
+    x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+    for _ in range(int(n)):
         mu, sd, pi, _ll = em_step(x, mu, sd, pi)
     return mu, sd, pi
 
@@ -245,8 +322,9 @@ def posterior_high(x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
     Returns:
         The posterior of the highest-mean component at each ``x``, shape ``(n,)``.
     """
-    logd = np.log(pi) + norm.logpdf(np.asarray(x, dtype=float)[:, None], mu, sd)
-    return np.exp(logd[:, int(np.argmax(mu))] - logsumexp(logd, axis=1))
+    x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+    r, _ = expectation(x, mu, sd, pi)
+    return r[:, int(np.argmax(mu))]
 
 
 def posterior_crossing(mu: np.ndarray, sd: np.ndarray, pi: np.ndarray, level: float) -> float:
@@ -265,6 +343,8 @@ def posterior_crossing(mu: np.ndarray, sd: np.ndarray, pi: np.ndarray, level: fl
         ValueError: If the posterior never reaches ``level`` between the free mean and
             ``CROSSING_GRID_MAX``.
     """
+    if not 0 < level < 1:
+        raise ValueError("posterior level must be strictly between zero and one")
     grid = np.linspace(0.0, CROSSING_GRID_MAX, CROSSING_GRID_POINTS)
     post = posterior_high(grid, mu, sd, pi)
     above = grid[(post >= level) & (grid > mu.min())]
@@ -407,6 +487,14 @@ def summary(d: pd.DataFrame) -> dict[str, object]:
     return out
 
 
+def glisan_readings(d: pd.DataFrame) -> pd.DataFrame:
+    """Index the Glisan readings by time, rejecting ambiguous lookups."""
+    readings = d[d["station"] == GLISAN].set_index("time")
+    if not readings.index.is_unique:
+        raise ValueError("duplicate timestamps at Glisan")
+    return readings
+
+
 def attempt(d: pd.DataFrame) -> dict[str, object]:
     """Six 5-minute records at Glisan on the attempt day: occupancy, flow, then the speed.
 
@@ -416,10 +504,10 @@ def attempt(d: pd.DataFrame) -> dict[str, object]:
     Returns:
         For each attempt time: occupancy (%), flow (veh/h/lane, to 10), speed (mph).
     """
-    s = d[d["station"] == GLISAN].set_index("time")
+    s = glisan_readings(d)
     rows = {}
     for t in ATTEMPT_TIMES:
-        r = s.loc[pd.Timestamp(f"{ATTEMPT_DAY} {t}")]
+        r = s.loc[[pd.Timestamp(f"{ATTEMPT_DAY} {t}")]].iloc[0]
         rows[t] = {
             "occupancy": rnd(r["occupancy"], 1),
             "flow": int(round(r["flow"], -1)),
@@ -470,10 +558,11 @@ def kde_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
         peaks = grid[1:-1][(f[1:-1] > f[:-2]) & (f[1:-1] > f[2:])]
         valleys = grid[1:-1][(f[1:-1] < f[:-2]) & (f[1:-1] < f[2:])]
         h = float(k.factor * sp.std(ddof=1))
-        out[name] = {"h_mph": rnd(h, 2), "peaks": len(peaks)}
+        result: dict[str, object] = {"h_mph": rnd(h, 2), "peaks": len(peaks)}
         if name in QUOTED_PEAKS:  # the slides quote only the narrow one's peak count
-            out[name]["peak_mph"] = [rnd(p, 1) for p in peaks]
-            out[name]["valley_mph"] = [rnd(v, 1) for v in valleys]
+            result["peak_mph"] = [rnd(p, 1) for p in peaks]
+            result["valley_mph"] = [rnd(v, 1) for v in valleys]
+        out[name] = result
         ax.plot(
             grid,
             f,
@@ -518,8 +607,6 @@ def em_station(d: pd.DataFrame, st: int) -> StationFit:
     x = s["occupancy"].to_numpy()
     y = s["congested"].to_numpy()
     mu, sd, pi, hist = em_gmm_1d(x, *init_from_quantiles(x))
-    if not np.all(np.diff(hist) > -1e-9):
-        raise RuntimeError("EM's log-likelihood must not decrease")
     lo, hi = int(np.argmin(mu)), int(np.argmax(mu))
     # How sure the posterior is: the occupancies it takes to go from 0.1 to 0.9.
     width = posterior_crossing(mu, sd, pi, WIDTH_LEVELS[1]) - posterior_crossing(
@@ -555,6 +642,26 @@ def em_station(d: pd.DataFrame, st: int) -> StationFit:
     )
 
 
+def fitted_parameters(model: GaussianMixture) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return means, covariances and weights of a converged scikit-learn fit.
+
+    Args:
+        model: The fitted Gaussian mixture.
+
+    Returns:
+        Component means, covariance matrices and probabilities.
+
+    Raises:
+        RuntimeError: If fitting failed or stopped at the iteration limit.
+    """
+    if not getattr(model, "converged_", False):
+        raise RuntimeError("a converged Gaussian mixture is required")
+    means, cov, weights = model.means_, model.covariances_, model.weights_
+    if means is None or cov is None or weights is None:
+        raise RuntimeError("missing fitted mixture parameters")
+    return means, cov, weights
+
+
 def verify(d: pd.DataFrame, e: StationFit) -> dict[str, object]:
     """EM from scratch (Glisan's fit) against scikit-learn's GaussianMixture from the same start.
 
@@ -581,12 +688,13 @@ def verify(d: pd.DataFrame, e: StationFit) -> dict[str, object]:
         tol=1e-12,
         max_iter=100_000,
     ).fit(x[:, None])
-    order = np.argsort(ref.means_.ravel())
+    means, cov, weights = fitted_parameters(ref)
+    order = np.argsort(means.ravel())
     mine = np.argsort(e.mu)
     diff = max(
-        float(np.max(np.abs(e.mu[mine] - ref.means_.ravel()[order]))),
-        float(np.max(np.abs(e.sd[mine] - np.sqrt(ref.covariances_.ravel()[order])))),
-        float(np.max(np.abs(e.pi[mine] - ref.weights_[order]))),
+        float(np.max(np.abs(e.mu[mine] - means.ravel()[order]))),
+        float(np.max(np.abs(e.sd[mine] - np.sqrt(cov.ravel()[order])))),
+        float(np.max(np.abs(e.pi[mine] - weights[order]))),
     )
     if not diff < 1e-5:
         raise RuntimeError(f"EM and scikit-learn differ by {diff:.1e}")
@@ -603,28 +711,37 @@ def verify(d: pd.DataFrame, e: StationFit) -> dict[str, object]:
     }
 
 
-def mixture_2d(k: int, seed: int, **kwargs: object) -> GaussianMixture:
-    """An unfitted K-component, full-covariance GaussianMixture with the defining settings.
+def mixture_2d(
+    k: int,
+    seed: int,
+    *,
+    init_params: Literal["kmeans", "random"] = "kmeans",
+    n_init: int = 1,
+    tol: float = SKLEARN_TOL,
+    max_iter: int = SKLEARN_MAX_ITER,
+) -> GaussianMixture:
+    """Configure a full-covariance mixture for the occupancy and flow experiments.
 
     Args:
-        k: Components.
-        seed: ``random_state``.
-        **kwargs: Settings that differ from the stated ones (``init_params``, ``n_init``,
-            ``tol``, ``max_iter``).
+        k: Number of components.
+        seed: Random seed.
+        init_params: Initialization strategy.
+        n_init: Number of starts.
+        tol: Convergence tolerance per observation.
+        max_iter: Iteration limit per start.
 
     Returns:
-        The estimator; its tolerance and iterations default to scikit-learn's own, set here
-        so the code names them.
+        The unfitted estimator.
     """
-    settings: dict[str, object] = {
-        "covariance_type": "full",
-        "init_params": "kmeans",
-        "tol": SKLEARN_TOL,
-        "max_iter": SKLEARN_MAX_ITER,
-        "n_init": 1,
-    }
-    settings.update(kwargs)
-    return GaussianMixture(k, random_state=seed, **settings)
+    return GaussianMixture(
+        k,
+        covariance_type="full",
+        random_state=seed,
+        init_params=init_params,
+        n_init=n_init,
+        tol=tol,
+        max_iter=max_iter,
+    )
 
 
 def fit_two_regimes(d: pd.DataFrame) -> GaussianMixture:
@@ -658,7 +775,7 @@ def random_starts(X: np.ndarray) -> tuple[dict[str, object], GaussianMixture, in
     """
     starts = [mixture_2d(2, seed, init_params="random").fit(X) for seed in range(RESTARTS)]
     lls = [float(g.score(X) * len(X)) for g in starts]
-    means = [sorted(float(m) for m in g.means_[:, 0]) for g in starts]
+    means = [sorted(float(m) for m in fitted_parameters(g)[0][:, 0]) for g in starts]
     lls_tight = [
         float(
             mixture_2d(2, seed, init_params="random", max_iter=TIGHT_MAX_ITER, tol=TIGHT_TOL)
@@ -686,7 +803,21 @@ def random_starts(X: np.ndarray) -> tuple[dict[str, object], GaussianMixture, in
     return numbers, starts[bad[0]], bad[0]
 
 
-def bic_by_k(X: np.ndarray, breakdown: float) -> dict[str, object]:
+class BicResults(TypedDict):
+    """Model selection results and per-component summaries for the slides."""
+
+    k: list[int]
+    bic: list[int]
+    bic_min_k: int
+    bic_min_at_edge: bool
+    bic_falls_every_k: bool
+    occ_means_by_k: list[list[float]]
+    congested_components_by_k: list[int]
+    one_congested_ks: list[int]
+    top_mean_occ_range: list[float]
+
+
+def bic_by_k(X: np.ndarray, breakdown: float) -> BicResults:
     """BIC of the (occupancy, flow) mixture for each K in ``KS``, best of ``N_INIT`` starts.
 
     Args:
@@ -701,15 +832,16 @@ def bic_by_k(X: np.ndarray, breakdown: float) -> dict[str, object]:
     bic, occ_means = [], []
     for k in KS:
         g = mixture_2d(k, SEED, n_init=N_INIT, max_iter=BIC_MAX_ITER).fit(X)
-        bic.append(round(float(g.bic(X))))
-        occ_means.append(np.sort(g.means_[:, 0]))
+        means, _, _ = fitted_parameters(g)
+        bic.append(float(g.bic(X)))
+        occ_means.append(np.sort(means[:, 0]))
     n_cong = [int((m > breakdown).sum()) for m in occ_means]
     one = [k for k, n in zip(KS, n_cong, strict=True) if k > 1 and n == 1]
     top = [rnd(m[-1], 1) for k, m in zip(KS, occ_means, strict=True) if k in one]
     best_k = KS[int(np.argmin(bic))]
     return {
         "k": list(KS),
-        "bic": bic,
+        "bic": [round(value) for value in bic],
         "bic_min_k": best_k,
         "bic_min_at_edge": best_k == KS[-1],
         "bic_falls_every_k": bool(np.all(np.diff(bic) < 0)),
@@ -720,7 +852,7 @@ def bic_by_k(X: np.ndarray, breakdown: float) -> dict[str, object]:
     }
 
 
-def bic_figure(bic: dict[str, object], out_dir: Path) -> None:
+def bic_figure(bic: BicResults, out_dir: Path) -> None:
     """BIC against the number of components.
 
     Args:
@@ -755,7 +887,8 @@ def agree_two_regimes(d: pd.DataFrame, good: GaussianMixture) -> float:
         The share, in [0, 1].
     """
     s = d[d["station"] == GLISAN]
-    hi = int(np.argmax(good.means_[:, 0]))
+    means, _, _ = fitted_parameters(good)
+    hi = int(np.argmax(means[:, 0]))
     pred = good.predict(s[["occupancy", "flow"]].to_numpy()) == hi
     return float((pred == (s["congested"].to_numpy() == 1)).mean())
 
@@ -830,7 +963,8 @@ def transfer(d: pd.DataFrame, em: Mapping[int, StationFit]) -> dict[str, object]
     Naive Bayes and a full-covariance Gaussian per class (quadratic discriminant analysis)
     model p(x | class); logistic regression models P(class | x). Each is fitted on occupancy
     alone and on occupancy and flow (with one input, the two generative models coincide).
-    The thresholds are the unrounded EM crossings (the slides show them to one decimal).
+    Thresholds are grid crossings before rounding for display. The local threshold uses
+    the evaluation station’s unlabeled occupancies, so it measures adaptation on this period.
 
     Args:
         d: The records from :func:`load`.
@@ -934,8 +1068,8 @@ def trace(d: pd.DataFrame, e: StationFit) -> dict[str, object]:
         The rounded values the slide quotes, and the unrounded ones under ``_raw`` (not
         written to numbers.json; :func:`write_tex` formats them).
     """
-    s = d[d["station"] == GLISAN].set_index("time")
-    r = s.loc[pd.Timestamp(TRACE_TIME)]
+    s = glisan_readings(d)
+    r = s.loc[[pd.Timestamp(TRACE_TIME)]].iloc[0]
     mu, sd, pi = e.mu, e.sd, e.pi
     lo, hi = int(np.argmin(mu)), int(np.argmax(mu))
     x = float(r["occupancy"])
@@ -952,7 +1086,7 @@ def trace(d: pd.DataFrame, e: StationFit) -> dict[str, object]:
         "pi_cong": float(pi[hi]),
         "joint_free": float(f[lo]),
         "joint_cong": float(f[hi]),
-        "post_cong": float(f[hi] / f.sum()),
+        "post_cong": float(posterior_high(np.array([x]), mu, sd, pi)[0]),
     }
     return {
         "time": TRACE_TIME,
@@ -1004,7 +1138,7 @@ def write_tex(tr: dict[str, object], records: int, out_dir: Path) -> Path:
 
     macros = {
         "Occ": tex_num(raw["occupancy"], ".1f"),
-        "Flow": tex_num(tr["flow"], ","),
+        "Flow": tex_num(int(round(raw["flow"], -1)), ","),
         "Speed": tex_num(raw["speed"], ".0f"),
         "MuF": tex_num(raw["mu_free"], ".1f"),
         "SdF": tex_num(raw["sd_free"], ".1f"),
@@ -1161,17 +1295,18 @@ def hills_figure(d: pd.DataFrame, g: GaussianMixture, out_dir: Path) -> dict[str
     for lab, color, size in ((0, aml_style.MUTED, 3), (1, aml_style.PALETTE[1], 5)):
         m = s["congested"].to_numpy() == lab
         ax2.scatter(X[m, 0], X[m, 1], s=size, color=color, alpha=0.4, lw=0)
-    order = np.argsort(g.means_[:, 0])
+    means, cov, weights = fitted_parameters(g)
+    order = np.argsort(means[:, 0])
     for k, color in zip(order, (aml_style.PALETTE[0], aml_style.PALETTE[1]), strict=True):
-        _ellipse(ax2, g.means_[k], g.covariances_[k], color)
+        _ellipse(ax2, means[k], cov[k], color)
     ax2.set(xlabel="occupancy (%)", ylabel="flow (veh/h/lane)", xlim=(0, 45), ylim=(0, 2400))
     ax2.set_title("speed label: orange is below 45 mph", loc="left", fontsize=13)
     fig.subplots_adjust(wspace=0.3)
     aml_style.save(fig, out_dir, "hills")
     return {
-        "means_occ": [rnd(g.means_[k, 0], 1) for k in order],
-        "means_flow": [int(round(float(g.means_[k, 1]))) for k in order],
-        "weights": [rnd(g.weights_[k], 2) for k in order],
+        "means_occ": [rnd(means[k, 0], 1) for k in order],
+        "means_flow": [int(round(float(means[k, 1]))) for k in order],
+        "weights": [rnd(weights[k], 2) for k in order],
     }
 
 
@@ -1200,7 +1335,7 @@ def em_build_figure(d: pd.DataFrame, em_g: StationFit, out_dir: Path) -> dict[st
     means = []
     for ax, n in zip(axes, (*BUILD_STEPS, steps), strict=True):
         mu, sd, pi = em_steps(x, *start, n)
-        ax.hist(x, bins=np.arange(0, 46, 1.5), density=True, color="#DDDDDD", lw=0)
+        ax.hist(x, bins=np.arange(0, 46, 1.5).tolist(), density=True, color="#DDDDDD", lw=0)
         comps = pi * norm.pdf(grid[:, None], mu, sd)
         lo, hi = int(np.argmin(mu)), int(np.argmax(mu))
         means.append((float(mu[lo]), float(mu[hi])))
@@ -1236,7 +1371,7 @@ def posterior_figure(d: pd.DataFrame, em_g: StationFit, out_dir: Path) -> None:
     comps = pi * norm.pdf(grid[:, None], mu, sd)
     lo, hi = int(np.argmin(mu)), int(np.argmax(mu))
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
-    ax.hist(x, bins=np.arange(0, 46, 1.5), density=True, color="#DDDDDD", lw=0)
+    ax.hist(x, bins=np.arange(0, 46, 1.5).tolist(), density=True, color="#DDDDDD", lw=0)
     ax.plot(grid, comps[:, lo], color=aml_style.PALETTE[0], lw=2.2, ls="-", label="free")
     ax.plot(grid, comps[:, hi], color=aml_style.PALETTE[1], lw=2.2, ls="--", label="congested")
     ax.set(xlabel="occupancy (%)", ylabel="density", ylim=(0, 0.13))
@@ -1275,9 +1410,10 @@ def stall_figure(
     lls = []
     for ax, g, title in ((axes[0], bad, f"start {seed}: stalled"), (axes[1], good, "best of 5")):
         ax.scatter(X[:, 0], X[:, 1], s=3, color=aml_style.MUTED, alpha=0.35, lw=0)
-        for k, color in zip(np.argsort(g.means_[:, 0]), aml_style.PALETTE[:2], strict=True):
-            _ellipse(ax, g.means_[k], g.covariances_[k], color)
-            ax.plot(*g.means_[k], "X", ms=12, color=color, mec=aml_style.INK)
+        means, cov, _ = fitted_parameters(g)
+        for k, color in zip(np.argsort(means[:, 0]), aml_style.PALETTE[:2], strict=True):
+            _ellipse(ax, means[k], cov[k], color)
+            ax.plot(*means[k], "X", ms=12, color=color, mec=aml_style.INK)
         ll = g.score(X) * len(X)
         lls.append(round(float(ll)))
         ax.set_title(f"{title}: log-likelihood {ll:,.0f}", loc="left", fontsize=12.5)

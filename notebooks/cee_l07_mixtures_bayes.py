@@ -303,18 +303,128 @@ def _(mo):
 
 @app.cell
 def _(logsumexp, norm, np):
+    CROSSING_GRID_MAX, CROSSING_GRID_POINTS = 60.0, 60_001
+
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def mixture_inputs(
+        x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Validate a sample and the parameters of a univariate Gaussian mixture.
+
+        Args:
+            x: Observations.
+            mu: Component means.
+            sd: Component standard deviations.
+            pi: Component probabilities.
+
+        Returns:
+            Four finite vectors in double precision.
+
+        Raises:
+            ValueError: If shapes, scales or probabilities are invalid.
+            TypeError: If any input is not real numeric data.
+        """
+        x = finite_float64(x, "observations")
+        mu = finite_float64(mu, "means")
+        sd = finite_float64(sd, "standard deviations")
+        pi = finite_float64(pi, "weights")
+        if x.ndim != 1 or mu.ndim != 1 or sd.shape != mu.shape or pi.shape != mu.shape:
+            raise ValueError("expected a sample vector and three aligned parameter vectors")
+        if (sd <= 0).any():
+            raise ValueError("standard deviations must be positive")
+        if (pi <= 0).any() or not np.isclose(pi.sum(), 1, rtol=0, atol=1e-12):
+            raise ValueError("weights must be positive and sum to one")
+        return x, mu, sd, pi
+
+    def expectation(
+        x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute posterior weights and log densities for validated mixture inputs.
+
+        Args:
+            x: Sample vector.
+            mu: Component means.
+            sd: Component standard deviations.
+            pi: Component probabilities.
+
+        Returns:
+            Responsibilities of shape (n, K) and log densities of shape (n,).
+        """
+        # Center before adding log priors. In a far tail even log(pi) can round away.
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            log_pdf = norm.logpdf(x[:, None], mu, sd)
+            offset = log_pdf.max(axis=1, keepdims=True)
+            log_joint = (log_pdf - offset) + np.log(pi)
+            normalizer = np.asarray(logsumexp(log_joint, axis=1))
+            r = np.exp(log_joint - normalizer[:, None])
+            return r, offset[:, 0] + normalizer
+
+    def em_step(
+        x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """One EM step for a Gaussian mixture in one dimension.
+
+        The E-step works with log densities: ``logsumexp`` gives log p(x_i) without the underflow
+        that summing the densities themselves would risk for a reading far from every component.
+
+        Args:
+            x: Data, shape ``(n,)``.
+            mu: Means, shape ``(K,)``.
+            sd: Standard deviations, shape ``(K,)``.
+            pi: Weights, shape ``(K,)``.
+
+        Returns:
+            The updated means, standard deviations, and weights, and the log-likelihood of ``x``
+            under the parameters passed in (before the step).
+        """
+        x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+        r, ll = expectation(x, mu, sd, pi)
+        # Sum along contiguous columns so NumPy can use pairwise summation.
+        r = np.asfortranarray(r)
+        nk = r.sum(axis=0)
+        if (nk == 0).any():
+            raise ValueError("EM component has no effective observations")
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            # Center at an observed value in each component before averaging.
+            origin = x[r.argmax(axis=0)]
+            delta = x[:, None] - origin
+            shift = (r * delta).sum(axis=0) / nk
+            mu = origin + shift
+            sd = np.sqrt((r * (delta - shift) ** 2).sum(axis=0) / nk)
+            if (sd == 0).any():
+                raise ValueError("EM component collapsed to zero variance")
+            return mu, sd, nk / nk.sum(), float(ll.sum())
+
     def em_gmm_1d(
         x: np.ndarray,
         mu: np.ndarray,
         sd: np.ndarray,
         pi: np.ndarray,
+        *,
         tol: float = 1e-10,
         max_steps: int = 10_000,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float]]:
-        """EM for a K-component Gaussian mixture in one dimension (the slide's listing).
-
-        The E-step works in logs: ``logsumexp`` gives log p(x_i) without the underflow that
-        summing the densities risks for a reading far from every component.
+        """EM for a K-component Gaussian mixture in one dimension, to convergence.
 
         Args:
             x: Data, shape ``(n,)``.
@@ -325,24 +435,55 @@ def _(logsumexp, norm, np):
             max_steps: Give up after this many steps.
 
         Returns:
-            Means, standard deviations, weights, and the log-likelihood at each step.
+            Means, standard deviations, weights, and the log-likelihood before each step (its
+            length is the number of steps).
 
         Raises:
-            RuntimeError: If EM has not converged after ``max_steps``.
+            ValueError: If parameters or stopping settings are invalid or a component collapses.
+            RuntimeError: If the likelihood falls or EM fails to converge.
         """
-        history = []
-        for step in range(1, max_steps + 1):
-            logd = np.log(pi) + norm.logpdf(x[:, None], mu, sd)  # n x K
-            ll = logsumexp(logd, axis=1)  # log p(x_i)
-            r = np.exp(logd - ll[:, None])  # E-step
-            nk = r.sum(axis=0)  # M-step
-            mu = (r * x[:, None]).sum(axis=0) / nk
-            sd = np.sqrt((r * (x[:, None] - mu) ** 2).sum(axis=0) / nk)
-            pi = nk / len(x)
-            history.append(float(ll.sum()))
-            if step > 1 and history[-1] - history[-2] < tol:
-                return mu, sd, pi, history
+        if isinstance(tol, bool) or not np.isfinite(tol) or tol <= 0:
+            raise ValueError("tol must be positive and finite")
+        if (
+            isinstance(max_steps, bool)
+            or not isinstance(max_steps, (int, np.integer))
+            or max_steps < 1
+        ):
+            raise ValueError("max_steps must be a positive integer")
+        history: list[float] = []
+        for step in range(1, int(max_steps) + 1):
+            mu, sd, pi, ll = em_step(x, mu, sd, pi)
+            history.append(ll)
+            if step > 1:
+                gain = ll - history[-2]
+                # Allow a few units of roundoff in the sum of log densities.
+                if gain < -8 * np.spacing(max(1.0, abs(ll))):
+                    raise RuntimeError("EM log-likelihood decreased")
+                if gain < tol:
+                    return mu, sd, pi, history
         raise RuntimeError("EM did not converge")
+
+    def em_steps(
+        x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray, n: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The parameters after exactly ``n`` EM steps, with no stopping rule.
+
+        Args:
+            x: Data, shape ``(n_records,)``.
+            mu: Initial means, shape ``(K,)``.
+            sd: Initial standard deviations, shape ``(K,)``.
+            pi: Initial weights, shape ``(K,)``.
+            n: Steps to take.
+
+        Returns:
+            Means, standard deviations, and weights after ``n`` steps.
+        """
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 0:
+            raise ValueError("n must be a nonnegative integer")
+        x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+        for _ in range(int(n)):
+            mu, sd, pi, _ll = em_step(x, mu, sd, pi)
+        return mu, sd, pi
 
     def posterior_high(x: np.ndarray, mu: np.ndarray, sd: np.ndarray, pi: np.ndarray) -> np.ndarray:
         """P(the component with the larger mean | x), from log densities.
@@ -354,10 +495,11 @@ def _(logsumexp, norm, np):
             pi: Component weights, shape ``(K,)``.
 
         Returns:
-            The posterior of the highest-mean component at each ``x``.
+            The posterior of the highest-mean component at each ``x``, shape ``(n,)``.
         """
-        _logd = np.log(pi) + norm.logpdf(np.asarray(x, dtype=float)[:, None], mu, sd)
-        return np.exp(_logd[:, int(np.argmax(mu))] - logsumexp(_logd, axis=1))
+        x, mu, sd, pi = mixture_inputs(x, mu, sd, pi)
+        r, _ = expectation(x, mu, sd, pi)
+        return r[:, int(np.argmax(mu))]
 
     def breakdown(mu: np.ndarray, sd: np.ndarray, pi: np.ndarray, level: float = 0.5) -> float:
         """The lowest occupancy above the free mean where the congested posterior reaches a level.
@@ -366,22 +508,28 @@ def _(logsumexp, norm, np):
             mu: Component means, shape ``(K,)``.
             sd: Component standard deviations, shape ``(K,)``.
             pi: Component weights, shape ``(K,)``.
-            level: The posterior level; the breakdown occupancy at the default 0.5.
+            level: The posterior level, in (0, 1).
 
         Returns:
-            The occupancy (%), on a 0.001-point grid up to 60%.
+            The occupancy (%), on a 0.001-point grid up to ``CROSSING_GRID_MAX``.
 
         Raises:
-            ValueError: If the posterior never reaches ``level`` below 60% occupancy.
+            ValueError: If the posterior never reaches ``level`` between the free mean and
+                ``CROSSING_GRID_MAX``.
         """
-        _g = np.linspace(0.0, 60.0, 60001)
-        _p = posterior_high(_g, mu, sd, pi)
-        _above = _g[(_p >= level) & (_g > np.min(mu))]
-        if _above.size == 0:
-            raise ValueError(f"the congested posterior never reaches {level} below 60%")
-        return float(_above.min())
+        if not 0 < level < 1:
+            raise ValueError("posterior level must be strictly between zero and one")
+        grid = np.linspace(0.0, CROSSING_GRID_MAX, CROSSING_GRID_POINTS)
+        post = posterior_high(grid, mu, sd, pi)
+        above = grid[(post >= level) & (grid > mu.min())]
+        if above.size == 0:
+            raise ValueError(
+                f"the congested posterior never reaches {level} between the free mean "
+                f"{mu.min():.2f}% and {CROSSING_GRID_MAX:.0f}% occupancy"
+            )
+        return float(above.min())
 
-    return breakdown, em_gmm_1d, posterior_high
+    return breakdown, em_gmm_1d, em_steps, posterior_high
 
 
 @app.cell
@@ -453,36 +601,28 @@ def _(GaussianMixture, em_gmm_1d, glisan, np):
         float(np.max(np.abs(sd_g[np.argsort(mu_g)] - np.sqrt(_ref.covariances_.ravel()[_o])))),
         float(np.max(np.abs(pi_g[np.argsort(mu_g)] - _ref.weights_[_o]))),
     )
-    # Slide "No labels, 99.7% agreement": 18 steps; 2e-6; -61,637 -> -48,881, never falling;
+    # Slide "No labels, 99.7% agreement": 17 steps, agreement to 2e-6, -61,637 -> -48,881, never falling;
     # 4.4 +- 3.0% (90%) and 23.8 +- 4.8% (10%).
-    assert len(_hist) == 18 and _diff < 1e-5 and np.all(np.diff(_hist) > -1e-9)
+    assert _ref.converged_ and _diff < 1e-5 and np.all(np.diff(_hist) > -1e-9)
     assert (round(_hist[0]), round(_hist[-1])) == (-61637, -48881)
     assert np.round(np.sort(mu_g), 1).tolist() == [4.4, 23.8]
     assert np.round(sd_g[np.argsort(mu_g)], 1).tolist() == [3.0, 4.8]
     assert np.round(pi_g[np.argsort(mu_g)], 2).tolist() == [0.9, 0.1]
     print(f"EM: {len(_hist)} steps; scikit-learn agrees to {_diff:.0e}")
-    return mu_g, pi_g, sd_g, x_g
+    steps_g = len(_hist)
+    return mu_g, pi_g, sd_g, steps_g, x_g
 
 
 @app.cell
-def _(GaussianMixture, glisan, logsumexp, norm, np, x_g):
+def _(GaussianMixture, em_steps, glisan, np, steps_g, x_g):
     # Slide "EM, step by step": the means after 0, 1, and 3 steps from the stated start; the
-    # notes: the 17 steps after the first move the congested mean 0.4 more, the free mean 0.1.
-    def _steps(x, mu, sd, pi, n):
-        for _ in range(n):
-            _d = np.log(pi) + norm.logpdf(x[:, None], mu, sd)
-            _r = np.exp(_d - logsumexp(_d, axis=1, keepdims=True))
-            _nk = _r.sum(axis=0)
-            mu = (_r * x[:, None]).sum(axis=0) / _nk
-            sd = np.sqrt((_r * (x[:, None] - mu) ** 2).sum(axis=0) / _nk)
-            pi = _nk / len(x)
-        return mu
-
+    # Compare the first update with the converged fit using the same EM step.
     _mu0 = np.quantile(x_g, [0.50, 0.98])
     _sd0, _pi0 = np.full(2, x_g.std()), np.full(2, 0.5)
-    _means = [np.round(_steps(x_g, _mu0, _sd0, _pi0, _n), 1).tolist() for _n in (0, 1, 3)]
+    _start = (x_g, _mu0, _sd0, _pi0)
+    _means = [np.round(em_steps(*_start, _n)[0], 1).tolist() for _n in (0, 1, 3)]
     assert _means == [[4.9, 27.4], [4.5, 23.4], [4.4, 23.7]]
-    _moved = np.abs(_steps(x_g, _mu0, _sd0, _pi0, 18) - _steps(x_g, _mu0, _sd0, _pi0, 1))
+    _moved = np.abs(em_steps(*_start, steps_g)[0] - em_steps(*_start, 1)[0])
     assert np.round(_moved, 1).tolist() == [0.1, 0.4]
 
     # Slides "Two regimes, two hills" and "EM can stall on a plateau", on (occupancy, flow):
@@ -637,7 +777,8 @@ def _(GaussianMixture, KS, X2d, breakdown, glisan, good2d, mu_g, np, pi_g, sd_g)
     _bic, _occ = [], []
     for _k in KS:
         _gk = GaussianMixture(_k, random_state=0, n_init=5, max_iter=2000).fit(X2d)
-        _bic.append(round(float(_gk.bic(X2d))))
+        assert _gk.converged_
+        _bic.append(float(_gk.bic(X2d)))
         _occ.append(np.sort(_gk.means_[:, 0]))
     _hi = int(np.argmax(good2d.means_[:, 0]))
     _agree = float(((good2d.predict(X2d) == _hi) == (glisan["congested"].to_numpy() == 1)).mean())
@@ -653,7 +794,7 @@ def _(GaussianMixture, KS, X2d, breakdown, glisan, good2d, mu_g, np, pi_g, sd_g)
     # Slide "Components are not regimes": BIC is lowest at K = 10, the largest tried (it rises
     # once, at K = 9). Components above Glisan's breakdown: one for K = 2 to 6 (mean 22.5% to
     # 23.3%; at K = 6 the free ones run 0.7% to 7.5%), two at K = 7, three from K = 8.
-    assert _bic == [
+    assert [round(_v) for _v in _bic] == [
         361261, 307985, 293747, 290160, 289237, 288961, 288616, 288532, 288617, 288380
     ]  # fmt: skip
     assert KS[int(np.argmin(_bic))] == KS[-1]
@@ -664,7 +805,7 @@ def _(GaussianMixture, KS, X2d, breakdown, glisan, good2d, mu_g, np, pi_g, sd_g)
     _top = [round(float(_occ[KS.index(_k)][-1]), 1) for _k in range(2, 7)]
     assert (min(_top), max(_top)) == (22.5, 23.3)
     print(
-        f"default tolerance: {len(_bad)} of 20 random starts stalled; BIC by K {_bic}; "
+        f"default tolerance: {len(_bad)} of 20 random starts stalled; BIC by K {[round(_v) for _v in _bic]}; "
         f"components above {_thr:.1f}% by K: {_n_cong}"
     )
     return
@@ -843,10 +984,11 @@ def _(
 @app.cell
 def _(mo, mu_s, np, own):
     mo.md(rf"""
-    **Each detector breaks down at its own occupancy:** 13.7% at Glisan, {own:.1f}% at
+    **The fitted occupancy crossings differ.** We estimated 13.7% at Glisan and {own:.1f}% at
     Stark/Washington, 0.8 miles downstream, where flow peaks at 16–18%. The crossing also moves
     with the share of congested records: at Glisan from 14.2% to 12.7% as that share goes from
-    5% to 30%.
+    5% to 30%. The local fit uses the same period's unlabeled occupancies. Its agreement
+    with speed labels describes that period. A future performance estimate needs later data.
 
     **Borrowed models misfire, and flow makes the generative ones worse.** Trained at Glisan
     and applied at Stark/Washington, adding flow to occupancy raised naive Bayes' false alarms

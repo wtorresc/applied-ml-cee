@@ -26,10 +26,10 @@ lecture	lines	mentions	kind	basis
 06	477	51	Derived	Cost ratio 50 gives denominator 1 + 50.
 07	43	44	Derived	The complete five-minute bin has 45 readings. The last incomplete bin has 44.
 07	119	1.06	Derived	Gaussian reference multiplier (4/3)^(1/5), rounded.
-07	147,191	50 98 | 50 98	Setting	Component initialization uses occupancy quantiles 0.50 and 0.98.
+07	147,190	50 98 | 50 98	Setting	Component initialization uses occupancy quantiles 0.50 and 0.98.
 07	164	50	Derived	Twice the squared example standard deviation of 5.
-07	248	180,599 153,939	Result	Magnitudes of negative loglik_stalled and loglik_best.
-07	354	430	Source	Approximate installed count. https://www.dot.state.mn.us/rampmeter/pdf/finalreport/1.pdf
+07	247	180,599 153,939	Result	Magnitudes of negative loglik_stalled and loglik_best.
+07	353	430	Source	Approximate installed count. https://www.dot.state.mn.us/rampmeter/pdf/finalreport/1.pdf
 08	35,135	2.1 0.85 | 0.045	Estimate	Visual readings of the Kansas trajectories and first boosting step.
 08	38,39	23 95 1.5 | 2.7	Source	Convert in/mi to m/km with a factor of 0.0157828. https://www.law.cornell.edu/cfr/text/23/490.313
 08	65	4.5	Derived	Compare asphalt thickness in attempt.rows for sections 0103 and 0105.
