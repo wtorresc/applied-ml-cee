@@ -134,6 +134,7 @@ the installed packages. They need no downloads or model checkpoints.
 ```bash
 pixi run -e aml-env test
 pixi run -e aml-env python scripts/check_course.py
+pixi run -e aml-env python lectures/tools/review_numbers.py
 pixi run -e aml-env python lectures/tools/check_estimators.py lectures/figures/*.py
 pixi exec --spec ruff ruff check .
 pixi exec --spec ruff ruff format --check .
@@ -145,6 +146,13 @@ requests with a CPU test environment. It uses the [PyTorch CPU wheel pair](https
 for import and fixture tests. Use the locked Pixi environment to reproduce results.
 The course check compares the lecture file sets, runs marimo and estimator checks on each
 notebook, and compares fresh exports with the published cells, ignoring generated cell IDs.
+
+For a slide edit, `make -C lectures numbers` lists numerical mentions without a direct
+match and exits nonzero while any remain. Check them against the [source notes](lectures/number_sources.tsv).
+Each row gives the lecture, source lines, tokens grouped by line with `|`, and the basis
+for review. The CI check flags new and stale entries, including signs and repetitions.
+Review the surrounding claim even when a value matches. The same number can describe
+different quantities. Check the calculation or citation before updating a row.
 
 Edit notebooks in `notebooks/` and run `pixi run -e aml-env export-ipynb` to refresh Jupyter.
 Keep the `fetch_*.sh` commands as the entry points for downloads. Their Python derivations

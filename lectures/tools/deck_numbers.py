@@ -61,6 +61,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
@@ -527,6 +528,40 @@ def classified(
     return out
 
 
+type Match = tuple[int, str, list[tuple[str, float, bool]], str]
+
+
+@dataclass
+class Scan:
+    """Findings for one deck, kept separate from command-line formatting."""
+
+    missing: list[tuple[int, str, str]] = field(default_factory=list)
+    skipped: list[tuple[int, str, str, str]] = field(default_factory=list)
+    ties: list[Match] = field(default_factory=list)
+    linked: list[Match] = field(default_factory=list)
+
+
+def scan(deck: Path, nums: Path, *, check_all: bool = False) -> Scan:
+    """Look up the deck's numerical mentions in its result table and figure script."""
+    known = index(keyed_leaves(json.loads(nums.read_text(encoding="utf-8"))))
+    script = deck.parent / "figures" / f"{deck.stem}.py"
+    found = [] if check_all else script_constants(script)
+    # A literal matches as written; a computed value (35 psi in metres) as slides round it.
+    constants = rendered((x for x, c in found if not c), exact) | rendered(x for x, c in found if c)
+    result = Scan()
+    for line, token, why, context in classified(deck, constants, check_all=check_all):
+        hits = known.get(token) or known.get(token.replace("−", "-"))
+        if hits:
+            result.linked.append((line, token, hits, context))
+            if not why and all(tie for _, _, tie in hits):
+                result.ties.append((line, token, hits, context))
+        elif why:
+            result.skipped.append((line, token, why, context))
+        else:
+            result.missing.append((line, token, context))
+    return result
+
+
 def check(deck: Path, nums: Path, *, check_all: bool, options: set[str]) -> int:
     """Print one deck's missing numbers; return how many there are.
 
@@ -542,22 +577,9 @@ def check(deck: Path, nums: Path, *, check_all: bool, options: set[str]) -> int:
     if not nums.exists():
         print(f"{deck}: {nums} does not exist (run the figure script)")
         return 1
-    known = index(keyed_leaves(json.loads(nums.read_text(encoding="utf-8"))))
-    script = deck.parent / "figures" / f"{deck.stem}.py"
-    found = [] if check_all else script_constants(script)
-    # A literal matches as written; a computed value (35 psi in metres) as slides round it.
-    constants = rendered((x for x, c in found if not c), exact) | rendered(x for x, c in found if c)
-    missing, skipped, ties, linked = [], [], [], []
-    for line, token, why, context in classified(deck, constants, check_all=check_all):
-        hits = known.get(token) or known.get(token.replace("−", "-"))
-        if hits:
-            linked.append((line, token, hits, context))
-            if not why and all(tie for _, _, tie in hits):
-                ties.append((line, token, hits, context))
-        elif why:
-            skipped.append((line, token, why, context))
-        else:
-            missing.append((line, token, context))
+    result = scan(deck, nums, check_all=check_all)
+    missing, skipped = result.missing, result.skipped
+    ties, linked = result.ties, result.linked
     report(f"{deck}", nums.name, missing, skipped, len(ties))
     listed = (("--ties", "tie", ties), ("--keys", "keys", linked))
     for flag, label, rows in listed:

@@ -14,6 +14,7 @@ import check_estimators
 import diff_numbers
 import export_notebooks
 import nbformat
+import review_numbers
 
 import common
 import math_fallback
@@ -114,3 +115,28 @@ class CourseTest(unittest.TestCase):
             self.assertNotEqual(export("x = 1"), export("x = 2"))
             with self.assertRaises(SyntaxError):
                 export("x =")
+
+
+class ReviewTest(unittest.TestCase):
+    """Protect the distinction between missing numbers and reviewed evidence."""
+
+    def test_signed_and_repeated(self) -> None:
+        """A new minus sign or a missing repetition changes the findings."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            deck = root / "cee_l03_example.md"
+            deck.write_text("Loss was 17.32, 17.32 and −17.32.\n", encoding="utf-8")
+            table = root / "build" / "fig" / deck.stem / "numbers.json"
+            table.parent.mkdir(parents=True)
+            table.write_text("{}")
+            inventory = root / "number_sources.tsv"
+            inventory.write_text(
+                "lecture\tlines\tmentions\tkind\tbasis\n"
+                "03\t1\t17.32 17.32 −17.32\tExample\tExercise inputs\n",
+                encoding="utf-8",
+            )
+            expected = review_numbers.reviewed(inventory)
+            self.assertEqual(expected.total(), 3)
+            self.assertEqual(expected, review_numbers.current(root))
+            deck.write_text("Loss was 17.32 and 17.32.\n")
+            self.assertNotEqual(expected, review_numbers.current(root))

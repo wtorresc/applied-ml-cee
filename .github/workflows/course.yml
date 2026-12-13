@@ -47,3 +47,4 @@ jobs:
         run: |
           python lectures/tools/check_estimators.py lectures/figures/*.py
           python scripts/check_course.py
+          python lectures/tools/review_numbers.py

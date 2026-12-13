@@ -1,0 +1,160 @@
+lecture	lines	mentions	kind	basis
+01	122	22,000	Estimate	Round the bridge inventory range of 21,935–22,015 to thousands.
+01	348	80	Source	Nearing et al. (2024), deployment at publication. https://doi.org/10.1038/s41586-024-07145-1
+01	349	25	Source	Operational launch of AIFS. https://www.ecmwf.int/en/forecasts/datasets/aifs-machine-learning-data
+02	42	5,000	Derived	Convert 35 MPa at about 145 psi per MPa and round to thousands.
+02	113	80	Estimate	Read the high-strength end of the scatter, not a fitted conditional mean.
+02	125,207	300 | 25	Example	Contrast log-age slopes and equal numerical distances in incompatible units.
+02	317,332,376	318 | 318 | 318	Identifier	ACI 318 is a document identifier. Check the applicable edition before use.
+03	47	22,000	Prior	Lecture 1 annual Illinois bridge count rounded to thousands.
+03	55,56,62,79	53 | 53 | 53 53 | 53	Identifier	Illinois Route 53 identifies the paired bridges.
+03	317,318	67 | 59	Identifier	FHWA 1995 inventory coding guide item numbers for condition and evaluation.
+03	322,347	24 | 24	Setting	Inspection interval in months in the historical inventory. Intervals vary.
+04	95,238	0.62 0.38 0.01 | 0.62 0.38	Result	Magnitudes of signed principal component scores in trace.z.
+04	387	27	Identifier	Lecture 27 on fairness and accountability.
+04	426	2611.09501	Source	Bessa et al., e-means comparison with Lloyd. https://arxiv.org/abs/2611.09501
+05	84,89	48.0 | 48.0	Result	Magnitude of the negative water-to-binder contribution in the worked prediction.
+05	107	10.2	Identifier	Textbook subsection 10.2.2, parsed as a decimal.
+05	118,124,134	2.65 | 2.65 | 2.65 2.65	Result	Use the magnitude of the negative four-mix slope in attempt.
+05	183,318,333	0.89 6.21 | 0.33 0.164 0.11 | 2.3 8.5	Result	Negative correlation, weights and biases in the paths, trough and extrapolation figures.
+05	406,472	301 | 301	Identifier	ACI 301 specification number.
+05	407,411,461	90 | 90 | 90	Setting	Upper decile of held-out prediction minus measurement, reported over repeated splits.
+06	64	7154	Identifier	Road identifier FAU 7154 in the bridge example.
+06	82,85,91,107,336	1.60 4.21 1.52 | 1.6 | 0.49 | 1.44 | 0.27 0.31 0.27 0.22	Result	Signed standardized values, linear terms and slopes in trace, log_odds and ordinal.
+06	159,265	1e-10 | 1e-4	Setting	Compare the stopping tolerances of Newton and the library solver.
+06	377,378	0.071 | 0.265	Derived	Negate the cost difference and reverse its interval endpoints to express savings.
+06	477	51	Derived	Cost ratio 50 gives denominator 1 + 50.
+07	43	44	Derived	The complete five-minute bin has 45 readings. The last incomplete bin has 44.
+07	119	1.06	Derived	Gaussian reference multiplier (4/3)^(1/5), rounded.
+07	147,191	50 98 | 50 98	Setting	Component initialization uses occupancy quantiles 0.50 and 0.98.
+07	164	50	Derived	Twice the squared example standard deviation of 5.
+07	248	180,599 153,939	Result	Magnitudes of negative loglik_stalled and loglik_best.
+07	354	430	Source	Approximate installed count. https://www.dot.state.mn.us/rampmeter/pdf/finalreport/1.pdf
+08	35,135	2.1 0.85 | 0.045	Estimate	Visual readings of the Kansas trajectories and first boosting step.
+08	38,39	23 95 1.5 | 2.7	Source	Convert in/mi to m/km with a factor of 0.0157828. https://www.law.cornell.edu/cfr/text/23/490.313
+08	65	4.5	Derived	Compare asphalt thickness in attempt.rows for sections 0103 and 0105.
+08	74	200,000 0.005	Estimate	Rounded truck loading and the signed age attribution in the example.
+08	96	2.2	Identifier	Textbook sections on classification trees.
+08	161	512	Derived	Nine features give 2^9 coalitions.
+08	198	-16	Result	Exponent of numerical agreement with the reference split in verify.
+08	230,268,282	0.22 | 1.66 0.15 | 0.0043 0.0075 0.0012	Result	Negative held-out R² and within-site thickness estimates in folds, overfit and designed.
+08	374	45	Source	Grinsztajn et al. tabular benchmark. https://arxiv.org/abs/2207.08815
+09	12,22	0.5 96% | 0.5 96%	Prior	Lecture 6 threshold and accuracy of the majority baseline.
+09	24	0.5	Derived	The maximum of p(1 − p) is at p = 1/2.
+09	41,42,65,219	15 | 23 | 15 | 15	Identifier	BattLeDIM 2018 leak log, event p673, start and repair dates.
+09	62,63,64	0.50 0.40 | 1.16 0.31 | 0.31 0.38 0.78 0.85	Derived	Differences of pressures in attempt.rows, multiplied by the quiet-period slope.
+09	72	3.786 0.71 15	Result	Signed trace.w0 and trace.resid at the worked timestamp after the burst.
+09	89	0.6745	Derived	The normal 75th percentile converts median absolute deviation to Gaussian scale.
+09	103	0.25	Example	Coordinates on the standardized Huber loss diagram.
+09	163,166	0.99 | 0.5	Example	Assumed success probability and contamination in the trial-count exercise.
+09	175,324,346	20 27 | 20 27 | 20 27	Setting	February dates of the reference week in 2018.
+09	210,224	1.00 | 1.00	Setting	Identity line as a unit-slope baseline.
+09	217,260,262,270,281,382,415,416	0.73 | 0.73 | 15 0.73 | 0.53 0.52 0.73 | 0.73 | 0.53 0.52 | 0.53 | 0.73	Result	Magnitudes of the negative shifts in fits.shift for clean, OLS, Huber and RANSAC.
+09	233,276,286,287	20 | 20 20 | 20 | 20	Setting	The threshold sensitivity experiment repeats each fit over 20 seeds.
+09	278	20 1.16 1.75 20	Estimate	Seed count and approximate locations of the clusters in ransac_seeds.
+09	311,313	-0.08 15 | 15 0.6 0.8	Result	Negative alarm.threshold_m rounded for display, first alarm time and approximate residual band.
+09	328,329	0.31 0.24 | −0.083	Result	Magnitudes of sensor drops and signed alarm threshold in the slow-leak example.
+09	358,359,364	126 | 39 | 346	Source	Daily volume times 365, rounded to billions. Liemberger and Wyatt (2019). https://doi.org/10.2166/ws.2018.129
+09	383	20 0.73	Result	Failed seeds out of 20 and absolute RANSAC shift from fits.
+10	12,22,44,45,302	9.0 9.0 | 90 9.0 | 57% 3,179 | 58% | 418	Prior	Lecture 5 decision and cement_question. Predictions recur across splits.
+10	26,27	0.016 | 0.33	Prior	Lecture 9 scale estimates on quiet and contaminated windows.
+10	36,211	75 1.645 | 75 90 95 95	Setting	Plotted quantile levels in fan and reliability. The one-sided Gaussian multiplier is Φ⁻¹(0.95).
+10	40	318	Identifier	ACI 318 document number.
+10	64,66,67	60 | 60 15.6 44 12.2 1.645 | 12.5	Example	Subtract the observed lower-tail margin within each band. Compare 1.645 × 7.6.
+10	73,91,175,178,184,189,197,218,224,227,234,246,264	1.645 | -1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645	Derived	The normal lower 5% point is about −1.645 standard deviations.
+10	77	1.2	Derived	The two estimates for P differ by 28.88 − 27.70 MPa, rounded.
+10	98,103	19 | 19	Derived	Ratio of pinball slopes at 0.05 is 0.95 / 0.05.
+10	169,170,181,182,310	37 | 37 | 4.6% | 37.3 | 37	Derived	Compare 0.05 × 746 with 34 strictly below and seven ties.
+10	231,347	97% 86.5% | 86.5%	Derived	Coverage is one minus the fraction below the line within each band.
+10	243,289	0.30 0.70 1.645 | 1.645 420	Estimate	Axis locations and approximate intersection in the normal and quantile illustrations.
+10	325	20	Derived	One in twenty equals the target 5% lower tail.
+10	336,338,340	60 45 | 1.645 60 47.9 | 60	Example	Decision exercise with a specified 45 MPa and mean 60 MPa, subtracting 12.1.
+10	363	90	Source	Temporal Fusion Transformer quantile levels. https://arxiv.org/abs/1912.09363
+11	12	13.5%	Prior	Lecture 10 high-strength band error for the constant margin.
+11	14	65%	Prior	Lecture 9 RANSAC breakdown window at 65% contamination.
+11	48	550	Source	USGS gauge drainage area. https://waterdata.usgs.gov/monitoring-location/USGS-05572000/
+11	56,62,63	1.1 2.0 3.1 1.8 2.4 | 0.9 3.1 | 2.4	Example	Sort nine hypothetical factors and select ranks ceil(10 × coverage).
+11	83	99.5	Setting	Plot truncation at the 0.995 quantile in scores_figure.
+11	162,208,210,216,217	2.7 | 2.7 | 1.6 2.7 2.7 | 2.7 | 1.6 2.7	Derived	Exponentiate the log-change cutoffs 0.5 and 1 and round for display.
+11	184,198	26 | 365	Derived	Inclusive 2000–2025 span and approximate days in a year.
+11	299,337	99% | 99%	Setting	Sensitivity analysis at alpha 0.01 in conditional.
+12	42	19	Identifier	Hour and minute of minimum pressure in the simulation.
+12	76	0.054 0.078	Result	Signed standardized coordinates in the worked GP diagram.
+12	193	1e-3 1e-12	Example	Alternative precision guesses before the numerical comparison.
+12	268	95%	Setting	Nominal interval level compared with empirical coverage.
+13	45,52,53	58 | 2504235 | 82527 3802	Identifier	NBI field and structure identifiers for input exclusions.
+13	114,146	2.52 | 0.49 1.87	Result	Signed contour and loss-surface coordinates for the two-weight illustration.
+13	123	4,096	Example	Proposed batch size for the variance question.
+13	174	256,000	Derived	Multiply 1,000 updates by 256 examples.
+13	301	99	Setting	Training ADT quantile for the scale demonstration.
+14	14,471	0.77 5.67 | 3.58	Prior	Lecture 12 extrapolation standard deviations and current pressure above the minimum.
+14	28,224,242,272	8,964 | 8,964 | 19,950 | 4,483	Derived	Twice 4,482 weights, 20,000 minus 50 steps, and 4,482 coordinates plus loss.
+14	84,85,139,142,158,169	3.99 | 28.49 | -0.4 | -0.4 | 6.44 1.84 | 0.184	Example	Hand-built ramps. Evaluate 14.89 + 0.8 × 17 and differentiate the active branches.
+14	363	0.71	Derived	Bound 1 / √2 for a two-input linear layer, rounded.
+14	502,523,530	70 | 150 | 150	Example	Hypothetical out-of-range settings and storm depth for discussion.
+15	14	−0.005	Prior	Lecture 8 folds.r2, untuned random forest on held-out sites, −0.0046.
+15	15,27	20 | 21 0.048	Derived	Lecture 6 decision rule with assumed cost ratio 20, giving 1 / 21.
+15	62	24	Source	Historical routine bridge inspection interval. https://www.law.cornell.edu/cfr/text/23/650.311
+15	86,96	914 712 | 65,536	Derived	Sum the eight neighbouring intensities, subtract 8 × 89 and use 256² pixels.
+15	192	1.28	Source	Approximate ImageNet training size. https://arxiv.org/abs/1512.03385
+15	249	600	Setting	Subsample for the scatter plot, not the evaluation denominator.
+15	280,492	5.7 | 5.7	Estimate	Historical wall time in hours. Hardware and search scope matter.
+15	482	0.08	Derived	AP difference under the label-budget comparison, conditional on the same test photos.
+15	561,572	20% | 20%	Example	Hypothetical random tile split in the vendor exercise.
+16	16	435	Prior	Lecture 15 receptive field in rf.
+16	25	144	Derived	Convolution has 16 filters of 9 weights plus one bias per filter.
+16	69,303,313,352	275 80 | 130 | 130 | 3090	Identifier	Route, duplicate sample and graphics board identifiers.
+16	83,88,490	100 | 255 | 255	Setting	Per-hundred recall and the upper code of an 8-bit mask or image.
+16	355,362	30 | 50	Setting	Training checkpoint and median example in the image comparison.
+16	464	1.4	Example	Assumed phone pixel pitch, needed for physical calibration.
+16	491	797 800	Identifier	Range of mask sample numbers in the raw data audit.
+16	595	4326 3.74	Setting	Geographic coordinate reference and angular pixel spacing from the raster transform.
+17	23	0.24	Derived	Middle softmax weight e / (e² + e + 1).
+17	47,463	230 | 137	Prior	Lecture 15 photo total and training partition.
+17	71	2,000	Setting	Number of dated incident reports sampled for the token comparison.
+17	223,228	3072 | 3,072	Derived	ViT-B feed-forward width is four times the embedding dimension 768.
+17	323	300	Source	ViT JFT pretraining scale. https://arxiv.org/abs/2010.11929
+18	94,103,115,116,118,299	768 | 32,768 | 32,768 | 592 | 336 | 80	Source	CLIP embedding, training batches, GPU count, resolution and prompt ensemble. https://arxiv.org/abs/2103.00020
+18	117	256	Source	ViT GPU count. https://arxiv.org/pdf/2103.00020#page=5
+18	147	2.7726	Derived	Natural logarithm of 16 for the uniform predictor.
+18	179,373	256 256 | 56,092 20	Prior	SDNET2018 tile size and count from Lecture 15. Extraction time is hardware dependent.
+18	250,263	1.1 | 1.1	Source	SA-1B dataset scale. https://arxiv.org/abs/2304.02643
+18	266	2.1	Identifier	SAM release tag, not an accuracy measurement.
+18	389	184	Derived	Add 137 training photos and 47 used for validation.
+19	88,89,90	117 | 1.5 | 175	Source	Model sizes from the GPT series, including the largest GPT-3. https://arxiv.org/abs/2005.14165
+19	361,362,373,374,385	305 | 200 | 200 | 11.1 | 50	Example	Quoted model errors and invented section numbers. Do not use as engineering guidance.
+19	384,392,396,430	3.5 | 3.5 | 50 | 50	Source	Distinct provisions and examples in MUTCD 11th edition, sections 4I.06 and 3B.19. https://mutcd.fhwa.dot.gov/pdfs/11th_Edition/mutcd11thedition.pdf
+20	14	0.16	Prior	Lecture 8 folds.r2, untuned random forest on random sections, 0.1609.
+20	77	99	Setting	Training-only 0.99 quantile defines the high-flow threshold.
+20	96,379,384	26 27 | 27 | 29 27	Identifier	August storm dates and preceding days in the 30-day rainfall history.
+20	148	59	Derived	Zero-based final index for 60 taps.
+20	185,194	72 | 72	Derived	Six water years of monthly observations give 72 months.
+20	211,212	531 | 447	Source	Kratzert et al. basin selection and common benchmark subset. https://doi.org/10.5194/hess-23-5089-2019
+20	225,233,236	3,303 | 29 | 29	Setting	Sample count in the short window and duration of the longer KW51 spectrum.
+20	293,299,307,327	285 | 254 | 285 | 18,432 65	Derived	Add 2 × (1 + 2 + … + 64) to 31 days. LSTM gates and readout total 18,497 parameters.
+20	483	119	Result	119,477,664 weights by tensor shape in checkpoint 29ec3766. https://huggingface.co/amazon/chronos-2
+20	503	18	Identifier	HUC-02 water resource regions used as holdouts in the probe.
+20	585	0.92	Example	Hypothetical vendor score on randomly split days.
+22	35	34	Setting	Raw label vocabulary before mapping into six target classes.
+22	75,78,81,90,124,125	1,024 | 1,024 | 1,024 | 1,024 | 64 128 1,024 | 64 1,024 512 256 128	Setting	PointNet feature widths and concatenation of local and pooled features.
+22	169	64	Setting	Precision of the critical point check.
+22	238	90%	Result	Interpret the registration distance at the 90th percentile as in-sample alignment.
+23	36,248	2.5 | 2.5	Example	Assumed fill thickness and diffusivity in the consolidation and transport scenarios.
+23	65,127,187	18 | 18 | 81	Setting	Synthetic observation count and evaluation grid common to both solvers.
+23	136,155	64 | 64	Setting	Double precision for optimization and finite differences.
+24	181	90%	Setting	Storm bootstrap percentile interval, 5th to 95th percentiles.
+24	223,229,241	64 | 30 | 30	Setting	Projection layer width, final training interval and resampling step in minutes.
+25	38,46,216,232,255,266,317,352,375	0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8	Identifier	Qwen3.5-0.8B checkpoint name denotes nominal model size.
+25	165	45.3	Example	Illustrative tool conversion with an input to trace to an earlier result.
+26	20	0.048	Prior	Lecture 6 cost threshold 1 / 21 rounded to three decimals.
+26	56	11.25	Derived	Example return 10 + 10 / 8.
+26	99	106	Identifier	NBI item 106 for reconstruction year.
+26	253,328,333,336,339,346,351,499,509	15 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 15	Setting	Retiming interval of the Webster comparator in minutes.
+27	21	87%	Prior	Lecture 6 by_owner, upper end of recall across ownership groups.
+27	89,336	441 | 8280	Identifier	Course reference and NIST report number. https://doi.org/10.6028/NIST.IR.8280
+28	100	3090	Identifier	GPU model RTX 3090 Ti.
+28	152	590 870	Estimate	Approximate colour range of the PJM month-by-hour heat map.
+28	160	95	Setting	Upper quantile of annual hourly emissions intensity.
+28	175	38.6 21	Result	Date and magnitude of the demand discontinuity in the PJM input audit.
+28	220	225	Identifier	Illinois Compiled Statutes chapter number for the cited Act.
+28	284,291	30% | 30%	Example	Unattributed claim posed for critique, requiring a denominator and comparison period.
