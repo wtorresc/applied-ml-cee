@@ -239,7 +239,10 @@ def thin(mask: np.ndarray) -> np.ndarray:
                 img[1:-1, 1:-1][rm] = 0
                 changed = True
     skel = img[1:-1, 1:-1].astype(bool)
-    comps, n = label(mask, structure=EIGHT)
+    comps = np.empty(mask.shape, dtype=np.int32)
+    n = label(mask, structure=EIGHT, output=comps)
+    if not isinstance(n, int):
+        raise TypeError("expected a component count for the supplied label array")
     lost = np.setdiff1d(np.arange(1, n + 1), np.unique(comps[skel]))
     if lost.size:
         d = distance_transform_edt(mask)
@@ -276,8 +279,11 @@ class Ridge:
         skel = thin(mask)
         if not skel.any():
             return cls(mask, np.zeros(mask.shape), np.zeros((2, *mask.shape), int))
-        _, near = distance_transform_edt(~skel, return_indices=True)
-        return cls(mask, distance_transform_edt(mask), near)
+        near = distance_transform_edt(~skel, return_distances=False, return_indices=True)
+        distances = distance_transform_edt(mask)
+        if not isinstance(distances, np.ndarray) or not isinstance(near, np.ndarray):
+            raise TypeError("expected arrays of distances and nearest skeleton indices")
+        return cls(mask, distances, near)
 
     def width(self, rc: np.ndarray, reach: int = 1) -> np.ndarray:
         """Widths at centreline points by the ridge ruler.

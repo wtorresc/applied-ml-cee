@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
+from PIL.TiffImagePlugin import TiffImageFile
 from scipy.ndimage import find_objects, label
 from scipy.ndimage import mean as ndimage_mean
 from torchvision.ops import box_iou, nms
@@ -38,7 +39,10 @@ MIN_PX: int = 25  # blobs smaller than this (about 2.8 m2, smaller than any buil
 
 def blobs(mask: np.ndarray) -> np.ndarray:
     """Connected components of a mask, numbered 1..n, without those under ``MIN_PX``."""
-    comps, n = label(mask)
+    comps = np.empty(mask.shape, dtype=np.int32)
+    n = label(mask, output=comps)
+    if not isinstance(n, int):
+        raise TypeError("expected a component count for the supplied label array")
     if n == 0:
         return comps
     size = np.bincount(comps.ravel(), minlength=n + 1)
@@ -60,9 +64,14 @@ def geotransform(im: Image.Image) -> tuple[float, float, float, float]:
 
     Read from its ModelTiepoint (33922) and ModelPixelScale (33550) tags.
     """
+    if not isinstance(im, TiffImageFile) or 33550 not in im.tag_v2 or 33922 not in im.tag_v2:
+        raise ValueError("a GeoTIFF needs pixel scales and a tie point")
     sx, sy, _ = im.tag_v2[33550]
     tie = im.tag_v2[33922]
-    assert tie[:3] == (0.0, 0.0, 0.0), tie  # the tie point is the upper-left corner
+    if len(tie) != 6 or tie[:3] != (0.0, 0.0, 0.0):
+        raise ValueError("expected one tie point at the upper-left corner")
+    if not np.isfinite([sx, sy, *tie]).all() or sx <= 0 or sy <= 0:
+        raise ValueError("expected finite coordinates and positive pixel scales")
     return tie[3], tie[4], sx, sy
 
 

@@ -1127,7 +1127,7 @@ def _(H, MM_PER_PX, RAW, W, distance_transform_edt, json, label, math, np):
         skel = thin(mask)
         d = distance_transform_edt(mask)
         if skel.any():
-            _, near = distance_transform_edt(~skel, return_indices=True)
+            near = distance_transform_edt(~skel, return_distances=False, return_indices=True)
         else:
             near = np.zeros((2, *mask.shape), int)
         padded = np.pad(mask, 1)
@@ -1444,9 +1444,14 @@ def _(Image, ImageDraw, SN8, csv, defaultdict, np, re):
 
     def geotransform(im):
         """West edge, north edge, pixel size x, y (degrees) from the GeoTIFF tags."""
+        if im.format != "TIFF" or 33550 not in im.tag_v2 or 33922 not in im.tag_v2:
+            raise ValueError("a GeoTIFF needs pixel scales and a tie point")
         sx, sy, _ = im.tag_v2[33550]
         tie = im.tag_v2[33922]
-        assert tie[:3] == (0.0, 0.0, 0.0)
+        if len(tie) != 6 or tie[:3] != (0.0, 0.0, 0.0):
+            raise ValueError("expected one tie point at the upper-left corner")
+        if not np.isfinite([sx, sy, *tie]).all() or sx <= 0 or sy <= 0:
+            raise ValueError("expected finite coordinates and positive pixel scales")
         return tie[3], tie[4], sx, sy
 
     def rasterize(objs):

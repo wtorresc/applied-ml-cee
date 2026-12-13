@@ -14,10 +14,13 @@ import derive_sdnet2018
 import derive_usgs
 import numpy as np
 import pandas as pd
+from PIL import Image
 
 import bridges
 import buildings
+import crack3d
 import sdnet
+import spacenet8
 
 
 class FlowTest(unittest.TestCase):
@@ -231,3 +234,32 @@ class BuildingTest(unittest.TestCase):
         profile, counts = buildings.typical_weekday(hourly, np.ones(3, dtype=bool))
         np.testing.assert_array_equal(counts, [1])
         np.testing.assert_array_equal(profile, np.ones((1, 24)))
+
+
+class RasterTest(unittest.TestCase):
+    """Exercise small masks and invalid map metadata without downloading imagery."""
+
+    def test_untagged_image(self) -> None:
+        """An RGB image alone gives no way to register the post-event image."""
+        with self.assertRaisesRegex(ValueError, "GeoTIFF"):
+            spacenet8.geotransform(Image.new("RGB", (2, 2)))
+
+    def test_minimum_component(self) -> None:
+        """The minimum area is inclusive and a discarded speck leaves no gap in IDs."""
+        mask = np.zeros((12, 13), dtype=bool)
+        mask[0, 0] = True
+        mask[2:7, 2:7] = True
+        mask[7:12, 7:12] = True
+        components = spacenet8.blobs(mask)
+        self.assertEqual(components.dtype, np.dtype(np.int32))
+        self.assertEqual(components[0, 0], 0)
+        self.assertEqual(components[2, 2], 1)
+        self.assertEqual(components[7, 7], 2)
+
+    def test_nearest_skeleton_pixel(self) -> None:
+        """A pixel near a thin crack maps to the centreline in row-column order."""
+        mask = np.zeros((7, 8), dtype=bool)
+        mask[2, 1:6] = True
+        ridge = crack3d.Ridge.of(mask)
+        np.testing.assert_array_equal(ridge.near[:, 4, 3], [2, 3])
+        self.assertEqual(ridge.d[2, 3], 1.0)
