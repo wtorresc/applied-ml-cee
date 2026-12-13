@@ -54,6 +54,7 @@ import numpy as np
 import torch
 from matplotlib.axes import Axes
 from matplotlib.patches import Polygon
+from registration import CAPS, icp, kabsch
 from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -85,8 +86,6 @@ REG_VOXEL = 0.05  # m: the scan for the reference registration
 BASIN_VOXEL = 0.10  # m: the scan for the start-angle and no-cap tests
 BIM_SPACING = 0.05  # m between points spread over the model's surfaces (for ICP, coverage)
 DEV_SPACING = 0.02  # m: finer, for the wall-to-plane distances
-CAPS = (1.0, 0.5, 0.2, 0.1)  # m: ICP's shrinking distance cap
-ICP_ITERS = 100  # per cap
 TURNS = (0, 10, 20, 30, 45, 90, 180)  # degrees about z, added to the coarse start
 CONVERGED = 0.01  # m: a start "converges" if it lands within this of the reference fit
 COVER_D = 0.05  # m: a model surface point is covered if a scan point is this close
@@ -494,66 +493,6 @@ def pointnet_checks(model: PointNet, c: Cloud, b: Block, device: str) -> dict[st
 
 
 # ---------------------------------------------------------------- registration
-
-
-def kabsch(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The rotation and shift that best move points ``p`` onto ``q`` (least squares, via SVD).
-
-    Args:
-        p: Points (n, 3).
-        q: Their partners (n, 3).
-
-    Returns:
-        R (3, 3) and t (3,) minimising sum |R p_i + t - q_i|^2, with det R = +1.
-    """
-    pc, qc = p.mean(0), q.mean(0)
-    h = (p - pc).T @ (q - qc)  # (3, 3) cross-covariance
-    u, _, vt = np.linalg.svd(h)
-    d = np.sign(np.linalg.det(vt.T @ u.T))  # -1 would be a reflection: flip the last axis
-    r = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
-    return r, qc - r @ pc
-
-
-def icp(
-    src: np.ndarray,
-    tree: cKDTree,
-    tgt: np.ndarray,
-    r: np.ndarray,
-    t: np.ndarray,
-    *,
-    caps: tuple[float, ...] = CAPS,
-) -> tuple[np.ndarray, np.ndarray, list[dict[str, float]]]:
-    """Iterative closest point (Besl & McKay, 1992), with a shrinking distance cap.
-
-    Pair each moved point with its nearest target point within the cap, solve for the motion
-    (Kabsch), and repeat until the motion stops changing; then the next, smaller cap.
-
-    Returns:
-        R, t (the motion from the start), and per cap: iterations, share of points paired,
-        median paired distance.
-    """
-    hist = []
-    for cap in caps:
-        it = 0
-        while it < ICP_ITERS:
-            it += 1
-            moved = src @ r.T + t
-            dist, idx = tree.query(moved, distance_upper_bound=cap, workers=-1)
-            ok = np.isfinite(dist)
-            dr, dt = kabsch(moved[ok], tgt[idx[ok]])
-            r, t = dr @ r, dr @ t + dt
-            angle = np.arccos(np.clip((np.trace(dr) - 1) / 2, -1, 1))
-            if np.linalg.norm(dt) < 1e-6 and angle < 1e-7:
-                break
-        hist.append(
-            {
-                "cap": cap,
-                "iterations": it,
-                "paired": float(ok.mean()),
-                "median": float(np.median(dist[ok])),
-            }
-        )
-    return r, t, hist
 
 
 def motion_error(

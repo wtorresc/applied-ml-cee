@@ -106,7 +106,7 @@ $(BUILD)/fig/cee_l21_graph_networks/.stamp: $(LTOWN) $(addprefix $(DATA)/raw/bat
 $(BUILD)/fig/cee_l20_time_series/.stamp: figures/camels.py \
   $(addprefix $(DATA)/derived/,camels_daily.npz camels_attributes.csv) \
   $(addprefix $(DATA)/raw/kw51/,traindata_201810.zip trackedmodes.zip)
-$(BUILD)/fig/cee_l22_point_clouds/.stamp: figures/craslab.py \
+$(BUILD)/fig/cee_l22_point_clouds/.stamp: figures/craslab.py figures/registration.py \
   $(addprefix $(DATA)/derived/,craslab_sample.npz craslab_stats.json) \
   $(DATA)/raw/craslab/craslabbim.ifc
 $(BUILD)/fig/cee_l24_learning_dynamics/.stamp: figures/camels.py \
