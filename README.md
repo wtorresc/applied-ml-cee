@@ -147,6 +147,24 @@ for import and fixture tests. Use the locked Pixi environment to reproduce resul
 The course check compares the lecture file sets, runs marimo and estimator checks on each
 notebook, and compares fresh exports with the published cells, ignoring generated cell IDs.
 
+### Static typing
+
+Install the [pandas type stubs](https://pypi.org/project/pandas-stubs/3.0.5.260730/)
+beside the Pixi environment so the checker sees them without changing runtime packages.
+Run Pyright from the repository root after installing `aml-env`.
+
+```bash
+pixi exec --spec uv uv pip install --target .pixi/type-stubs --no-deps pandas-stubs==3.0.5.260730
+pixi exec --spec pyright==1.1.414 pyright
+```
+
+[Pyright](pyrightconfig.json) checks the figure scripts, utilities and data preparation
+code. Marimo checks notebook cells separately. The full type check still reports
+[open issues](REVIEW.md#static-typing). To check the utilities alone, append
+`lectures/tools/*.py scripts/*.py` to the Pyright command.
+
+### Numerical and publication checks
+
 For a slide edit, `make -C lectures numbers` lists numerical mentions without a direct
 match and exits nonzero while any remain. Check them against the [source notes](lectures/number_sources.tsv).
 Each row gives the lecture, source lines, tokens grouped by line with `|`, and the basis
