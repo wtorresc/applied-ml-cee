@@ -1,0 +1,85 @@
+# How to evaluate the course experiments
+
+Before running a comparison, write down the decision, the unit that will be new at deployment,
+what is observable at that time, the primary metric and the resources available to each method.
+Use the [notebook index](notebooks/00_index.md) to find the experiments. The
+[review record](REVIEW.md) distinguishes code inspection from numerical reproduction.
+
+## From a score to a decision
+
+1. **Choose the holdout.** Start with the unit named in the question. Keep its derived
+   observations together. For forecasting, use the label availability date as well as the
+   issue date. Check that training inputs cannot contain held-out outcomes.
+2. **Choose the comparison.** Give both methods the same evaluation cases, information
+   cutoff and decision budget. Include feature selection, preprocessing, prompt selection,
+   threshold choice and early stopping in the development phase. Record exceptions.
+3. **Measure the difference.** Pair errors on the same cases. If a county, storm or
+   photograph is the sampling unit, resample it with its observations intact. Decide
+   whether each group or each observation gets the same weight. For example, recall
+   pooled over tiles weights photos by their number of positive tiles. Averaging
+   per-photo recalls excludes photos with no positives unless a convention is specified.
+4. **Separate sources of uncertainty.** Variation across optimization seeds describes
+   the fitting procedure on this dataset. A range across overlapping splits describes
+   sensitivity to the split. Neither is a confidence interval for a new owner.
+5. **Account for the search.** Declare one primary comparison before opening the test
+   set. If several confirmatory hypotheses remain, define the family and adjust for
+   multiplicity, for example with Holm's procedure. For a grid of descriptive results,
+   show the full grid and label promising subgroups exploratory. A difference found
+   after inspecting the test set needs new data for confirmation.
+
+## What each exercise can establish
+
+### Learning from observations
+
+| Lecture | Question for the comparison | Interpretation |
+|---|---|---|
+| 1 | Who picked the best of the input subsets? | Use the validation winner on untouched designs. Picking the lowest test error demonstrates selection bias. |
+| 2 | Is the new case a new test, mix or design? | Related ages and formulations can straddle a row split. Report design-held-out errors for a new design. |
+| 3 | Will the next bridge share an identity, county or inspection year with training? | The split determines the question. Remove fields recorded during the inspection if the prediction must precede it. |
+| 4 | Are the building shapes transferable across sites and years? | The evaluation changes both site and year. Separate the two shifts before assigning the error to either. |
+| 5 | Where were scaling and the ridge penalty learned? | Fit the scaler on each inner training fold. Repeated held-out 28-day errors describe prediction risk across mixes. |
+| 6 | Does the screen help at the owner's inspection capacity? | Compare with rating rules at the same flagged share. The threshold minimizing realized test cost is a retrospective benchmark. |
+| 7 | Do inferred regimes transfer to a different detector? | Glisan and Stark/Washington differ. Agreement with mixture labels alone cannot validate the physical onset of congestion. |
+| 8 | Does tuning transfer to another site or state? | Keep tuning inside each outer split. Keep the tuned and untuned forests distinct. Separate feature attribution from the within-site thickness comparison. |
+
+### Uncertainty and decisions
+
+| Lecture | Question for the comparison | Interpretation |
+|---|---|---|
+| 9 | Was a quiet reference week available before the alarm? | Burst-window fits use the event itself. Use the earlier reference for online detection and count false alarms over time. |
+| 10 | Is the lower tail calibrated for strong mixes? | Compare pinball loss and coverage by predicted strength. A fitted crossing for one mix does not certify future batches. |
+| 11 | Which labels could the forecaster have seen? | Withhold the last seven issue dates at each development boundary. Rising weeks are defined by the future outcome. Use them for retrospective diagnosis. |
+| 12 | Did each method spend the same number of simulations? | Random and Bayesian searches each get 15 calls. The full grid gets 16. The denser reference scan estimates the achievable gap for this simulator. |
+
+### Sensing and representation
+
+| Lecture | Question for the comparison | Interpretation |
+|---|---|---|
+| 13 | Is a gain due to optimization or a different test population? | Compare methods at equal passes and distinguish step-selection seeds from reporting seeds. Use the later inspection cycle for generalization. |
+| 14 | Will the surrogate be used inside the training box? | Separate in-range interpolation from extrapolation. Agreement between networks trained on the same runs can coexist with common bias. |
+| 15 | Is the test photograph new? | Hold out all its tiles. The sibling experiment deliberately changes access to test photos. A new structure or camera requires a stronger holdout. |
+| 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate images and the result without the duplicate. Report physical calibration separately from overlap, and group spatially adjacent tiles. |
+| 17 | How much information did the representation receive? | Compare the probes on identical photos. Separate pretraining data, local labels and inference cost. Use chronological reports when evaluating vocabulary transfer. |
+| 18 | Could a new owner reproduce the screen without any labels? | Prompt selection already uses 47 validation photos. Count these and all labels used for regularization and thresholds in a limited-budget study. |
+| 19 | Is a wrong answer a retrieval failure or a reading failure? | Score source retrieval, supported answers and abstention separately. A recent pretrained model could already have seen a public test document. |
+| 20 | Can a held-out flow become a training input? | A 14-day history crosses even a whole-year boundary. Count overlaps in the flow model. Rain through the target day describes a simulation unless a rain forecast is supplied. |
+
+### Structure, physics and professional decisions
+
+| Lecture | Question for the comparison | Interpretation |
+|---|---|---|
+| 21 | What changes across held-out days? | Scenarios vary within the same network. Compare the graph model with the nearest sensor and training mean on identical masked nodes. Test another network before claiming topology transfer. |
+| 22 | Were any held-out rooms seen during development? | Rooms 110 and 111 figured in earlier model development. Treat leave-one-room-out scores as a comparison on this building. Use nested room selection or a new scan for confirmation. |
+| 23 | Where is the differential equation enforced? | Compare against the analytic or numerical reference on the same grid. Inspect local errors near the front as well as global conservation. |
+| 24 | Is the new storm larger or sampled differently? | Resample storms together. Separate range extrapolation from sampling-rate changes, and include training time when comparing the surrogate with the solver. |
+| 25 | Who supplies the reference answer? | The tool and scorer share a simulator and tolerance. Passing provenance tests consistency with the tool. Independent measurement or a second solver is needed to test the tool itself. |
+| 26 | Do the controllers see the same demand and information? | Pair held-out demand draws. Distinguish a retimed schedule with demand information from an online controller. Include unfinished trips in the comparison. |
+| 27 | Which groups have enough positive cases to estimate recall? | Inspect counts and county-cluster intervals. A county-level vulnerability measure cannot identify individual vulnerability. Treat small intersections as exploratory. |
+| 28 | What falls inside the energy accounting boundary? | The ledger estimates board energy and caps overlapping draws. A facility estimate needs other loads and cooling. Scheduling decisions require a marginal emissions analysis. |
+
+## Further reading
+
+The [scikit-learn cross-validation guide](https://scikit-learn.org/stable/modules/cross_validation.html)
+explains grouped and time-ordered validation. [Holm (1979)](https://www.ime.usp.br/~abe/lista/pdf4R8xPVzCnX.pdf)
+gives a family-wise error procedure. [NIST's percentiles guide](https://www.itl.nist.gov/div898/handbook/prc/section2/prc262.htm)
+defines the median and discusses sample quantile conventions.
