@@ -5,7 +5,24 @@ figure scripts, and public data preparation code. Execution focused on shared de
 changed results and experiments that could be reproduced locally. The
 [README](README.md#checking-a-change) gives the commands for subsequent checks.
 
+Use the [methodology guide](METHODOLOGY.md) alongside the results. It identifies the
+unit of evaluation, the evidence for each comparison and the limits of the conclusions
+across all 28 lectures.
+
 ## Findings that affect interpretation
+
+### Lectures 10 and 12 · Define the quantity and the comparison budget
+
+The strength example distinguishes a conditional mean, a median and a lower conditional
+quantile. A fitted fifth percentile alone cannot certify a design. Evaluation needs the
+loss for that quantile and an independent check of how frequently strength falls below it,
+including in relevant subgroups.
+
+For valve selection, random and Bayesian search each spend 15 simulations. The full grid
+uses 16. Label the grid separately when comparing efficiency. A scan with no feasible
+settings now fails explicitly. An optimum at the edge calls for a wider search. The
+shared simulator checks report times against the requested duration before a daily
+minimum or a mass balance can be computed.
 
 ### Lecture 11 · Forecasts must use information available at issue time
 
@@ -57,6 +74,37 @@ precision by 0.00000164 overall and 0.00000416 on pavement. The affected noteboo
 0.00001 on that metric while keeping the other checks. Ten draws on the same test photos
 describe variation in label choice. For uncertainty across photos, resample whole photos.
 
+### Lecture 20 · Keep test outcomes out of training histories
+
+The [split experiment](lectures/build/fig/cee_l20_time_series/numbers.json) counts
+distinct test dates whose measured flow appears in a training input. With the selected
+14-day history, even assigning whole water years at random allowed overlap.
+
+| Assignment | Test dates whose flow appeared in training inputs |
+|---|---:|
+| Random days | 2,190–2,191 |
+| Random water years | 28–84 |
+| Later water years | 0 |
+
+These counts apply to models that use past flow. The chronological comparison better
+represents a future forecast. Every model must supply a finite prediction on each
+observed day. Previously, a missing prediction could count as a negative alert.
+
+Of 2,191 observed test days, 10 exceeded the training threshold. Persistence and the
+forest each caught four. They produced six and one false alarms respectively. Several
+days may belong to the same storm. Compare paired errors over more storms before
+ranking models. The LSTM example selects a representative run by median test NSE.
+For an operational trial, preselect the run or ensemble and use archived rainfall
+forecasts available at the time of issue.
+
+### Lecture 22 · Check whether the matches determine a rigid motion
+
+Three noncollinear pairs can determine a proper rotation even when all the points lie
+on a plane. A line leaves one rotation undetermined. The registration code now rejects
+degenerate matches and records no pose when the distance cap eliminates all pairs.
+On 5,000 synthetic points, the known-motion check recovered the target with RMS error
+below 3 × 10⁻¹⁵. A real scan still needs an independent alignment check.
+
 ### Lectures 16–22, 25 and 28 · Reproduce the energy estimate after checkout
 
 The energy ledger previously used the modification time of each result file. A checkout
@@ -86,29 +134,65 @@ the board limit. A facility energy estimate would require additional measurement
   [Google Shell Style Guide](https://google.github.io/styleguide/shellguide.html),
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
-  notebook cells and mathematical notation. Ruff and formatting passed on 94 Python files.
-  ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  notebook cells and mathematical notation. Ruff and its formatting check passed on
+  103 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
-## Remaining checks in priority order
+### Reproduction coverage
 
-1. **Reproduce the remaining expensive experiments on the reference hardware.**
-   Figure runs matched the stored results for Lectures 1, 2, 4, 5, 6, 7, 10, 11, 27
-   and 28 with timing fields excluded. A single-thread run of Lecture 3 differed in
-   47 values tied to nearest-neighbour ordering, with curve changes up to 0.0007 and
-   unchanged choices of k. Record thread settings with future runs. Lecture 5 also
-   changed on one thread and matched under the default settings. Lecture 8's nested
-   cross-validation and the full GPU experiments were not completed.
-2. **Review numeric claims in context.** The command `make -C lectures numbers` flagged
-   428 numerical mentions without direct matches in the corresponding results. These
-   include worked examples, previous lectures and external statistics. Check each
-   against its source before changing it. All 28 marimo notebooks passed static checks
-   and all 28 Jupyter files passed schema and compilation checks. Lectures 11 and 28
-   ran on CPU. Lecture 25 reproduced 1,130 checked values in reduced mode. The cached
-   vision sections of Lectures 15, 17 and 18 ran successfully. The uncached CLIP
-   checkpoint prevented the rest of Lecture 18 from running offline.
-3. **Continue static typing incrementally.** Pyright 1.1.414 reported 2,503 diagnostics,
-   down from 2,528 in the original non-notebook code. The final pass included the six
-   new derivations. Many findings concern pandas return types, model APIs and nested
-   result dictionaries. Prioritize the forecast and classification modules. Give
-   structured results explicit types and validate incoming columns at the reader.
-   Avoid blanket suppressions. Passing runtime tests do not resolve these diagnostics.
+| Lectures | Verification |
+|---|---|
+| 1–15, 23, 24, 26–28 | All 20 figure runs matched the published results under the numerical comparison rules, excluding run timings. This includes nested cross-validation in Lecture 8 and CPU training in Lecture 15. |
+| 16–19 | Checked 484 image geotransforms, synthetic masks, cached vision probes, sampled embeddings, report eligibility and the selected prefix. The complete CLIP checkpoint was unavailable offline. |
+| 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
+| 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
+
+Lectures 3 and 5 matched with default thread settings. A single-thread Lecture 3 run
+changed 47 values tied to neighbour ordering. The curves moved by up to 0.0007 and
+the selected values of k stayed the same. Record thread settings with future runs.
+
+This host had no usable CUDA device. The full reference experiments for Lectures 16–22
+and 25 and GPU power measurements remain unverified. CPU attempts included partial
+training and a worker failure during tensor transfer. With the datasets, checkpoints and
+reference hardware available, `make -C lectures verify-gpu` runs the eight comparisons
+serially and keeps their outputs separate from the published files.
+
+### Publication and student setup
+
+- All 28 marimo sources passed static checks. The course checker validated the Jupyter
+  files and compared the cells with fresh exports. This check does not execute every
+  notebook. The revised Lecture 12 notebook also completed on CPU.
+- The numerical scan originally flagged 428 mentions. After the corrections,
+  [159 source notes](lectures/number_sources.tsv) account for 427 remaining mentions
+  without direct matches in each deck's own results. The register distinguishes
+  estimates, examples, settings, identifiers, derived results, other lectures and
+  external sources. The raw scan still exits nonzero. The automated comparison
+  detects changes to the registered tokens. It cannot verify the surrounding claims
+  or independently certify an external estimate.
+- The 69 regression tests passed in an isolated checkout. Cleaning preserved the
+  SHA-256 hashes of all 85 tracked publication files. The published equation text also
+  matched across 335 PowerPoint equations after changes to the fallback renderer.
+- A fresh Pixi environment used cached packages and the documented Linux CPU setup.
+  The selective installation omitted the SUMO packages. The full environment was
+  supplemented from local wheels reconstructed from installed files and checked
+  against their recorded hashes. A clean network installation and the hosted
+  [CI workflow](.github/workflows/course.yml) still need independent confirmation.
+
+### Static typing
+
+Pyright 1.1.414 reported **760 diagnostics across 24 lecture figure scripts** in a
+pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
+figure modules and the scripts for Lectures 6, 11, 26 and 28 were clear. The previous
+pass reported 2,503 diagnostics. The two totals reflect changes in the code, the
+import paths and the availability of pandas type information. Their difference is
+not a count of runtime bugs fixed.
+
+The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
+3.0.5.260730. Both the working tree and an isolated checkout gave the same result.
+There is one local Pyright exception for Matplotlib's fractional
+[3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html),
+which has a regression test. No diagnostic category is disabled in the project.
+
+The largest remaining groups are Lectures 17 (72), 15 (68) and 19 (67). Check
+whether an optional model output can be absent before accessing it. Then give the
+remaining nested experiment results explicit types and verify the plots against
+the saved results. Keep the full type check visible when changing these scripts.
