@@ -38,6 +38,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -62,9 +63,8 @@ import camels
 import title_art
 from common import DATA_DIR, parse_out_dir, require, seed_all, write_run_numbers
 
-# Read when huggingface_hub is imported (by chronos): no usage reports from this script.
-os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-from chronos import BaseChronosPipeline
+if TYPE_CHECKING:
+    from chronos import BaseChronosPipeline
 
 SEED = 20
 KW51 = DATA_DIR / "raw" / "kw51"
@@ -1698,6 +1698,9 @@ PROBE_ALPHAS = tuple(10.0**k for k in range(-2, 6))
 
 def chronos() -> BaseChronosPipeline:
     """Chronos-2 from the Hugging Face Hub at a fixed revision (cached after the first run)."""
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    from chronos import BaseChronosPipeline  # noqa: PLC0415 (only the pretrained model needs it)
+
     return BaseChronosPipeline.from_pretrained(
         CHRONOS, revision=CHRONOS_REVISION, device_map=str(device())
     )
