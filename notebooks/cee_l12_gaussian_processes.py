@@ -826,38 +826,32 @@ def _(
             self.map([("run", p) for p in todo])
             return [self.town.run(*p) for p in pairs]
 
+        def _best(self, kind, pressures, p_req):
+            """Choose the least leakage among feasible settings inside the scan."""
+            s1s = [round(float(v), 6) for v in pressures]
+            s2s = self.map([(kind, (s1, p_req)) for s1 in s1s])
+            candidates = [
+                (i, a, b) for i, (a, b) in enumerate(zip(s1s, s2s, strict=True)) if b is not None
+            ]
+            if not candidates:
+                raise RuntimeError(f"no feasible PRV-2 setting for p_req = {p_req}")
+            leaks = [self.town.run(a, b).leak for _, a, b in candidates]
+            if not np.isfinite(leaks).all():
+                raise ValueError("nonfinite simulated leakage in the boundary scan")
+            i, a, b = candidates[int(np.argmin(leaks))]
+            if not 0 < i < len(s1s) - 1:
+                raise RuntimeError(f"{kind} optimum PRV-1 {a} m at the edge of the scan")
+            return a, b
+
         def optimum(self, p_req=P_SERVICE):
-            """Least leakage on the boundary: PRV-1 every 1 m, then every 0.1 m around the best."""
-
-            def scan(s1s):
-                s1s = [round(float(v), 6) for v in s1s]
-                s2s = self.map([("boundary", (s1, p_req)) for s1 in s1s])
-                leak = [
-                    np.inf if s2 is None else self.town.run(s1, s2).leak
-                    for s1, s2 in zip(s1s, s2s, strict=True)
-                ]
-                i = int(np.argmin(leak))
-                if not np.isfinite(leak[i]):
-                    raise RuntimeError(f"no feasible PRV-2 setting for p_req = {p_req}")
-                if not 0 < i < len(s1s) - 1:  # the best must lie inside each scan
-                    raise RuntimeError(f"optimum PRV-1 {s1s[i]} m at the edge of {s1s}")
-                return s1s[i], float(s2s[i])
-
-            s1, _ = scan(self.COARSE)
-            return scan(np.arange(s1 - 0.9, s1 + 0.9 + 1e-9, 0.1))
+            """Scan every metre and refine around the best candidate in 0.1 m steps."""
+            s1, _ = self._best("boundary", self.COARSE, p_req)
+            fine = np.arange(s1 - 0.9, s1 + 0.9 + 1e-9, 0.1)
+            return self._best("boundary", fine, p_req)
 
         def lattice_best(self, p_req=P_SERVICE):
-            """Least leakage among feasible settings on the 0.5 m lattice (what BO can pick)."""
-            s1s = [round(float(v), 6) for v in np.arange(32.0, 44.0 + 1e-9, 0.5)]
-            s2s = self.map([("lattice", (s1, p_req)) for s1 in s1s])
-            leak = [
-                np.inf if s2 is None else self.town.run(s1, s2).leak
-                for s1, s2 in zip(s1s, s2s, strict=True)
-            ]
-            i = int(np.argmin(leak))
-            if not 0 < i < len(s1s) - 1:
-                raise RuntimeError(f"lattice optimum PRV-1 {s1s[i]} m at the edge of the scan")
-            return s1s[i], float(s2s[i])
+            """Least leakage among feasible settings on the 0.5 m lattice."""
+            return self._best("lattice", np.arange(32.0, 44.0 + 1e-9, 0.5), p_req)
 
     return (Workers,)
 
@@ -906,7 +900,7 @@ def _(
     pool.runs([x for X in found["random"] for x in X] + found["grid"])
 
     def _regret(X):
-        """Least feasible leakage among X's runs, minus the best possible (inf if none)."""
+        """Least feasible leakage among X's runs, minus the numerical reference (inf if none)."""
         _b = best_feasible([town.run(*x) for x in X])
         return np.inf if _b is None else _b - best_true
 
@@ -1002,7 +996,8 @@ def _(
 
 @app.cell
 def _(BUDGET, PALETTE, TODAY, best_feasible, best_true, found, np, plt, town):
-    # Least feasible leakage after each run: Bayesian optimization against random settings.
+    # Both searches get 15 calls. The full grid uses one extra simulator call.
+    # The finer reference scan is used only to evaluate the selected settings.
     _fig, _ax = plt.subplots(figsize=(9, 3.6))
     _n = np.arange(1, BUDGET + 1)
     for _name, _c, _mk in (("bo", PALETTE[0], "o"), ("random", PALETTE[1], "s")):
@@ -1020,7 +1015,11 @@ def _(BUDGET, PALETTE, TODAY, best_feasible, best_true, found, np, plt, town):
         _med = np.median(_curves, axis=0)
         _ax.plot(_n, np.where(np.isfinite(_med), _med, np.nan), marker=_mk, color=_c, label=_name)
     _ax.axhline(town.run(*TODAY).leak, color="k", ls="--", label="today's settings")
-    _ax.axhline(best_true, color="k", ls=":", label="best possible")
+    _grid = found["grid"]
+    _value = best_feasible([town.run(*x) for x in _grid])
+    assert len(_grid) == 16 and _value is not None
+    _ax.plot([len(_grid)], [_value], "^", label="4 × 4 grid (16 runs)")
+    _ax.axhline(best_true, color="k", ls=":", label="numerical reference")
     _ax.set(xlabel="Simulator runs", ylabel="Least feasible leakage (m³/h)")
     _ax.legend()
     _fig

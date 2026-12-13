@@ -209,22 +209,22 @@ changes by 0.47 m per metre of PRV-1 and 0.31 m per metre of PRV-2, on average, 
 PRV-2's lengthscale is the shorter.
 :::
 
-## Fifteen runs, 0.05 from the best
+## Leakage above the reference (m³/h)
 
-Ten starts: median **0.05** above the best; random 1.57; a 4 × 4 grid 0.58.
+15 runs, median of ten starts: **0.05** Bayesian, 1.57 random. 16 runs: 0.58 grid.
 
-![Line plot of the least feasible leakage found after each simulator run, 1 to 15. Bayesian optimization's median falls from 31.3 to 23.65 m3/h by run 14, close to the best possible, 23.60, a dotted line; random settings level off at 25.17; a 4 by 4 grid of 16 runs reaches 24.18. A dashed line marks today's settings, 25.52. Shaded bands show the range over 10 starts.](cee_l12_gaussian_processes/regret.png)
+![Line plot of the least feasible leakage found after each simulator run, 1 to 15. Bayesian optimization's median falls from 31.3 to 23.65 m3/h by run 14, close to the numerical reference, 23.60, a dotted line; random settings level off at 25.17; a 4 by 4 grid of 16 runs reaches 24.18. A dashed line marks today's settings, 25.52. Shaded bands show the range over 10 starts.](cee_l12_gaussian_processes/regret.png)
 
 ::: notes
-The best possible, 23.60 m3/h at (35.9, 46.89) m, comes from the simulator itself: for each
+The numerical reference, 23.60 m3/h at (35.9, 46.89) m, comes from the simulator itself: for each
 PRV-1 setting, bisection finds the
 lowest PRV-2 setting that keeps 24.6 m (leakage rises with both settings, so the best feasible
 point is on that boundary), then a scan of PRV-1 every 1 m and every 0.1 m around the best.
 The best settings save 7.5% of today's leakage, 1.92 m3/h.
-One search: 23.65 m³/h at (35.5, 47.5) m. Ten starts: median 0.05 above the best possible; worst
-0.16. Bracket: today 25.52 above; best possible 23.60 below. The searches pick from a 0.5 m
-lattice, and the lattice's best feasible setting is that same (35.5, 47.5) m, 0.05 above the best
-possible: the median search reaches the lattice's floor, and a finer lattice would close the rest.
+One search: 23.65 m³/h at (35.5, 47.5) m. Ten starts give a median gap of 0.05 and a worst gap of
+0.16. The 4 × 4 grid gets one extra run. Only random search and Bayesian optimization
+share the 15-run budget. The latter reaches the best feasible point on its 0.5 m lattice
+in the median run. The finer simulator scan is an evaluation reference, not a global proof.
 :::
 
 ## Five runs, then fifteen: doubt shrinks

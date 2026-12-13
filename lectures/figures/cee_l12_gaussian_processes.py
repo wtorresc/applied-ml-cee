@@ -31,7 +31,10 @@ from typing import Final, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.axes import Axes
 from matplotlib.contour import ContourSet
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from scipy.linalg import cho_solve, cholesky, solve_triangular
 from scipy.optimize import minimize
 from scipy.stats import norm, qmc
@@ -108,8 +111,10 @@ TIMED_RUNS: Final[tuple[Pair, ...]] = (
 # count: each task runs alone in a worker with its own calibrated model and one BLAS thread.
 WORKERS: Final[int] = min(4, os.cpu_count() or 1)
 
-TaskKind = Literal["run", "boundary", "lattice", "search"]
-Task = tuple[TaskKind, tuple[float, float] | tuple[str, int]]
+BoundaryKind = Literal["boundary", "lattice"]
+Task = (
+    tuple[Literal["search"], tuple[str, int]] | tuple[Literal["run", "boundary", "lattice"], Pair]
+)
 TaskValue = float | list[Pair] | None
 
 
@@ -256,14 +261,20 @@ def check_sklearn(X: np.ndarray, y: np.ndarray, gp: GP, Xs: np.ndarray) -> dict[
     opt = GaussianProcessRegressor(
         free, alpha=JITTER, normalize_y=True, n_restarts_optimizer=5, random_state=SEED
     ).fit(X, y)
+    fixed_lml = ref.log_marginal_likelihood_value_
+    optimized_lml = opt.log_marginal_likelihood_value_
+    if isinstance(fixed_lml, tuple) or isinstance(optimized_lml, tuple):
+        raise TypeError("expected a scalar log marginal likelihood")
     out = {
         "max_mean_diff": float(np.abs(m - m_ref).max()),
         "max_sd_diff": float(np.abs(s - s_ref).max()),
-        "lml_diff": float(abs(-gp.nlml - ref.log_marginal_likelihood_value_)),
-        "ours_minus_sklearn_opt_lml": float(-gp.nlml - opt.log_marginal_likelihood_value_),
+        "lml_diff": float(abs(-gp.nlml - fixed_lml)),
+        "ours_minus_sklearn_opt_lml": float(-gp.nlml - optimized_lml),
     }
     # The slides quote agreement within 1e-11 and the same optimum within 1e-8: both ways, since
     # an optimum much better than scikit-learn's would not be "the same" either.
+    if not np.isfinite(list(out.values())).all():
+        raise ValueError("nonfinite reference comparison")
     if max(out["max_mean_diff"], out["max_sd_diff"], out["lml_diff"]) >= SKLEARN_TOL:
         raise RuntimeError(f"ours and scikit-learn's process differ: {out}")
     if abs(out["ours_minus_sklearn_opt_lml"]) >= OPT_LML_TOL:
@@ -539,22 +550,20 @@ def _task(task: Task) -> tuple[TaskValue, dict[Pair, Run]]:
         ValueError: On an unknown kind of task.
     """
     town = worker()
-    kind, args = task
-    if kind == "run":
-        return None, {key(*args): town.run(*args)}
-    if kind == "boundary":
-        s1, p_req = args
-        s2 = boundary_s2(town, s1, p_req)
-        return s2, ({} if s2 is None else {key(s1, s2): town.run(s1, s2)})
-    if kind == "lattice":  # the lowest feasible PRV-2 setting on the candidate lattice
-        s1, p_req = args
-        s2 = lattice_boundary(town, s1, p_req)
-        return s2, ({} if s2 is None else {key(s1, s2): town.run(s1, s2)})
-    if kind == "search":
-        name, seed = args
+    if task[0] == "search":
+        name, seed = task[1]
         X = sequential(town, seed, name)
         return X, {key(*x): town.run(*x) for x in X}
-    raise ValueError(f"unknown task {kind!r}")
+    kind, (s1, value) = task
+    if kind == "run":
+        return None, {key(s1, value): town.run(s1, value)}
+    if kind == "boundary":
+        s2 = boundary_s2(town, s1, value)
+    elif kind == "lattice":
+        s2 = lattice_boundary(town, s1, value)
+    else:
+        raise ValueError(f"unknown task {kind!r}")
+    return s2, ({} if s2 is None else {key(s1, s2): town.run(s1, s2)})
 
 
 class Pool:
@@ -607,6 +616,35 @@ class Pool:
         self.map([("run", p) for p in todo])
         return [self.town.run(*p) for p in pairs]
 
+    def boundary(
+        self, kind: BoundaryKind, s1s: Iterable[float], p_req: float
+    ) -> list[float | None]:
+        """Run one boundary scan, keeping infeasible settings distinct from zero."""
+        values = self.map([(kind, (s1, p_req)) for s1 in s1s])
+        settings: list[float | None] = []
+        for value in values:
+            if isinstance(value, list):
+                raise TypeError("a boundary task returned a search trajectory")
+            settings.append(value)
+        return settings
+
+    def _best(self, kind: BoundaryKind, pressures: Iterable[float], p_req: float) -> Pair:
+        """Require a feasible minimum strictly inside the scanned pressure range."""
+        s1s = [round(float(v), 6) for v in pressures]
+        s2s = self.boundary(kind, s1s, p_req)
+        candidates = [
+            (i, s1, s2) for i, (s1, s2) in enumerate(zip(s1s, s2s, strict=True)) if s2 is not None
+        ]
+        if not candidates:
+            raise RuntimeError(f"no feasible PRV-2 setting for p_req = {p_req}")
+        leaks = [self.town.run(a, b).leak for _, a, b in candidates]
+        if not np.isfinite(leaks).all():
+            raise ValueError("nonfinite simulated leakage in the boundary scan")
+        i, a, b = candidates[int(np.argmin(leaks))]
+        if not 0 < i < len(s1s) - 1:
+            raise RuntimeError(f"{kind} optimum PRV-1 {a} m at the edge of the scan")
+        return a, b
+
     def optimum(self, p_req: float = P_SERVICE) -> Pair:
         """Least leakage on the boundary: PRV-1 every 1 m, then every 0.1 m around the best.
 
@@ -620,23 +658,9 @@ class Pool:
             RuntimeError: If no PRV-1 setting of a scan has a feasible PRV-2 setting, or the best
                 lies at either end of the coarse or the fine scan.
         """
-
-        def scan(s1s: Iterable[float]) -> Pair:
-            s1s = [round(float(v), 6) for v in s1s]
-            s2s = self.map([("boundary", (s1, p_req)) for s1 in s1s])
-            leak = [
-                np.inf if s2 is None else self.town.run(s1, s2).leak
-                for s1, s2 in zip(s1s, s2s, strict=True)
-            ]
-            i = int(np.argmin(leak))
-            if not np.isfinite(leak[i]):
-                raise RuntimeError(f"no feasible PRV-2 setting in the box for p_req = {p_req}")
-            if not 0 < i < len(s1s) - 1:
-                raise RuntimeError(f"optimum PRV-1 {s1s[i]} m at the edge of the scan {s1s}")
-            return s1s[i], float(s2s[i])
-
-        s1, _ = scan(OPT_COARSE)
-        return scan(np.arange(s1 - FINE_HALF, s1 + FINE_HALF + 1e-9, FINE_STEP))
+        s1, _ = self._best("boundary", OPT_COARSE, p_req)
+        fine = np.arange(s1 - FINE_HALF, s1 + FINE_HALF + 1e-9, FINE_STEP)
+        return self._best("boundary", fine, p_req)
 
     def lattice_best(self, p_req: float = P_SERVICE) -> Pair:
         """Least leakage among feasible settings on the candidates' lattice (what BO can pick).
@@ -650,18 +674,8 @@ class Pool:
         Raises:
             RuntimeError: If the best lies at either end of the scan.
         """
-        s1s = [
-            round(float(v), 6) for v in np.arange(OPT_COARSE[0], OPT_COARSE[-1] + 1e-9, CAND_STEP)
-        ]
-        s2s = self.map([("lattice", (s1, p_req)) for s1 in s1s])
-        leak = [
-            np.inf if s2 is None else self.town.run(s1, s2).leak
-            for s1, s2 in zip(s1s, s2s, strict=True)
-        ]
-        i = int(np.argmin(leak))
-        if not 0 < i < len(s1s) - 1:
-            raise RuntimeError(f"lattice optimum PRV-1 {s1s[i]} m at the edge of the scan")
-        return s1s[i], float(s2s[i])
+        pressures = np.arange(OPT_COARSE[0], OPT_COARSE[-1] + 1e-9, CAND_STEP)
+        return self._best("lattice", pressures, p_req)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -709,7 +723,7 @@ def network_figure(town: LTown, out_dir: Path) -> dict[str, object]:
     }
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     for a, b, zone in town.segments():
-        color, ls = styles.get(zone, (aml_style.MUTED, "-"))
+        color, ls = styles.get(zone or "", (aml_style.MUTED, "-"))
         ax.plot(*zip(a, b, strict=True), color=color, ls=ls, lw=1.0)
     for zone, (color, ls) in styles.items():
         ax.plot([], [], color=color, ls=ls, lw=2, label=f"Area {zone} ({sizes[zone]})")
@@ -719,7 +733,10 @@ def network_figure(town: LTown, out_dir: Path) -> dict[str, object]:
         ax.annotate(name, (x, y), xytext=(8, 6), textcoords="offset points", fontsize=12,
                     path_effects=aml_style.HALO)  # fmt: skip
     run = town.run(*TODAY)
-    x, y = town.wn.get_node(run.node).coordinates
+    junction = town.wn.get_node(run.node)
+    if junction is None:
+        raise ValueError(f"missing low-pressure junction {run.node}")
+    x, y = junction.coordinates
     ax.plot(x, y, "^", ms=12, color=aml_style.PALETTE[3], zorder=5)
     ax.annotate(
         f"{run.node}, lowest",
@@ -763,7 +780,12 @@ def setting_summary(town: LTown, pool: Pool) -> dict[str, object]:
     # Area C is fed by the tank: its lowest pressure does not move with the two valves.
     c_low = [r.pmin_c for r in pool.runs([(LO, LO), TODAY, (HI, HI)])]
     assert max(c_low) - min(c_low) < 0.01, c_low
-    elevation = {n: float(town.wn.get_node(n).elevation) for n in town.customers}
+    elevation: dict[str, float] = {}
+    for name in town.customers:
+        junction = town.wn.get_node(name)
+        if junction is None:
+            raise ValueError(f"missing customer junction {name}")
+        elevation[name] = float(junction.elevation)
     higher = sum(v > elevation[today.node] for v in elevation.values())
     if higher:
         raise RuntimeError(f"{higher} customers lie higher than {today.node}")
@@ -832,6 +854,9 @@ def attempt_and_trace(town: LTown) -> tuple[dict[str, object], Trace]:
         truth=truth.pmin,
         pof=float(norm.cdf((m[0] - P_SERVICE) / s[0])),
     )
+    crossing = boundary_s2(town, SLICE_S1)
+    if crossing is None:
+        raise RuntimeError("the worked example has no feasible pressure crossing")
     trace = {
         "s1": SLICE_S1,
         "s2": TRACE_S2,
@@ -848,7 +873,7 @@ def attempt_and_trace(town: LTown) -> tuple[dict[str, object], Trace]:
         "z_mean": rnd(gp.mu, 2),
         "z_sd": rnd(gp.sd, 2),
         "line_cross": rnd(x0 + (P_SERVICE - y0) * (x1 - x0) / (y1 - y0), 2),
-        "true_cross": rnd(boundary_s2(town, SLICE_S1), 2),
+        "true_cross": rnd(crossing, 2),
     }
     attempt = {
         "runs": [run_dict(r, (SLICE_S1, s2)) for r, s2 in zip(runs, SLICE_RUNS, strict=True)],
@@ -939,7 +964,7 @@ def lengthscale_figure(town: LTown, pool: Pool, out_dir: Path) -> dict[str, obje
     return out
 
 
-def verify(town: LTown, attempt_gp: GP) -> dict[str, object]:
+def verify(town: LTown, attempt_gp: GP) -> dict[str, dict[str, object]]:
     """From-scratch processes against scikit-learn, on the attempt slice and on 15 runs in 2-D.
 
     Args:
@@ -950,16 +975,18 @@ def verify(town: LTown, attempt_gp: GP) -> dict[str, object]:
         ``check_sklearn``'s differences for each, and the 2-D processes' lengthscales (m).
     """
     y1 = np.array([town.run(SLICE_S1, v).pmin for v in SLICE_RUNS])
-    out = {
-        "slice": check_sklearn(
-            attempt_gp.X, y1, attempt_gp, unit(np.arange(LO, HI + 1e-9, 0.5)[:, None])
+    out: dict[str, dict[str, object]] = {
+        "slice": dict(
+            check_sklearn(
+                attempt_gp.X, y1, attempt_gp, unit(np.arange(LO, HI + 1e-9, 0.5)[:, None])
+            )
         )
     }
     X2 = initial_design(SEED) + random_search(SEED)[: BUDGET - N_INIT]
     runs = [town.run(*x) for x in X2]
     for name, y in (("leak", [r.leak for r in runs]), ("pmin", [r.pmin for r in runs])):
         gp = fit_gp(unit(X2), np.array(y))
-        out[name] = check_sklearn(unit(X2), np.array(y), gp, unit(candidates()))
+        out[name] = dict(check_sklearn(unit(X2), np.array(y), gp, unit(candidates())))
         out[name]["ell_m"] = [rnd(v * (HI - LO), 2) for v in gp.ell]
     return out
 
@@ -1132,7 +1159,7 @@ def _label_spots(
     margin = 0.06 * (hi - lo)
     spots = []
     for level, path in zip(cs.levels, cs.get_paths(), strict=True):
-        v = path.vertices
+        v = np.asarray(path.vertices)
         v = v[np.all((v > lo + margin) & (v < hi - margin), axis=1)] if len(v) else v
         if level not in keep or len(v) == 0:
             continue
@@ -1142,7 +1169,7 @@ def _label_spots(
 
 
 def _bo_map_panel(
-    ax: plt.Axes, town: LTown, X: list[Pair], *, opt: Pair, truth: np.ndarray, title: str
+    ax: Axes, town: LTown, X: list[Pair], *, opt: Pair, truth: np.ndarray, title: str
 ) -> None:
     """One search's map: leakage contours, the true and the GP's boundary, and its runs."""
     G = map_grid()
@@ -1165,7 +1192,7 @@ def _bo_map_panel(
         cs,  # no levels=: with manual spots, matplotlib indexes the full level list
         fmt="%d",
         fontsize=12,
-        manual=_label_spots(cs, cs.levels[::2], busy, (LO, HI)),
+        manual=_label_spots(cs, np.asarray(cs.levels)[::2], busy, (LO, HI)),
     )
     for t in cs.labelTexts:  # legible over the hatching
         t.set_bbox({"facecolor": "white", "edgecolor": "none", "pad": 0.5})
@@ -1179,17 +1206,25 @@ def _bo_map_panel(
     ax.set_xlabel("PRV-1 setting (m)")
 
 
-def _bo_map_legend(fig: plt.Figure) -> None:
+def _bo_map_legend(fig: Figure) -> None:
     """The shared legend under both maps."""
-    marker = {"ls": "", "color": aml_style.PALETTE[1]}
     handles = [
-        plt.Line2D([], [], color=aml_style.INK, lw=2.2, label="true 24.6 m boundary"),
-        plt.Line2D([], [], color=aml_style.PALETTE[0], lw=2.2, ls="--", label="GP's boundary"),
-        plt.Line2D([], [], color=aml_style.MUTED, lw=0.8, label="leakage (m³/h)"),
-        plt.Line2D([], [], marker="o", mfc="white", mew=2, label="first 5 runs", **marker),
-        plt.Line2D([], [], marker="s", label="next 10", **marker),
-        plt.Line2D([], [], marker="*", ls="", color=aml_style.PALETTE[3], ms=14, label="optimum"),
-        plt.Line2D([], [], marker="D", ls="", color=aml_style.INK, mfc="white", label="today"),
+        Line2D([], [], color=aml_style.INK, lw=2.2, label="true 24.6 m boundary"),
+        Line2D([], [], color=aml_style.PALETTE[0], lw=2.2, ls="--", label="GP's boundary"),
+        Line2D([], [], color=aml_style.MUTED, lw=0.8, label="leakage (m³/h)"),
+        Line2D(
+            [],
+            [],
+            marker="o",
+            mfc="white",
+            mew=2,
+            label="first 5 runs",
+            ls="",
+            color=aml_style.PALETTE[1],
+        ),
+        Line2D([], [], marker="s", label="next 10", ls="", color=aml_style.PALETTE[1]),
+        Line2D([], [], marker="*", ls="", color=aml_style.PALETTE[3], ms=14, label="optimum"),
+        Line2D([], [], marker="D", ls="", color=aml_style.INK, mfc="white", label="today"),
     ]
     fig.legend(
         handles=handles, loc="upper center", ncol=4, fontsize=11, bbox_to_anchor=(0.5, -0.05)
@@ -1255,7 +1290,16 @@ def regret_figure(town: LTown, found: Found, opt: Pair, out_dir: Path) -> dict[s
         ax.plot(n, med, marker=mk, color=color, ms=5, label=f"{label}, median of 10")
         out[name] = [None if np.isnan(v) else rnd(v, 2) for v in med]
     grid_best = best_feasible([town.run(*x) for x in found.grid])
-    ax.plot([16], [grid_best], "^", ms=11, color=aml_style.PALETTE[2], label="4 × 4 grid, 16 runs")
+    if grid_best is None:
+        raise RuntimeError("the grid found no feasible point")
+    ax.plot(
+        [len(found.grid)],
+        [grid_best],
+        "^",
+        ms=11,
+        color=aml_style.PALETTE[2],
+        label="4 × 4 grid, 16 runs",
+    )
     ax.axhline(today, color=aml_style.INK, ls="--", lw=1.4, label=f"today, {today:.2f}")
     ax.axhline(best_true, color=aml_style.INK, ls=":", lw=1.6, label=f"best, {best_true:.2f}")
     ax.set_xlabel("Simulator runs")
@@ -1347,12 +1391,14 @@ def boundary_corner(pool: Pool, found: Found, truth: np.ndarray) -> dict[str, ob
     Raises:
         RuntimeError: If no ``CORNER_S1`` setting is feasible at every PRV-2 setting.
     """
-    s2s = pool.map([("boundary", (s1, P_SERVICE)) for s1 in CORNER_S1])
+    s2s = pool.boundary("boundary", CORNER_S1, P_SERVICE)
     first = next((s1 for s1, s2 in zip(CORNER_S1, s2s, strict=True) if s2 == LO), None)
     if first is None:
         raise RuntimeError(f"no corner in PRV-1 {CORNER_S1}: boundary {s2s}")
     G = map_grid()
     beyond = (G[..., 0] >= first) & (truth[..., 1] >= P_SERVICE)
+    if first == CORNER_S1[0]:
+        raise RuntimeError("extend the scan below the first feasible corner")
     before = CORNER_S1[CORNER_S1.index(first) - 1]
     return {
         "s1": list(CORNER_S1),
@@ -1742,7 +1788,10 @@ def margin_figure(margins: dict[str, object], today: dict[str, object], out_dir:
     ys = [lv["leak"] for lv in levels] + [same["leak"]]
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     ax.plot(xs, ys, "o-", color=aml_style.PALETTE[0], lw=2.2, ms=8, label="best settings")
-    ax.plot([margins["today_spare"]], [today["leak"]], "s", ms=12, mfc="none",
+    spare, leak = margins["today_spare"], today["leak"]
+    if not isinstance(spare, (float, int)) or not isinstance(leak, (float, int)):
+        raise TypeError("expected numerical pressure and leakage for today's settings")
+    ax.plot([spare], [leak], "s", ms=12, mfc="none",
             mec=aml_style.PALETTE[1], mew=2.2, label="today's (40, 50) m")  # fmt: skip
     for x_, y_ in zip(xs, ys, strict=True):
         first = x_ == min(xs)
