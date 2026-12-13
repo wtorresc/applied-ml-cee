@@ -180,7 +180,7 @@ def read_flow(
     missing = (cfs == -999) | df["flag"].str.startswith("M").to_numpy()
     if (cfs[~missing] < 0).any():
         raise ValueError("unexpected negative streamflow")
-    positions = calendar.get_indexer(day)
+    positions = calendar.get_indexer(pd.Index(day))
     keep = (positions >= 0) & ~missing
     mm = cfs[keep] * CFS_TO_M3S * SECONDS_PER_DAY / (area_km2 * 1e6) * 1e3
     out = np.full(len(dates), np.nan, np.float32)

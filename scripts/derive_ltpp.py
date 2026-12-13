@@ -77,11 +77,7 @@ def rate(g: pd.DataFrame) -> pd.Series:
 def section_rates(csv: Path) -> pd.DataFrame:
     """Estimate a slope from the usable visits of each original section."""
     v = section_visits(csv)
-    r = (
-        v.groupby([*KEY, "GPS_SPS", "EXPERIMENT_NO"])
-        .apply(rate, include_groups=False)
-        .reset_index()
-    )
+    r = v.groupby([*KEY, "GPS_SPS", "EXPERIMENT_NO"])[["age", "iri"]].apply(rate).reset_index()
     # Combining the counts and slopes in one Series promotes counts to float.
     r["visits"] = r["visits"].to_numpy().astype(int, casting="same_value")
     return r.dropna(subset=["iri_rate"])
