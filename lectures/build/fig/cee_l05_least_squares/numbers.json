@@ -206,18 +206,18 @@
     "cv_dropped": [
       "w/b"
     ],
-    "cv_index": 92,
+    "cv_index": 90,
     "cv_grid_size": 100,
     "splits": {
       "n": 30,
-      "wb_dropped": 12,
-      "distinct_sets": 22,
+      "wb_dropped": 11,
+      "distinct_sets": 24,
       "most_common_set_splits": 3,
       "kept_min": 8,
       "kept_max": 14,
       "none_dropped": 3,
       "grid_extended": 3,
-      "lambda_to_zero": 2
+      "at_grid_floor": 2
     }
   },
   "collinear": {
@@ -351,6 +351,7 @@
     }
   },
   "decision": {
+    "percentile": 90.0,
     "margin": 9.0,
     "n_tests": 3179,
     "n_distinct_tests": 425,

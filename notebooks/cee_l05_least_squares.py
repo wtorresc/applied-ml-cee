@@ -60,10 +60,9 @@ def _():
     import pandas as pd
     import torch
     from scipy.linalg import solve_triangular
-    from sklearn.linear_model import Lasso, LinearRegression, Ridge, lasso_path
-    from sklearn.model_selection import GridSearchCV, GroupKFold, GroupShuffleSplit, ShuffleSplit
+    from sklearn.linear_model import LinearRegression, Ridge, lasso_path
+    from sklearn.model_selection import GroupKFold, GroupShuffleSplit, ShuffleSplit
     from sklearn.neighbors import KNeighborsRegressor
-    from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
 
     SEED = 0
@@ -80,12 +79,10 @@ def _():
     MARKERS = ["o", "s", "^", "D"]
     return (
         FC,
-        GridSearchCV,
         GroupKFold,
         GroupShuffleSplit,
         K,
         KNeighborsRegressor,
-        Lasso,
         LinearRegression,
         MARKERS,
         PALETTE,
@@ -99,7 +96,6 @@ def _():
         np,
         pd,
         plt,
-        make_pipeline,
         solve_triangular,
         torch,
     )
@@ -320,23 +316,93 @@ def _(GroupShuffleSplit, INGREDIENTS, REPEATS, SEED, ShuffleSplit, np, pd):
         ss = ShuffleSplit(n_splits=REPEATS, test_size=0.25, random_state=SEED)
         return list(ss.split(df))
 
-    def predict(w: np.ndarray, Z: np.ndarray) -> np.ndarray:
-        """Predictions of weights ``[w0, w]`` (intercept first) on features ``Z``."""
-        return w[0] + Z @ w[1:]
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
 
     def rmse(a: np.ndarray, b: np.ndarray) -> float:
-        """Root-mean-square difference."""
-        return float(np.sqrt(np.mean((a - b) ** 2)))
+        """Root-mean-square difference of two arrays of the same shape.
+
+        Args:
+            a: Predictions (or any array).
+            b: Targets, the same shape as ``a``.
+
+        Returns:
+            sqrt(mean((a - b)^2)).
+
+        Raises:
+            TypeError: If the inputs are not real numeric arrays.
+            ValueError: If shapes differ, inputs are empty or non-finite, or integer
+                values would lose precision when converted for subtraction.
+            FloatingPointError: If arithmetic overflows.
+        """
+        x, y = np.asarray(a), np.asarray(b)
+        if x.shape != y.shape:
+            raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+        if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+            raise TypeError("RMSE requires real numbers")
+        if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("RMSE requires nonempty, finite inputs")
+        # Promote before subtraction. Unsigned differences and integer squares
+        # can wrap without a warning. Preserve the precision of trained models.
+        dtype = np.result_type(x, y, np.float32)
+        if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+            dtype = np.result_type(dtype, np.float64)
+        with np.errstate(over="raise", invalid="raise"):
+            left = x.astype(dtype, casting="same_value", copy=False)
+            right = y.astype(dtype, casting="same_value", copy=False)
+            error = left - right
+            return float(np.sqrt(np.mean(np.square(error))))
+
+    def regression_inputs(Z: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Validate one real target per row before fitting or centering."""
+        if Z.ndim != 2 or y.shape != (len(Z),):
+            raise ValueError("expected a feature matrix and one target per row")
+        return finite_float64(Z, "features"), finite_float64(y, "targets")
+
+    def predict(w: np.ndarray, Z: np.ndarray) -> np.ndarray:
+        """Predictions of the weights [w0, w] on features ``Z``.
+
+        Args:
+            w: Intercept followed by the D weights.
+            Z: Features, shape (N, D).
+
+        Returns:
+            Predictions, shape (N,).
+        """
+        if Z.ndim != 2 or w.shape != (Z.shape[1] + 1,):
+            raise ValueError("expected an intercept and one coefficient per feature")
+        w = finite_float64(w, "coefficients")
+        return w[0] + finite_float64(Z, "features") @ w[1:]
 
     return (
         GROUP_NAMES,
         RAW_NAMES,
+        finite_float64,
         grouped_splits,
         mix_groups,
         predict,
         random_splits,
         raw_features,
         raw_log_age,
+        regression_inputs,
         rmse,
     )
 
@@ -742,18 +808,21 @@ def _(mo):
 
 
 @app.cell
-def _(np, solve_triangular):
+def _(np, regression_inputs, solve_triangular):
     def fit_least_squares(Z: np.ndarray, y: np.ndarray) -> np.ndarray:
         """Weights [w0, w] minimizing ||[1 Z] w - y||^2, via QR (the slide's listing).
 
         Args:
-            Z: Features, shape ``(N, D)``.
-            y: Targets, shape ``(N,)``.
+            Z: Features, shape (N, D).
+            y: Targets, shape (N,).
 
         Returns:
-            Intercept followed by the ``D`` weights, shape ``(D + 1,)``.
+            Intercept followed by the D weights, shape (D + 1,).
         """
+        Z, y = regression_inputs(Z, y)
         A = np.column_stack([np.ones(len(Z)), Z])  # intercept column
+        if A.shape[0] < A.shape[1]:
+            raise ValueError("QR needs at least as many rows as coefficients")
         Q, R = np.linalg.qr(A)  # A = QR, Q^T Q = I
         assert Q.shape == A.shape and R.shape == (A.shape[1],) * 2
         return solve_triangular(R, Q.T @ y)  # R w = Q^T y
@@ -770,6 +839,7 @@ def _(np, solve_triangular):
         Returns:
             Intercept followed by the ``D`` weights.
         """
+        Z, y = regression_inputs(Z, y)
         zbar, ybar = Z.mean(axis=0), float(y.mean())
         U, sig, Vt = np.linalg.svd(Z - zbar, full_matrices=False)
         assert U.shape == (len(Z), len(sig)) and Vt.shape == (len(sig), Z.shape[1])
@@ -788,7 +858,11 @@ def _(np, solve_triangular):
         Returns:
             Intercept and weights **in the original units** of ``Z``.
         """
+        Z, y = regression_inputs(Z, y)
+        if not np.isfinite(lam) or lam <= 0:
+            raise ValueError("ridge requires a finite positive penalty")
         mu, sd = Z.mean(axis=0), Z.std(axis=0)
+        sd[sd == 0] = 1.0  # Constant columns vanish after centering.
         Zs = (Z - mu) / sd
         U, S, Vt = np.linalg.svd(Zs, full_matrices=False)
         ws = Vt.T @ (S / (S**2 + lam) * (U.T @ (y - y.mean())))  # sigma / (sigma^2 + lam)
@@ -917,28 +991,28 @@ def _(Ridge, StandardScaler, df, fit_ridge, mix_groups, np, raw_features, tr0, y
 @app.cell
 def _(
     GROUP_NAMES,
-    GridSearchCV,
     GroupKFold,
-    Lasso,
     MARKERS,
     PALETTE,
     RAW_NAMES,
     StandardScaler,
     df,
+    finite_float64,
     fit_ridge,
     lasso_path,
-    make_pipeline,
     mix_groups,
     np,
     plt,
     raw_features,
+    regression_inputs,
     splits,
     tr0,
     y_all,
 ):
     # Same 14 features as the slide: 8 raw inputs, ln age, then the 5 ratios.
-    _F = np.column_stack([raw_features(df), mix_groups(df)])[tr0]
-    _F = np.column_stack([_F[:, :8], _F[:, 13], _F[:, 8:13]])
+    _all = np.column_stack([raw_features(df), mix_groups(df)])
+    _features = np.column_stack([_all[:, :8], _all[:, 13], _all[:, 8:13]])
+    _F = _features[tr0]
     _names = RAW_NAMES + GROUP_NAMES[5:] + GROUP_NAMES[:5]
     assert _F.shape == (len(tr0), 14) and len(_names) == 14
     _Fs = StandardScaler().fit_transform(_F)
@@ -951,56 +1025,95 @@ def _(
     }
     _order = sorted(_first, key=_first.get, reverse=True)
 
-    # Choose the penalty by grouped 5-fold CV, refitting the scaler inside each fold (the
-    # pipeline), over LassoCV's default grid: 100 penalties from the one that zeroes every
-    # weight down to 1e-3 of it. While the best penalty is the grid's smallest, the grid grows by
-    # one decade at the same spacing, down to 1e-6 (the choice must be bracketed);
-    # a choice still at 1e-6 is the lambda -> 0 limit, least squares.
-    def _lasso_cv(rows: np.ndarray) -> tuple[np.ndarray, int, int]:
-        """Lasso weights at the CV penalty on training rows ``rows``, its index, the grid size."""
-        _Ft = np.column_stack([raw_features(df), mix_groups(df)])[rows]
-        _Ft = np.column_stack([_Ft[:, :8], _Ft[:, 13], _Ft[:, 8:13]])
-        _yt = y_all[rows]
-        _folds = list(GroupKFold(n_splits=5).split(_Ft, groups=df["design"].to_numpy()[rows]))
-        _Fts = StandardScaler().fit_transform(_Ft)
-        _amax = float(np.abs(_Fts.T @ (_yt - _yt.mean())).max() / len(_yt))
-        _step = 3.0 / 99
-        _exps = np.linspace(0.0, -3.0, 100)
-        _scores = np.empty(0)
+    # Extend the grid one decade at a time if the smallest penalty wins.
+    CV_FOLDS = 5
+    LASSO_GRID_N = 100
+    LASSO_GRID_DECADES = 3.0
+    LASSO_LADDER_DECADES = 6.0
+
+    def relative_path(
+        F: np.ndarray, y: np.ndarray, fractions: np.ndarray
+    ) -> tuple[StandardScaler, np.ndarray]:
+        """Fit standardized lasso paths relative to the training rows' zeroing penalty.
+
+        Args:
+            F: Training features.
+            y: One strength per training row.
+            fractions: Positive fractions of the zeroing penalty, in decreasing order.
+
+        Returns:
+            Training scaler and coefficients, one column per fraction.
+        """
+        F, y = regression_inputs(F, y)
+        fractions = finite_float64(fractions, "penalty fractions")
+        if (
+            fractions.ndim != 1
+            or not np.all((fractions > 0) & (fractions <= 1))
+            or np.any(np.diff(fractions) >= 0)
+        ):
+            raise ValueError("expected decreasing penalty fractions in (0, 1]")
+        scaler = StandardScaler().fit(F)
+        X = np.asarray(scaler.transform(F))
+        target = y - y.mean()
+        alpha_max = float(np.abs(X.T @ target).max() / len(y))
+        if not np.isfinite(alpha_max) or alpha_max <= 0:
+            raise ValueError("cannot define relative penalties without a positive zeroing penalty")
+        path = lasso_path(X, target, alphas=alpha_max * fractions, max_iter=100_000, tol=1e-7)
+        return scaler, path[1]
+
+    def lasso_cv(F: np.ndarray, y: np.ndarray, groups: np.ndarray):
+        """Tune a relative penalty by grouped CV, then refit on the full training split.
+
+        Fit both the scaler and the reference penalty separately in each fold. The
+        reference depends on strengths, so using validation rows would leak labels.
+
+        Args:
+            F: Training features, shape (N, D).
+            y: Training targets, shape (N,).
+            groups: Design id of each training row.
+
+        Returns:
+            The relative penalty with the lowest mean validation MSE, its index,
+            the grid size and the standardized coefficients of the final fit.
+        """
+        F, y = regression_inputs(F, y)
+        folds = list(GroupKFold(n_splits=CV_FOLDS).split(F, groups=groups))
+        step = LASSO_GRID_DECADES / (LASSO_GRID_N - 1)
+        exps = np.linspace(0.0, -LASSO_GRID_DECADES, LASSO_GRID_N)
+        scores = np.empty(0)
         while True:
-            _search = GridSearchCV(
-                make_pipeline(StandardScaler(), Lasso(max_iter=100_000)),
-                {"lasso__alpha": _amax * 10.0 ** _exps[len(_scores) :]},
-                cv=_folds,
-                scoring="neg_mean_squared_error",
-                refit=False,
-            ).fit(_Ft, _yt)
-            _scores = np.r_[_scores, _search.cv_results_["mean_test_score"]]
-            _best = int(np.argmax(_scores))
-            assert _best > 0, "the penalty that zeroes every weight cannot be the best"
-            if _best < len(_exps) - 1 or -_exps[-1] >= 6.0 - 1e-9:
+            fractions = 10.0 ** exps[len(scores) :]
+            losses = []
+            for tr, val in folds:
+                scaler, coef = relative_path(F[tr], y[tr], fractions)
+                pred = np.asarray(scaler.transform(F[val])) @ coef + y[tr].mean()
+                losses.append(np.mean((pred - y[val, None]) ** 2, axis=0))
+            scores = np.r_[scores, np.mean(losses, axis=0)]
+            best = int(np.argmin(scores))
+            if best < len(exps) - 1 or -exps[-1] >= LASSO_LADDER_DECADES - 1e-9:
                 break
-            _exps = np.r_[_exps, _exps[-1] - _step * np.arange(1, 34)]
-        _model = make_pipeline(
-            StandardScaler(), Lasso(alpha=_amax * 10.0 ** _exps[_best], max_iter=100_000)
-        )
-        return _model.fit(_Ft, _yt)[-1].coef_, _best, len(_exps)
+            exps = np.r_[exps, exps[-1] - step * np.arange(1, round(1 / step) + 1)]
+        fraction = float(10.0 ** exps[best])
+        _, coef = relative_path(F, y, np.array([fraction]))
+        return {"alpha_rel": fraction, "index": best, "grid_size": len(exps), "coef": coef[:, 0]}
 
     _per_split = []
-    for _a, _ in splits:  # about a minute: 30 splits x 100 penalties x 5 folds
-        _c, _i, _n = _lasso_cv(_a)
-        _per_split.append(([_nm for _nm, _w in zip(_names, _c, strict=True) if _w == 0], _i, _n))
+    _designs = df["design"].to_numpy()
+    for _a, _ in splits:
+        _res = lasso_cv(_features[_a], y_all[_a], _designs[_a])
+        _zeros = [_nm for _nm, _w in zip(_names, _res["coef"], strict=True) if _w == 0]
+        _per_split.append((_zeros, _res["index"], _res["grid_size"]))
     _dropped, _i0, _n0 = _per_split[0]
     _sets = {tuple(_r[0]) for _r in _per_split}
     _kept = [14 - len(_r[0]) for _r in _per_split]
     # Slide "Ridge shrinks the shaky directions" and notes: w/b enters first, then ln age. At the
     # cross-validated penalty lasso drops w/b on the first split (keeps 13 of 14; the penalty is
-    # interior, index 92 of 100) but on only 12 of 30 splits, and the dropped set changes.
+    # interior, index 90 of 100) but on only 11 of 30 splits, and the dropped set changes.
     assert _order[:2] == ["w/b", "ln age"] and _order[2] == "cement"
-    assert (14 - len(_dropped), _dropped, _i0, _n0) == (13, ["w/b"], 92, 100)
-    assert sum("w/b" in _r[0] for _r in _per_split) == 12
-    assert (len(_sets), min(_kept), max(_kept)) == (22, 8, 14)
-    # The grid grew on 3 splits; on 2 the best penalty stayed at 1e-6 (least squares).
+    assert (14 - len(_dropped), _dropped, _i0, _n0) == (13, ["w/b"], 90, 100)
+    assert sum("w/b" in _r[0] for _r in _per_split) == 11
+    assert (len(_sets), min(_kept), max(_kept)) == (24, 8, 14)
+    # The grid grew on 3 splits; on 2 the best penalty stayed at 1e-6 of the zeroing penalty.
     assert sum(_r[2] > 100 for _r in _per_split) == 3
     assert sum(_r[1] == _r[2] - 1 for _r in _per_split) == 2
     print(
@@ -1049,9 +1162,11 @@ def _(mo):
     mo.md(r"""
     **Reading the paths.** Read each panel from left (strong penalty) to right (weak). Lasso
     admits $w/b$ first, then $\ln$ age, then cement: under a strong penalty it picks the physics.
-    At the penalty chosen by cross-validation with designs held out, though, it drops $w/b$ on
-    the first split (it keeps 13 of the 14), and on only 12 of the 30 splits: the dropped set
-    changes from split to split (22 different sets, 8 to 14 features kept). With correlated
+    Inside each training fold we fit the scaler and compute the penalty that zeros every
+    coefficient. We compare the same fractions of that penalty across folds, then recompute
+    the scale on all training designs. At the selected fraction, lasso drops $w/b$ on
+    the first split (it keeps 13 of the 14), and on only 11 of the 30 splits: the dropped set
+    changes from split to split (24 different sets, 8 to 14 features kept). With correlated
     features, *which* one lasso keeps is unstable (Zou & Hastie, 2005); don't read a dropped
     feature as "irrelevant". Ridge never sets a weight to zero; it shrinks correlated weights
     together.
@@ -1775,9 +1890,9 @@ def _(
     _fam = pd.concat([df.loc[[P_ROW]]] * len(_cem), ignore_index=True)
     _fam["cement"] = _cem
     _curve = predict(w_groups, mix_groups(_fam))
-    assert np.all(np.diff(_curve) > 0), "prediction should rise with cement"
-    # np.interp clamps outside the curve: both targets must lie on it.
-    assert _curve[0] < FC < FC + _margin < _curve[-1]
+    # np.interp would silently clamp either target outside the prediction range.
+    if not np.all(np.diff(_curve) > 0) or not _curve[0] < FC < FC + _margin < _curve[-1]:
+        raise ValueError("both strength targets must lie on an increasing prediction curve")
     _c50, _c90 = float(np.interp(FC, _curve, _cem)), float(np.interp(FC + _margin, _curve, _cem))
     _water = float(df.at[P_ROW, "water"])
     # Slide "Uncertainty costs cement", the vote, and "Use the line inside the data only".
@@ -2088,8 +2203,8 @@ def _(mo):
             "Q6. Lasso at its cross-validated penalty dropped w/b. Is w/b irrelevant?": mo.md(
                 r"""
                 No. Under a strong penalty lasso admits $w/b$ first. At the CV penalty it drops
-                $w/b$ on 12 of the 30 splits, and the dropped set changes from split to split
-                (22 different sets): with correlated features which one lasso keeps is unstable
+                $w/b$ on 11 of the 30 splits, and the dropped set changes from split to split
+                (24 different sets): with correlated features which one lasso keeps is unstable
                 (Zou & Hastie, 2005). A zero weight means "not needed given the others, in this
                 sample", not "irrelevant".
                 """

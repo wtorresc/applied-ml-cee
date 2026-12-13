@@ -189,10 +189,10 @@ gives ridge with lambda = sigma^2 / tau^2. Choose lambda by cross-validation wit
 out. Here ridge does not lower the error (7.55 MPa with lambda chosen inside each split,
 median 3.16; the 2 splits that pick the grid's smallest penalty are at the least-squares
 limit): at lambda = 3.16 it shrinks even the weakest direction of the six groups by only 4.8%.
-Its value today is stability, which the Break-it step shows. At its cross-validated penalty,
-lasso drops w/b on the first split (it keeps 13 of 14) but on only 12 of 30 splits; the
-dropped set changes from split to split (22 different sets, 8 to 14 features kept). With
-correlated features, which one lasso keeps is unstable (Zou & Hastie, 2005).
+Ridge stabilizes the fit. For lasso, tune a fraction of the penalty that zeros all weights
+in each training fold. Lasso drops w/b on the first split (13 of 14 kept) and on 11 of 30
+splits overall. We saw 24 different dropped sets and 8 to 14 features kept. Selection among
+correlated features is unstable (Zou & Hastie, 2005).
 Penalize large weights: minimize ||Xw - y||^2 + lambda ||w||^2. Unique for every lambda > 0, even
 with a dependent column. Along singular direction i the fit shrinks by sigma_i^2 / (sigma_i^2 +
 lambda): directions the data barely span shrink most (Hoerl & Kennard, 1970). Standardize first,

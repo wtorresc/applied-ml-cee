@@ -13,24 +13,34 @@ design-grouped splits, and encoder as Lecture 2, so the numbers connect.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from mpl_toolkits.mplot3d import axis3d
 from scipy.linalg import solve_triangular
-from sklearn.linear_model import Lasso, LinearRegression, Ridge, lasso_path
-from sklearn.model_selection import GridSearchCV, GroupKFold
+from sklearn.linear_model import LinearRegression, Ridge, lasso_path
+from sklearn.model_selection import GroupKFold
 from sklearn.neighbors import KNeighborsRegressor
-from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import aml_style
 import title_art
-from common import parse_out_dir, rmse, rnd, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    finite_float64,
+    parse_out_dir,
+    rmse,
+    rnd,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 from concrete import (
     CONCRETE_INGREDIENTS,
     FC,
@@ -119,6 +129,13 @@ ENCODERS: Final[Mapping[str, Encoder]] = MappingProxyType(
 # Solvers
 
 
+def regression_inputs(Z: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate one real target per row before fitting or centering."""
+    if Z.ndim != 2 or y.shape != (len(Z),):
+        raise ValueError("expected a feature matrix and one target per row")
+    return finite_float64(Z, "features"), finite_float64(y, "targets")
+
+
 def fit_least_squares(Z: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Weights [w0, w] minimizing ||[1 Z] w - y||^2, via QR (the slide's listing).
 
@@ -129,7 +146,10 @@ def fit_least_squares(Z: np.ndarray, y: np.ndarray) -> np.ndarray:
     Returns:
         Intercept followed by the D weights, shape (D + 1,).
     """
+    Z, y = regression_inputs(Z, y)
     A = np.column_stack([np.ones(len(Z)), Z])  # intercept column
+    if A.shape[0] < A.shape[1]:
+        raise ValueError("QR needs at least as many rows as coefficients")
     Q, R = np.linalg.qr(A)  # A = QR, Q^T Q = I
     assert Q.shape == A.shape and R.shape == (A.shape[1],) * 2
     return solve_triangular(R, Q.T @ y)  # R w = Q^T y
@@ -148,6 +168,7 @@ def fit_normal_inverse(Z: np.ndarray, y: np.ndarray) -> np.ndarray:
     Raises:
         numpy.linalg.LinAlgError: If X^T X is exactly singular in floating point.
     """
+    Z, y = regression_inputs(Z, y)
     A = np.column_stack([np.ones(len(Z)), Z])
     return np.linalg.inv(A.T @ A) @ A.T @ y
 
@@ -162,6 +183,7 @@ def fit_lstsq(Z: np.ndarray, y: np.ndarray) -> np.ndarray:
     Returns:
         Intercept followed by the D weights, shape (D + 1,).
     """
+    Z, y = regression_inputs(Z, y)
     A = np.column_stack([np.ones(len(Z)), Z])
     w, *_ = np.linalg.lstsq(A, y, rcond=None)
     return w
@@ -177,7 +199,10 @@ def predict(w: np.ndarray, Z: np.ndarray) -> np.ndarray:
     Returns:
         Predictions, shape (N,).
     """
-    return w[0] + Z @ w[1:]
+    if Z.ndim != 2 or w.shape != (Z.shape[1] + 1,):
+        raise ValueError("expected an intercept and one coefficient per feature")
+    w = finite_float64(w, "coefficients")
+    return w[0] + finite_float64(Z, "features") @ w[1:]
 
 
 def ridge_standardized(Z: np.ndarray, y: np.ndarray, alpha: float) -> tuple[Ridge, StandardScaler]:
@@ -191,6 +216,9 @@ def ridge_standardized(Z: np.ndarray, y: np.ndarray, alpha: float) -> tuple[Ridg
     Returns:
         The fitted ridge model and the scaler fitted on ``Z``.
     """
+    Z, y = regression_inputs(Z, y)
+    if not np.isfinite(alpha) or alpha <= 0:
+        raise ValueError("ridge requires a finite positive penalty")
     scaler = StandardScaler().fit(Z)
     return Ridge(alpha=alpha).fit(scaler.transform(Z), y), scaler
 
@@ -202,7 +230,7 @@ def ridge_cv_alpha(
 
     A choice at the grid's lower edge is accepted only as the lambda -> 0 limit (least
     squares): the smallest penalty must shrink every direction of the standardized training
-    features by less than ``RIDGE_LIMIT_TOL``, so a smaller penalty could not change the fit.
+    features by less than ``RIDGE_LIMIT_TOL``, limiting the change in fitted values.
 
     Args:
         Z: Training features, shape (N, D).
@@ -217,9 +245,13 @@ def ridge_cv_alpha(
         ValueError: If the choice is the grid's largest penalty (the grid does not bracket the
             optimum), or the smallest one while that penalty still shrinks the fit.
     """
+    Z, y = regression_inputs(Z, y)
+    penalties = finite_float64(np.asarray(alphas), "ridge penalties")
+    if penalties.ndim != 1 or (penalties <= 0).any() or (np.diff(penalties) <= 0).any():
+        raise ValueError("ridge penalties must be positive and strictly increasing")
     folds = list(GroupKFold(n_splits=CV_FOLDS).split(Z, groups=groups))
     cv_err = []
-    for alpha in alphas:
+    for alpha in penalties:
         errs = []
         for a, b in folds:
             model, sc = ridge_standardized(Z[a], y[a], alpha)
@@ -230,7 +262,7 @@ def ridge_cv_alpha(
         raise ValueError(f"ridge CV chose the grid's largest penalty, {alphas[-1]:g}")
     if best == 0:
         zs = StandardScaler().fit_transform(Z)
-        ev_min = float(np.linalg.eigvalsh(zs.T @ zs).min())
+        ev_min = max(0.0, float(np.linalg.eigvalsh(zs.T @ zs).min()))
         if alphas[0] / (ev_min + alphas[0]) >= RIDGE_LIMIT_TOL:
             raise ValueError(f"ridge CV chose {alphas[0]:g}, which still shrinks the fit")
     return float(alphas[best])
@@ -329,13 +361,13 @@ def attempt_mixes(
         {
             "letter": letter,
             "row": r,
-            "cement": round(float(df.at[r, "cement"]), 1),
-            "water": round(float(df.at[r, "water"]), 1),
+            "cement": round(float(df["cement"].iloc[r]), 1),
+            "water": round(float(df["water"].iloc[r]), 1),
             "wc": float(xi),
             "mpa": float(fi),
             "lnf": round(float(li), 3),
-            "coarse": round(float(df.at[r, "coarse_agg"]), 1),
-            "fine": round(float(df.at[r, "fine_agg"]), 1),
+            "coarse": round(float(df["coarse_agg"].iloc[r]), 1),
+            "fine": round(float(df["fine_agg"].iloc[r]), 1),
         }
         for (letter, r), xi, fi, li in zip(ATTEMPT_ROWS.items(), x, mpa, lnf, strict=True)
     ]
@@ -355,11 +387,11 @@ def attempt_rows(
         The rows of A-D and the row of P.
     """
     rows = list(ATTEMPT_ROWS.values())
-    sub = df.loc[rows]
+    sub = df.iloc[rows]
     assert set(rows) <= set(train) and PROPOSED_ROW in set(test)
     assert (sub["age"] == 28).all() and np.allclose(sub["water"], ATTEMPT_WATER)
     assert (sub[["slag", "fly_ash", "superplasticizer"]] == 0).all().all()
-    p = df.loc[PROPOSED_ROW]
+    p = df.iloc[PROPOSED_ROW]
     assert p["age"] == 28 and p[["slag", "fly_ash", "superplasticizer"]].eq(0).all()
     return sub, p
 
@@ -551,7 +583,23 @@ def verify_listing(df: pd.DataFrame, train: np.ndarray, test: np.ndarray) -> dic
     return out
 
 
-def trace(df: pd.DataFrame, train: np.ndarray) -> dict[str, object]:
+class Trace(TypedDict):
+    """Reported values and full precision terms for the worked prediction."""
+
+    z: dict[str, float]
+    intercept: float
+    terms: dict[str, float]
+    pred: float
+    y: float
+    err: float
+    _z: dict[str, float]
+    _terms: dict[str, float]
+    _intercept: float
+    _pred: float
+    _y: float
+
+
+def trace(df: pd.DataFrame, train: np.ndarray) -> Trace:
     """Follow the proposed mix P through the six-group least-squares model of the first split.
 
     Args:
@@ -589,7 +637,7 @@ def trace(df: pd.DataFrame, train: np.ndarray) -> dict[str, object]:
 # Break it
 
 
-def features_rmse(df: pd.DataFrame, out_dir: Path, floor: dict[str, object]) -> dict[str, object]:
+def features_rmse(df: pd.DataFrame, out_dir: Path, floor: dict[str, float]) -> dict[str, object]:
     """Least squares on three encoders, designs held out, bracketed by the mean and the floor.
 
     Also: ridge with lambda chosen inside each training split (grouped 5-fold CV), the random
@@ -703,60 +751,81 @@ def lasso_features(df: pd.DataFrame, rows: np.ndarray) -> tuple[np.ndarray, list
     return F, names
 
 
-def lasso_cv(F: np.ndarray, y: np.ndarray, groups: np.ndarray) -> dict[str, object]:
-    """Lasso's penalty by grouped 5-fold CV over a bracketing grid, and the weights it keeps.
+class LassoResult(TypedDict):
+    """Coefficients at the selected relative penalty and its grid position."""
 
-    The grid starts as LassoCV's default: ``LASSO_GRID_N`` penalties from the one that zeroes
-    every weight down to ``LASSO_GRID_DECADES`` decades below it, at a fixed log spacing. While
-    the best penalty is the smallest, the grid grows by one decade at that spacing, down to
-    ``LASSO_LADDER_DECADES``; a choice still at that floor is the lambda -> 0 limit (least
-    squares). The scaler is refitted inside each fold (a pipeline).
+    alpha_rel: float
+    index: int
+    grid_size: int
+    coef: np.ndarray
+
+
+def relative_path(
+    F: np.ndarray, y: np.ndarray, fractions: np.ndarray
+) -> tuple[StandardScaler, np.ndarray]:
+    """Fit standardized lasso paths relative to the training rows' zeroing penalty.
 
     Args:
-        F: Training features, shape (N, D), in their own units.
+        F: Training features.
+        y: One strength per training row.
+        fractions: Positive fractions of the zeroing penalty, in decreasing order.
+
+    Returns:
+        Training scaler and coefficients, one column per fraction.
+    """
+    F, y = regression_inputs(F, y)
+    fractions = finite_float64(fractions, "penalty fractions")
+    if (
+        fractions.ndim != 1
+        or not np.all((fractions > 0) & (fractions <= 1))
+        or np.any(np.diff(fractions) >= 0)
+    ):
+        raise ValueError("expected decreasing penalty fractions in (0, 1]")
+    scaler = StandardScaler().fit(F)
+    X = np.asarray(scaler.transform(F))
+    target = y - y.mean()
+    alpha_max = float(np.abs(X.T @ target).max() / len(y))
+    if not np.isfinite(alpha_max) or alpha_max <= 0:
+        raise ValueError("cannot define relative penalties without a positive zeroing penalty")
+    path = lasso_path(X, target, alphas=alpha_max * fractions, max_iter=100_000, tol=1e-7)
+    return scaler, path[1]
+
+
+def lasso_cv(F: np.ndarray, y: np.ndarray, groups: np.ndarray) -> LassoResult:
+    """Tune a relative penalty by grouped CV, then refit on the full training split.
+
+    Fit both the scaler and the reference penalty separately in each fold. The
+    reference depends on strengths, so using validation rows would leak labels.
+
+    Args:
+        F: Training features, shape (N, D).
         y: Training targets, shape (N,).
         groups: Design id of each training row.
 
     Returns:
-        The chosen penalty relative to the largest (``alpha_rel``), its grid index and the
-        grid's size, whether it is the lambda -> 0 limit, and the weights of the refitted model.
-
-    Raises:
-        ValueError: If the best penalty is the largest one (every weight zero).
+        The relative penalty with the lowest mean validation MSE, its index,
+        the grid size and the standardized coefficients of the final fit.
     """
+    F, y = regression_inputs(F, y)
     folds = list(GroupKFold(n_splits=CV_FOLDS).split(F, groups=groups))
-    Fs = StandardScaler().fit_transform(F)
-    alpha_max = float(np.abs(Fs.T @ (y - y.mean())).max() / len(y))
-    step = LASSO_GRID_DECADES / (LASSO_GRID_N - 1)  # decades between grid points
-    exps = np.linspace(0.0, -LASSO_GRID_DECADES, LASSO_GRID_N)  # as np.logspace builds it
+    step = LASSO_GRID_DECADES / (LASSO_GRID_N - 1)
+    exps = np.linspace(0.0, -LASSO_GRID_DECADES, LASSO_GRID_N)
     scores = np.empty(0)
     while True:
-        new = exps[len(scores) :]
-        search = GridSearchCV(
-            make_pipeline(StandardScaler(), Lasso(max_iter=100_000)),
-            {"lasso__alpha": alpha_max * 10.0**new},
-            cv=folds,
-            scoring="neg_mean_squared_error",
-            refit=False,
-        ).fit(F, y)
-        scores = np.r_[scores, search.cv_results_["mean_test_score"]]
-        best = int(np.argmax(scores))  # first of any ties, as GridSearchCV ranks them
-        if best == 0:
-            raise ValueError("lasso CV chose the penalty that zeroes every weight")
+        fractions = 10.0 ** exps[len(scores) :]
+        losses = []
+        for tr, val in folds:
+            scaler, coef = relative_path(F[tr], y[tr], fractions)
+            pred = np.asarray(scaler.transform(F[val])) @ coef + y[tr].mean()
+            losses.append(np.mean((pred - y[val, None]) ** 2, axis=0))
+        scores = np.r_[scores, np.mean(losses, axis=0)]
+        best = int(np.argmin(scores))
         if best < len(exps) - 1 or -exps[-1] >= LASSO_LADDER_DECADES - 1e-9:
             break
         exps = np.r_[exps, exps[-1] - step * np.arange(1, round(1 / step) + 1)]
-    model = make_pipeline(
-        StandardScaler(), Lasso(alpha=alpha_max * 10.0 ** exps[best], max_iter=100_000)
-    )
-    coef = model.fit(F, y)[-1].coef_
-    return {
-        "alpha_rel": float(10.0 ** exps[best]),
-        "index": best,
-        "grid_size": int(len(exps)),
-        "limit": best == len(exps) - 1,
-        "coef": coef,
-    }
+    fraction = float(10.0 ** exps[best])
+    _, coef = relative_path(F, y, np.array([fraction]))
+    return {"alpha_rel": fraction, "index": best, "grid_size": len(exps), "coef": coef[:, 0]}
 
 
 def lasso_order(df: pd.DataFrame, splits: Splits) -> dict[str, object]:
@@ -781,43 +850,43 @@ def lasso_order(df: pd.DataFrame, splits: Splits) -> dict[str, object]:
     F, names = lasso_features(df, train)
     y = strength[train]
     Fs = StandardScaler().fit_transform(F)
-    alphas, coefs, _ = lasso_path(Fs, y - y.mean(), n_alphas=400, eps=1e-4)
+    path = lasso_path(Fs, y - y.mean(), n_alphas=400, eps=1e-4)
+    alphas, coefs = path[0], path[1]
     first = {
         n: float(alphas[np.flatnonzero(coefs[j])[0]])
         for j, n in enumerate(names)
         if np.any(coefs[j])
     }
-    order = sorted(first, key=first.get, reverse=True)
-    per_split = []
+    order = sorted(first, key=first.__getitem__, reverse=True)
+    per_split: list[LassoResult] = []
+    dropped_sets: list[tuple[str, ...]] = []
     for tr, _ in splits:
         Ft, _ = lasso_features(df, tr)
         res = lasso_cv(Ft, strength[tr], designs[tr])
-        dropped = [n for n, c in zip(names, res["coef"], strict=True) if c == 0]
-        per_split.append({**res, "dropped": dropped})
+        per_split.append(res)
+        dropped_sets.append(tuple(n for n, c in zip(names, res["coef"], strict=True) if c == 0))
     s0 = per_split[0]
     if s0["index"] in (0, s0["grid_size"] - 1):
         raise ValueError("the first split's lasso penalty is not interior to its grid")
-    sets: dict[tuple[str, ...], int] = {}
-    for r in per_split:
-        sets[tuple(r["dropped"])] = sets.get(tuple(r["dropped"]), 0) + 1
-    kept = [len(names) - len(r["dropped"]) for r in per_split]
+    sets = Counter(dropped_sets)
+    kept = [len(names) - len(dropped) for dropped in dropped_sets]
     return {
         "order": order,
         "first_two": order[:2],
         "cv_kept": kept[0],
-        "cv_dropped": s0["dropped"],
+        "cv_dropped": list(dropped_sets[0]),
         "cv_index": s0["index"],
         "cv_grid_size": s0["grid_size"],
         "splits": {
             "n": len(per_split),
-            "wb_dropped": sum("w/b" in r["dropped"] for r in per_split),
+            "wb_dropped": sum("w/b" in dropped for dropped in dropped_sets),
             "distinct_sets": len(sets),
             "most_common_set_splits": max(sets.values()),
             "kept_min": min(kept),
             "kept_max": max(kept),
-            "none_dropped": sum(not r["dropped"] for r in per_split),
+            "none_dropped": sets[()],
             "grid_extended": sum(r["grid_size"] > LASSO_GRID_N for r in per_split),
-            "lambda_to_zero": sum(bool(r["limit"]) for r in per_split),
+            "at_grid_floor": sum(r["index"] == r["grid_size"] - 1 for r in per_split),
         },
     }
 
@@ -850,6 +919,8 @@ def collinear_fits(
             weights[name].append(float(w[1 + cem]))
             errs[name].append(rmse(predict(w, M[te]), y[te]))
         model, sc = ridge_standardized(Xb[tr], y[tr], RIDGE_COLLINEAR_ALPHA)
+        if not isinstance(sc.scale_, np.ndarray):
+            raise RuntimeError("missing fitted scales for ridge coefficients")
         weights["ridge"].append(float(model.coef_[cem] / sc.scale_[cem]))
         errs["ridge"].append(rmse(model.predict(sc.transform(Xb[te])), y[te]))
     return weights, errs
@@ -975,10 +1046,17 @@ def design_bootstrap(
         ``bias_ci``: the raw-with-ln-age model's mean error; ``rmse_gap_ci``: its RMSE minus the
         groups model's; each as [low, high] at ``CI_LEVEL``, MPa.
     """
+    y_te = finite_float64(y_te, "held-out strengths")
+    if y_te.ndim != 1 or designs.shape != y_te.shape or pd.isna(designs).any():
+        raise ValueError("expected one design per held-out strength")
+    raw = finite_float64(preds["raw, ln age"], "raw predictions")
+    grouped = finite_float64(preds["Lecture 2 groups"], "grouped predictions")
+    if raw.shape != y_te.shape or grouped.shape != y_te.shape:
+        raise ValueError("expected one prediction per held-out strength")
     ids, inv = np.unique(designs, return_inverse=True)
     n_rows = np.bincount(inv).astype(float)
-    err_raw = preds["raw, ln age"] - y_te
-    err_grp = preds["Lecture 2 groups"] - y_te
+    err_raw = raw - y_te
+    err_grp = grouped - y_te
     sum_raw = np.bincount(inv, weights=err_raw)
     sse_raw = np.bincount(inv, weights=err_raw**2)
     sse_grp = np.bincount(inv, weights=err_grp**2)
@@ -1260,7 +1338,7 @@ def cement_margin(df: pd.DataFrame, train: np.ndarray, out_dir: Path) -> dict[st
         and the counts and checks behind them.
 
     Raises:
-        AssertionError: If the family's prediction does not rise with cement, or a target lies
+        ValueError: If the family's prediction does not rise with cement, or a target lies
             off the curve (``np.interp`` would clamp).
     """
     y = df["strength"].to_numpy()
@@ -1280,14 +1358,15 @@ def cement_margin(df: pd.DataFrame, train: np.ndarray, out_dir: Path) -> dict[st
     fam = pd.concat([base] * len(cem), ignore_index=True)
     fam["cement"] = cem
     pred = predict(w, mix_groups(fam))
-    assert np.all(np.diff(pred) > 0), "prediction should rise with cement"
-    # np.interp clamps outside the curve: both targets must lie on it.
-    assert pred[0] < FC < FC + margin < pred[-1], (pred[0], FC + margin, pred[-1])
+    # np.interp would silently clamp either target outside the prediction range.
+    if not np.all(np.diff(pred) > 0) or not pred[0] < FC < FC + margin < pred[-1]:
+        raise ValueError("both strength targets must lie on an increasing prediction curve")
     c50 = float(np.interp(FC, pred, cem))
     c90 = float(np.interp(FC + margin, pred, cem))
     water = float(base["water"].iloc[0])
     margin_figure(df, cem, pred, margin=margin, cement=(c50, c90), water=water, out_dir=out_dir)
     return {
+        "percentile": 100 * MARGIN_QUANTILE,
         "margin": rnd(margin, 1),
         "n_tests": int(len(over)),
         "n_distinct_tests": int(len(np.unique(rows))),
@@ -1425,7 +1504,7 @@ def lecture2_reference(df: pd.DataFrame) -> dict[str, float]:
     }
 
 
-def repeat_floor(df: pd.DataFrame) -> dict[str, object]:
+def repeat_floor(df: pd.DataFrame) -> dict[str, float]:
     """Median standard deviation of repeat tests (one mix, one age, different strengths).
 
     Args:
@@ -1442,9 +1521,7 @@ def repeat_floor(df: pd.DataFrame) -> dict[str, object]:
     }
 
 
-def tex_macros(
-    att: dict[str, object], tr: dict[str, object], ver: dict[str, object]
-) -> dict[str, str]:
+def tex_macros(att: dict[str, object], tr: Trace, ver: dict[str, object]) -> dict[str, str]:
     """The trace of the proposed mix as LaTeX macros for the TikZ diagram.
 
     Args:
@@ -1456,7 +1533,7 @@ def tex_macros(
         Macro name to LaTeX text, every number formatted once from its raw value.
     """
     p, z, t = att["proposed"], tr["_z"], tr["_terms"]
-    assert isinstance(p, dict) and isinstance(z, dict) and isinstance(t, dict)
+    assert isinstance(p, dict)
     pred, meas = float(tr["_pred"]), float(tr["_y"])
     return {
         "XCement": tex_num(p["cement"], "g"),
@@ -1627,8 +1704,7 @@ def bowl_figure(att: dict[str, object], out_dir: Path) -> dict[str, object]:
         aml_style.surface3d(ax, A, B, np.minimum(L, zmax), cmap="cividis", vmax=zmax)
         ax.contour(A, B, L, levels=[0.05, 0.2, 0.6, 1.5], zdir="z", offset=0,
                    colors=aml_style.MUTED, linewidths=1.0, zorder=0)  # fmt: skip
-        ax.scatter([wk[0]], [wk[1]], [float(((X @ wk - y) ** 2).sum())], s=60, color="white",
-                   edgecolor=aml_style.INK, zorder=5)  # fmt: skip
+        aml_style.point3d(ax, wk[0], wk[1], float(((X @ wk - y) ** 2).sum()), size=60, zorder=5)
         ax.set(zlim=(0, zmax), zticks=[0, 1, 2, 3])
         ax.set_xlabel("intercept", labelpad=6, fontsize=12)  # clear of the tick numbers
         ax.set_ylabel("slope b", labelpad=6, fontsize=12)
@@ -1665,7 +1741,8 @@ def projection_figure(out_dir: Path) -> None:
         (yhat, aml_style.PALETTE[0], r"$X\hat{\mathbf{w}}$", (0.08, 0.0, -0.12)),
     ):  # below the tip, off the right angle
         ax.quiver(0, 0, 0, *v, color=color, lw=2.6, arrow_length_ratio=0.08)
-        ax.text(*(v + off), label, fontsize=17, color=color, path_effects=stroke)
+        x, y_pos, z = v + off
+        ax.text(x, y_pos, z, label, fontsize=17, color=color, path_effects=stroke)
     ax.plot(*np.column_stack([yhat, y]), color=aml_style.PALETTE[1], lw=2.6, ls="--")
     ax.text2D(0.79, 0.50, r"$\mathbf{y}-X\hat{\mathbf{w}}$", transform=ax.transAxes,
               fontsize=15, color=aml_style.PALETTE[1], path_effects=stroke)  # fmt: skip
@@ -1674,12 +1751,15 @@ def projection_figure(out_dir: Path) -> None:
     ax.plot(*corner.T, color=aml_style.PALETTE[1], lw=1.4)
     for v, name in ((c1, "column 1"), (c2, "column 2")):
         ax.quiver(0, 0, 0, *(0.55 * v), color=aml_style.MUTED, lw=1.6, arrow_length_ratio=0.15)
-        ax.text(*(0.6 * v), name, fontsize=11, color=aml_style.MUTED)
+        x, y_pos, z = 0.6 * v
+        ax.text(x, y_pos, z, name, fontsize=11, color=aml_style.MUTED)
     ax.text2D(0.52, 0.12, "plane of the columns of X", transform=ax.transAxes, fontsize=12,
               color=aml_style.PALETTE[0])  # fmt: skip
     ax.set(xlim=(0, 1.2), ylim=(0, 1.2), zlim=(0, 1.0), xticks=[], yticks=[], zticks=[])
     aml_style.style3d(ax, elev=20, azim=-55)
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+        if not isinstance(axis, axis3d.Axis):
+            raise TypeError("expected a 3D axis")
         axis.set_pane_color((1, 1, 1, 0))
         axis.line.set_color((1, 1, 1, 0))
     ax.grid(False)
@@ -1731,11 +1811,10 @@ def trough_figure(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
             t = np.linspace(-half[0], half[0], 50)
             ax.plot(centre[0] + t, centre[1] - t, np.full_like(t, L.min()),
                     color=aml_style.PALETTE[1], lw=2.6, zorder=5)  # fmt: skip
-            ax.scatter([b / 2], [b / 2], [L.min()], s=60, color="white", edgecolor=aml_style.INK,
-                       zorder=6)  # fmt: skip
+            aml_style.point3d(ax, b / 2, b / 2, L.min(), size=60, zorder=6)
         else:
             Lr = (float(((X @ w_ridge - y) ** 2).sum()) + pen * float(w_ridge @ w_ridge)) / n
-            ax.scatter(*w_ridge, [Lr], s=60, color="white", edgecolor=aml_style.INK, zorder=6)
+            aml_style.point3d(ax, w_ridge[0], w_ridge[1], Lr, size=60, zorder=6)
         ax.set_xlabel("weight 1", labelpad=8, fontsize=12)  # clear of the tick numbers
         ax.set_ylabel("weight 2", labelpad=8, fontsize=12)
         ax.tick_params(labelsize=9)
@@ -1770,7 +1849,7 @@ def paths_figure(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     w_ls = np.linalg.lstsq(Z, y, rcond=None)[0]
     lams = np.logspace(-2, 5, 200)
     ridge = np.array([np.linalg.solve(Z.T @ Z + lam * np.eye(2), Z.T @ y) for lam in lams])
-    _, coefs, _ = lasso_path(Z, y, n_alphas=200)
+    coefs = lasso_path(Z, y, n_alphas=200)[1]
     lasso = coefs.T  # (alphas, 2), from zero to least squares
     g = np.linspace(-10, 2, 200), np.linspace(-3, 9, 200)
     A, B = np.meshgrid(*g)

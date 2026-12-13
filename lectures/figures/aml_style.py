@@ -138,6 +138,22 @@ def box3d(
     ax.set_box_aspect(aspect, zoom=zoom)  # pyright: ignore[reportArgumentType]
 
 
+def point3d(ax: Axes3D, x: float, y: float, z: float, *, size: int, zorder: int) -> None:
+    """Mark a loss value on a 3D surface without rounding its height."""
+    if not np.isfinite([x, y, z]).all():
+        raise ValueError("a 3D marker needs finite coordinates")
+    # Matplotlib annotates zs as int, but these losses are continuous.
+    ax.scatter(
+        [x],
+        [y],
+        zs=z,  # pyright: ignore[reportArgumentType]
+        s=size,
+        color="white",
+        edgecolor=INK,
+        zorder=zorder,
+    )
+
+
 def surface3d(
     ax: Axes3D,
     X: np.ndarray,
