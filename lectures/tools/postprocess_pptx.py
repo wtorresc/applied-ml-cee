@@ -97,6 +97,12 @@ def _child(el: ET.Element, tag: str) -> ET.Element | None:
     return el.find(_q(tag))
 
 
+def _math_char(props: ET.Element | None, name: str, default: str) -> str:
+    """Read an OMML character, preserving an explicitly empty delimiter."""
+    char = props.find(_q(name)) if props is not None else None
+    return char.get(_q("val"), default) if char is not None else default
+
+
 def linear(el: ET.Element | None) -> str:  # noqa: PLR0911, PLR0912 (one branch per tag)
     """Render an OMML element as linear Unicode text (approximate, for fallbacks only).
 
@@ -125,9 +131,7 @@ def linear(el: ET.Element | None) -> str:  # noqa: PLR0911, PLR0912 (one branch 
     if tag == "rad":
         return f"√({linear(_child(el, 'e'))})"
     if tag == "nary":
-        pr = _child(el, "naryPr")
-        chr_el = pr.find(_q("chr")) if pr is not None else None
-        op = chr_el.get(_q("val")) if chr_el is not None else "∫"
+        op = _math_char(_child(el, "naryPr"), "chr", "∫")
         sub, sup = linear(_child(el, "sub")), linear(_child(el, "sup"))
         return (
             op
@@ -138,13 +142,9 @@ def linear(el: ET.Element | None) -> str:  # noqa: PLR0911, PLR0912 (one branch 
         )
     if tag == "d":
         pr = _child(el, "dPr")
-        get = lambda name, default: (  # noqa: E731
-            pr.find(_q(name)).get(_q("val"), default)
-            if pr is not None and pr.find(_q(name)) is not None
-            else default
-        )
-        # OMML defaults (as in math_fallback.omml_latex): ( and ), separated by |.
-        beg, end, sep = get("begChr", "("), get("endChr", ")"), get("sepChr", "|")
+        beg = _math_char(pr, "begChr", "(")
+        end = _math_char(pr, "endChr", ")")
+        sep = _math_char(pr, "sepChr", "|")
         return beg + sep.join(linear(e) for e in el.findall(_q("e"))) + end
     if tag in {"limLow", "limUpp"}:
         lim = linear(_child(el, "lim"))
@@ -152,9 +152,7 @@ def linear(el: ET.Element | None) -> str:  # noqa: PLR0911, PLR0912 (one branch 
     if tag == "func":
         return linear(_child(el, "fName")) + " " + linear(_child(el, "e"))
     if tag == "acc":
-        pr = _child(el, "accPr")
-        chr_el = pr.find(_q("chr")) if pr is not None else None
-        accent = chr_el.get(_q("val")) if chr_el is not None else "̂"
+        accent = _math_char(_child(el, "accPr"), "chr", "̂")
         return linear(_child(el, "e")) + accent
     if tag == "bar":
         return linear(_child(el, "e")) + "̅"
@@ -859,7 +857,10 @@ def math_boxes(xml: str, slide: str, layout: str, master: str, where: str) -> li
     for block in re.findall(r"<mc:AlternateContent\b.*?</mc:AlternateContent>", xml, re.S):
         if "<mc:Fallback" in block or "<a14:m>" not in block:
             continue
-        sp = re.search(r"<mc:Choice[^>]*>(.*)</mc:Choice>", block, re.S).group(1)
+        choice = re.search(r"<mc:Choice[^>]*>(.*)</mc:Choice>", block, re.S)
+        if choice is None:
+            raise ValueError(f"{where}: equation is missing its alternate content choice")
+        sp = choice.group(1)
         key = _ph_key(sp)
         rect = _rect(sp) or (_resolve(key, lay_ph, mas_ph) if key else None)
         if rect is None:
@@ -873,6 +874,8 @@ def math_boxes(xml: str, slide: str, layout: str, master: str, where: str) -> li
             latex = box_latex(sp, body_levels(master, lay_sp), None)
         linear_sp = re.sub(r"<a14:m>.*?</a14:m>", lambda f: _math_run(f.group(0)), sp, flags=re.S)
         cnv = re.search(r'<p:cNvPr id="(\d+)" name="([^"]*)"', sp)
+        if cnv is None:
+            raise ValueError(f"{where}: equation shape is missing its ID or name")
         found.append(
             MathBox(
                 slide=slide,
@@ -928,7 +931,7 @@ def check_code(markdown: Path) -> None:
 
 def main() -> None:
     """Command-line entry point."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("raw", type=Path)
     parser.add_argument("markdown", type=Path)
     parser.add_argument("out", type=Path)

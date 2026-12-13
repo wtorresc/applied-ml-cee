@@ -14,6 +14,7 @@ import check_estimators
 import diff_numbers
 import export_notebooks
 import nbformat
+import postprocess_pptx
 import review_numbers
 
 import common
@@ -64,6 +65,26 @@ class BuildTest(unittest.TestCase):
             "<m:den><m:r><m:t>n+1</m:t></m:r></m:den></m:f>"
         )
         self.assertEqual(math_fallback.omml_latex(fraction), r"\tfrac{1}{n+1}")
+
+    def test_math_characters(self) -> None:
+        """A missing value takes a default, while an empty delimiter stays empty."""
+        for tag, props, expected in (
+            ("d", '<m:begChr m:val=""/><m:endChr/>', "x)"),
+            ("acc", "<m:chr/>", "x̂"),
+            ("nary", "<m:chr/>", "∫ x"),
+        ):
+            with self.subTest(tag=tag):
+                element = ET.fromstring(
+                    f'<m:{tag} xmlns:m="{math_fallback.NS["m"]}">'
+                    f"<m:{tag}Pr>{props}</m:{tag}Pr><m:e><m:t>x</m:t></m:e></m:{tag}>"
+                )
+                self.assertEqual(postprocess_pptx.linear(element), expected)
+
+    def test_incomplete_math_box(self) -> None:
+        """Identify the offending slide if the equation has no alternate content."""
+        xml = "<mc:AlternateContent><a14:m></a14:m></mc:AlternateContent>"
+        with self.assertRaisesRegex(ValueError, "slide 3.*choice"):
+            postprocess_pptx.math_boxes(xml, "slide3.xml", "", "", "slide 3")
 
     def test_missing_file(self) -> None:
         """Give the download and Python derivation in execution order."""
