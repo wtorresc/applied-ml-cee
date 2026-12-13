@@ -33,6 +33,27 @@ that each record is held out exactly once and excluded from that fold's training
 Checking for missing predictions alone allowed repeated holdouts to overwrite earlier
 predictions. The published results for all 55,155 training records were unchanged.
 
+### Lectures 4 and 5 · Protect distances and validation folds
+
+Lecture 4 converts load profiles to double precision before centering, normalizing or
+ranking them. The exact FAISS search uses float32 and checks that every returned index
+names a building. For one of 136 queries the ordering differed from NumPy within the
+rounding bound. All 136 agreed up to ties. The office bootstrap compares rankings
+within each draw from one campus. It cannot establish performance at a new campus.
+
+In Lecture 5, the largest lasso penalty depended on every training design's strength,
+including the outcomes used to validate each inner fold. Following the
+[scikit-learn guidance on leakage](https://scikit-learn.org/stable/common_pitfalls.html#data-leakage),
+each fold now estimates its own scaler and zeroing penalty from training designs.
+The search compares fractions of that penalty by mean validation MSE. The final fit
+recomputes the penalty on the outer training designs.
+
+Across 30 splits, lasso dropped water-to-binder ratio on **11** splits (previously 12)
+and produced **24** distinct dropped sets (previously 22). The first split still kept
+13 of 14 features. Two searches reached the smallest tested fraction. Their results
+cannot establish that least squares would give the same fit. The held-out 28-day
+margin still describes repeated predictions, with multiple predictions per test.
+
 ### Lecture 7 · Check convergence before interpreting mixture components
 
 The [EM implementation](lectures/figures/cee_l07_mixtures_bayes.py) centers log
@@ -93,6 +114,20 @@ under delayed feedback. See [Angelopoulos and Bates](https://arxiv.org/abs/2107.
 and [Gibbs and Candès](https://arxiv.org/abs/2106.00170). The weighted conformal example
 includes the new point's mass at infinity, as specified in
 [Tibshirani et al., Corollary 1](https://arxiv.org/pdf/1904.06019#page=4).
+
+### Lecture 14 · Check repeated gradients and interpret coverage on the grid
+
+A second backward pass previously accumulated gradients from the first. The exercise
+now clears every reachable gradient before propagating through shared parents.
+The full notebook agreed with PyTorch within 5.6 × 10⁻¹⁷ on the gradient check.
+Lectures 11 and 14 use the same decimal calculation for the conformal rank.
+
+The one-sided pressure margin covered **96.2%** of the fixed map. The usual
+[conformal coverage result](https://arxiv.org/abs/2202.13415) assumes exchangeability.
+The Sobol calibration settings and fixed grid do not satisfy that assumption, and
+optimization selects a particular setting. Simulator checks found four shortfalls
+among 12 network picks before the margin and zero after it. These are empirical
+results for the simulator.
 
 ### Lecture 15 · Keep held-out labels out of neighbouring-tile predictions
 
@@ -176,6 +211,25 @@ ranking models. The LSTM example selects a representative run by median test NSE
 For an operational trial, preselect the run or ensemble and use archived rainfall
 forecasts available at the time of issue.
 
+### Lecture 21 · Keep the sensor denominator visible
+
+The [BattLeDIM study](https://repository.tudelft.nl/file/File_35d44550-ff13-4460-a987-55262db2a557#page=6)
+describes a virtual test bed that generated the 2018 and 2019 SCADA series. Lecture 21
+previously called these field readings. The exercise compares simulations under
+different conditions on the same network. Field performance remains untested.
+The published `loo.real` key and `real.png` filename are retained for compatibility.
+
+The training mean raises no low-pressure flags on the test days. Precision is
+undefined, recorded as `null`, and recall is zero. When sensors are hidden one at a
+time, the nearest-in-zone method can estimate 32 of 33 sensors. The notebook compares
+medians on those same 32 and identifies the omitted sensor. A nonfinite model result
+now fails evaluation instead of shrinking the denominator.
+
+Each learning rate starts from the same seeded weights. The short CPU exercise stops
+after at most eight epochs and three rates. Its rankings can differ from those of the
+full training run. The notebook reports the current scores and labels conclusions
+that depend on the full budget.
+
 ### Lecture 22 · Check whether the matches determine a rigid motion
 
 Three noncollinear pairs can determine a proper rotation even when all the points lie
@@ -214,7 +268,7 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  106 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  110 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
@@ -225,11 +279,15 @@ the board limit. A facility energy estimate would require additional measurement
 | 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
 | 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
 
-Full reruns of Lectures 1, 3 and 5 matched their published numbers and figures with
+Earlier reruns of Lectures 1, 3 and 5 matched the results then published with
 default thread settings. Both concrete comparisons in Lecture 17 also matched.
 For Lecture 2 only the neighbour verification changed. For Lecture 7 the update counts,
 unrounded likelihoods and trace densities changed. The classification results held.
-The revised slides for Lectures 2, 3 and 7 were rebuilt in PowerPoint and PDF.
+The revised slides for Lectures 2, 3, 5, 7, 14 and 21 were rebuilt in PowerPoint and PDF.
+In the latest runs Lecture 4 reproduced its published numbers and Lecture 5 changed
+the lasso results above. Lecture 14 reproduced all reported values apart from timings.
+The Lecture 4 clustering illustration differed in a small patch with one thread.
+Its default-thread rendering matched the original PNG byte for byte.
 
 In an earlier check, a single-thread Lecture 3 run
 changed 47 values tied to neighbour ordering. The curves moved by up to 0.0007 and
@@ -262,19 +320,23 @@ matched their previous files byte for byte.
   files and compared the cells with fresh exports. This check does not execute every
   notebook. Lectures 2, 3 and 7 completed on CPU both as marimo scripts and by executing
   the exported Jupyter code cells sequentially. Lecture 12 and the reduced Lecture 17
-  notebook also completed on CPU.
+  notebook also completed on CPU. The exported code cells for Lectures 4, 5 and 14
+  completed on CPU in this round. Lecture 21 completed on the reduced CPU setting.
+  All 318 training-independent entries agreed with the published results, including
+  all 287 numeric values exactly. All four reduced searches ended at a boundary.
+  The reduced fits check the workflow and cannot reproduce the full-budget scores.
   Selected Lecture 15 Jupyter cells reproduced the corrected sibling comparison,
   convolution checks, activation maps and resolution results.
   The shared metric cells for Lectures 15, 17 and 18 were also checked against the
   Python implementation with valid, non-finite, complex and misaligned inputs.
 - The numerical scan originally flagged 428 mentions. After the corrections,
-  [159 source notes](lectures/number_sources.tsv) account for 427 remaining mentions
+  [158 source notes](lectures/number_sources.tsv) account for 424 remaining mentions
   without direct matches in each deck's own results. The register distinguishes
   estimates, examples, settings, identifiers, derived results, other lectures and
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
   or independently certify an external estimate.
-- All 109 regression tests passed in a clean Git archive. The earlier clean build preserved the
+- All 134 regression tests passed in a clean Git archive. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -285,18 +347,23 @@ matched their previous files byte for byte.
 
 ### Static typing
 
-Pyright 1.1.414 reported **393 diagnostics across 17 lecture figure scripts** in a
+Pyright 1.1.414 reported **253 diagnostics across 13 lecture figure scripts** in a
 pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
-figure modules and the scripts for Lectures 2, 3, 6, 7, 11, 15, 17, 18, 19, 26 and 28
-were clear. The previous pass reported 527 diagnostics. This round resolved 48 in
-Lecture 2, 40 in Lecture 3 and 46 in Lecture 7.
+figure modules and the scripts for Lectures 2–7, 11, 14, 15, 17–19, 21, 26 and 28
+were clear. The previous pass reported 393 diagnostics. This round resolved 38 in
+Lecture 14, 36 in Lecture 21 and 33 each in Lectures 4 and 5.
 A diagnostic count alone cannot measure how many runtime bugs were fixed.
 
 The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
-3.0.5.260730. There is one local Pyright exception for Matplotlib's fractional
-[3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html),
-which has a regression test. No diagnostic category is disabled in the project.
+3.0.5.260730. Four local exceptions have regression checks. Matplotlib accepts a
+fractional [3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html)
+and [marker height](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.scatter.html).
+The [Matérn kernel](https://scikit-learn.org/stable/modules/generated/sklearn.gaussian_process.kernels.Matern.html)
+accepts one length scale per input. Lecture 14 retains the legacy
+[Sobol seed](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.Sobol.html)
+because changing to `rng` with the same integer changes the simulator inputs.
+No diagnostic category is disabled in the project.
 
-The largest remaining groups are Lectures 14 (38), 21 (36), 4 (33) and 5 (33).
+The largest remaining groups are Lectures 20 (32), 9 (28), 8 (27) and 16 (26).
 Check the assumptions behind each array shape and optional result and compare
 the resulting plots and predictions with the published runs.

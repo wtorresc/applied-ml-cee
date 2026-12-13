@@ -36,8 +36,8 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | 1 | Who picked the best of the input subsets? | Use the validation winner on untouched designs. Picking the lowest test error demonstrates selection bias. |
 | 2 | Is the new case a new test, mix or design? | Related ages and formulations can straddle a row split. Report design-held-out errors for a new design. The fixed margin was matched on the same outcomes. Select it on separate designs before evaluating a decision rule. |
 | 3 | Will the next bridge share an identity, county or inspection year with training? | Hold each record out once and fit the scaler within its training fold. Keep all inspections of a bridge together when testing transfer to new bridges. Exclude inspection-time fields for predictions made earlier. |
-| 4 | Are the building shapes transferable across sites and years? | The evaluation changes both site and year. Separate the two shifts before assigning the error to either. |
-| 5 | Where were scaling and the ridge penalty learned? | Fit the scaler on each inner training fold. Repeated held-out 28-day errors describe prediction risk across mixes. |
+| 4 | Are the building shapes transferable across sites and years? | The evaluation changes both site and year. Separate the two shifts before assigning the error to either. Check float32 retrieval against double precision and count ties separately. |
+| 5 | What can an inner validation fold influence? | Tune ridge penalties and relative lasso penalties on whole designs. Fit the scaler and calculate the lasso zeroing penalty on inner training rows only. Refit both on all outer training designs. |
 | 6 | Does the screen help at the owner's inspection capacity? | Compare with rating rules at the same flagged share. The threshold minimizing realized test cost is a retrospective benchmark. |
 | 7 | Do inferred regimes transfer to a different detector? | Distinguish applying the Glisan model unchanged from fitting on unlabeled Stark/Washington observations. Agreement with speed labels in the fitting period cannot establish physical onset or performance on future traffic. |
 | 8 | Does tuning transfer to another site or state? | Keep tuning inside each outer split. Keep the tuned and untuned forests distinct. Separate feature attribution from the within-site thickness comparison. |
@@ -56,7 +56,7 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
 | 13 | Is a gain due to optimization or a different test population? | Compare methods at equal passes and distinguish step-selection seeds from reporting seeds. Use the later inspection cycle for generalization. |
-| 14 | Will the surrogate be used inside the training box? | Separate in-range interpolation from extrapolation. Agreement between networks trained on the same runs can coexist with common bias. |
+| 14 | Will the surrogate be used inside the training box? | Measure interpolation and extrapolation separately. Networks can share bias. Report grid coverage empirically and check the optimized setting with the simulator. |
 | 15 | Is the test photograph new? | Hold out all its tiles. In the sibling experiment, average only labelled neighbours. Use the training crack rate where none are available, keeping the same test denominator. A new structure or camera requires a stronger holdout. |
 | 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate images and the result without the duplicate. Report physical calibration separately from overlap, and group spatially adjacent tiles. |
 | 17 | How much information did the representation receive? | Compare the probes on identical photos. Separate pretraining data, local labels and inference cost. Use chronological reports when evaluating vocabulary transfer. |
@@ -68,7 +68,7 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
-| 21 | What changes across held-out days? | Scenarios vary within the same network. Compare the graph model with the nearest sensor and training mean on identical masked nodes. Test another network before claiming topology transfer. |
+| 21 | What changes across held-out days? | BattLeDIM's 2019 SCADA records are synthetic. Both evaluations use the same network. Compare methods on the same hidden sensors, report missing estimates and leave precision undefined when no flags are raised. Use independent utility data to assess field performance and another network to test transfer. |
 | 22 | Were any held-out rooms seen during development? | Rooms 110 and 111 figured in earlier model development. Treat leave-one-room-out scores as a comparison on this building. Use nested room selection or a new scan for confirmation. |
 | 23 | Where is the differential equation enforced? | Compare against the analytic or numerical reference on the same grid. Inspect local errors near the front as well as global conservation. |
 | 24 | Is the new storm larger or sampled differently? | Resample storms together. Separate range extrapolation from sampling-rate changes, and include training time when comparing the surrogate with the solver. |
