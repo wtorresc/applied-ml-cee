@@ -1,10 +1,21 @@
 """Fit rigid motions between 3D point clouds using paired or nearest neighbours."""
 
+from typing import Protocol
+
 import numpy as np
-from scipy.spatial import cKDTree
 
 CAPS = (1.0, 0.5, 0.2, 0.1)  # m: ICP's shrinking distance cap
 ICP_ITERS = 100  # per cap
+
+
+class PointIndex(Protocol):
+    """The nearest-point query required by the alignment algorithm."""
+
+    def query(
+        self, x: np.ndarray, *, distance_upper_bound: float, workers: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return each source point's nearest distance and target index."""
+        ...
 
 
 def kabsch(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -32,7 +43,7 @@ def kabsch(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def icp(
     src: np.ndarray,
-    tree: cKDTree,
+    tree: PointIndex,
     tgt: np.ndarray,
     r: np.ndarray,
     t: np.ndarray,

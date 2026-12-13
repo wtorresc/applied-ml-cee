@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import ifcopenshell
 import ifcopenshell.geom
 import numpy as np
+from ifcopenshell import ifcopenshell_wrapper
 
 from common import DATA_DIR, require
 
@@ -186,13 +187,20 @@ def bim_elements() -> list[Element]:
     model = ifcopenshell.open(str(require(IFC, "fetch_craslab.sh")))
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
-    include = [e for t in BIM_TYPES for e in model.by_type(t)]
+    include: list[ifcopenshell.entity_instance] = []
+    for kind in BIM_TYPES:
+        for element in model.by_type(kind):
+            if not isinstance(element, ifcopenshell.entity_instance):
+                raise TypeError(f"expected an IFC entity for {kind}")
+            include.append(element)
     it = ifcopenshell.geom.iterator(settings, model, os.cpu_count() or 1, include=include)
     if not it.initialize():
         raise RuntimeError("IfcOpenShell could not mesh the model")
     out = []
     while True:
         shape = it.get()
+        if not isinstance(shape, ifcopenshell_wrapper.triangulation_element):
+            raise TypeError("the IFC reader must return triangulated geometry")
         e = model.by_guid(shape.guid)
         out.append(
             Element(
