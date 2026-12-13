@@ -403,7 +403,7 @@ def _(mo):
 
     1. Lecture 15: a 3 × 3 filter slid over a tile's pixels. What would a filter that slides
        over days of rain compute?
-    2. Lecture 8: the forest scored $R^2$ +0.16 on random folds, 0.00 with whole sites held out
+    2. Lecture 8: the untuned forest scored $R^2$ +0.16 on random folds, −0.005 on new sites
        (both checked in Lecture 8's notebook). What will random *days* do to a river forecast?
     3. Lecture 19: a report's embedding lands near reports that mean the same. What would the
        embedding of a river's flow record land near?
@@ -419,11 +419,9 @@ def _(mo):
         1. A weighted sum of the last few days of rain: the flow they add today. Hydrologists
            have used that filter since 1932 (the unit hydrograph); §3 fits it, and a 1-D CNN
            learns many of them.
-        2. Usually inflate it: neighbouring days share their weather and their river, and a
-           random split puts them on both sides. §5 tests that twice, on a forecaster that sees
-           today's flow and on one that sees rain alone, and against random whole years, which
-           leave no neighbour in training: here the score becomes a lottery, and random splits
-           hide that the later years are harder; no leak between days shows.
+        2. Random days can put future observations in training. Even whole water years
+           can share history at a boundary. In §5 we count exactly which test flows enter
+           training as inputs and compare both splits with forecasting later years.
         3. Rivers that behave alike: snowmelt rivers near snowmelt rivers, flashy ones near
            flashy ones. In §6 a pretrained forecaster embeds all 671 CAMELS rivers, and its
            groups line up with climate it was never shown.
@@ -840,6 +838,8 @@ def _(
         Columns: rain t, t-1, ..., t-k+1, then flow t, ..., t-k+1 (left out without
         with_flow), then rain t+1 if asked. The target of row t is the flow of day t+1.
         """
+        if k < 1 or np.any(days < k - 1) or np.any(days >= len(flow) - 1):
+            raise ValueError("each window requires a full history and a next-day target")
         lags = np.arange(k)
         cols = [rain[days[:, None] - lags]]
         if with_flow:
@@ -2350,13 +2350,13 @@ def _(chosen, mo):
 
     Write what happens to each, and why. Each subsection below reveals one.
 
-    ### 5.1 Random splits: a lottery, not a leak
+    ### 5.1 What random splits can hide
 
     The same forest and settings ({chosen[2]}-day windows, the {chosen[1]} as the target); only
-    the split changes: ten draws of random test days from water years 1990–2014, as many as the
-    test years have; ten draws of random whole water years, 6 of the 25 (no test day then has a
-    neighbouring day in training); and the later years, 2009–2014. Then the same forest on rain
-    alone (to tomorrow's), with no flow input: it simulates the river rather than forecasting it.
+    the split changes. Compare ten draws of random test days from water years 1990–2014,
+    ten draws of six whole water years, and the later years 2009–2014. Count the test
+    target dates that appear in training as lagged flow. Rain-only simulation uses rainfall
+    through tomorrow and has no flow inputs.
     """)
     return
 
@@ -2382,6 +2382,11 @@ def _(
         _year = d.astype("datetime64[Y]").astype(int) + 1970
         return _year + (d.astype("datetime64[M]").astype(int) % 12 + 1 >= 10)
 
+    def _overlap(fit_days, test_days):
+        """Count each test target date once, even if many training rows use its flow."""
+        _history = fit_days[:, None] - np.arange(chosen[2])
+        return np.intersect1d(test_days + 1, _history).size
+
     _targets = np.concatenate([tr, va, te])  # every target day of WY1990-2014
     _days = issued(_targets)  # the days the forecasts are made on
     _fit_t, _at_test = issued(np.concatenate([tr, va])), issued(te)
@@ -2390,6 +2395,8 @@ def _(
     _n_years = len(np.unique(water_year(dates[te])))  # as many as the later years: 6 of 25
     assert (len(_years), _n_years) == (25, 6)
     split = {}
+    _day_counts, _year_counts = [], []
+    assert _overlap(_fit_t, _at_test) == 0
     for _name, _setting, _kw in (
         ("with_flow", chosen, {}),  # the chosen forest: it sees today's flow
         ("rain_only", (chosen[0], "level", chosen[2]), {"with_flow": False, "tomorrow_rain": True}),
@@ -2399,11 +2406,15 @@ def _(
         for _ in range(SPLIT_DRAWS):  # random days
             _test = np.sort(_rng.choice(_days, size=len(te), replace=False))
             _fit = np.setdiff1d(_days, _test)
+            if _name == "with_flow":
+                _day_counts.append(_overlap(_fit, _test))
             _draws.append(nse(flow[_test + 1], chosen_forecast(_setting, _fit, _test, **_kw)))
         _rng = np.random.default_rng(SEED)
         _year_draws = []
-        for _ in range(SPLIT_DRAWS):  # random whole years: no test day's neighbour in training
+        for _ in range(SPLIT_DRAWS):  # random whole years
             _held = np.isin(_wy, _rng.choice(_years, size=_n_years, replace=False))
+            if _name == "with_flow":
+                _year_counts.append(_overlap(issued(_targets[~_held]), issued(_targets[_held])))
             _f = chosen_forecast(_setting, issued(_targets[~_held]), issued(_targets[_held]), **_kw)
             _year_draws.append(nse(flow[_targets[_held]], _f))
         split[_name] = {
@@ -2425,9 +2436,9 @@ def _(
     # With today's flow, random days score like the later years; the draw moves it widely
     assert abs(np.median(_w["random_days"]) - _w["later_years"]) < 0.02
     assert max(_w["random_days"]) - min(_w["random_days"]) > 0.15
-    # Rain alone, no flow: every random draw, of days or of whole years, scores above the later
-    # years, and random whole years (no neighbour of a test day in training) score about the
-    # same as random days: the gap is the later years, which are harder, not a leak
+    assert (min(_day_counts), max(_day_counts)) == (2190, 2191)
+    assert (min(_year_counts), max(_year_counts)) == (28, 84)
+    # Rain-only scores describe sensitivity to which years are held out.
     assert min(_r["random_days"] + _r["random_years"]) > _r["later_years"]
     assert abs(np.median(_r["random_years"]) - np.median(_r["random_days"])) < 0.02
     assert np.median(_r["random_years"]) > _r["later_years"] + 0.05
@@ -2446,13 +2457,13 @@ def _(mo, np, split):
     another {max(_w["random_days"]):.2f}: which floods land in the test set decides the score.
     On rain alone, every random-day draw scores above the later years
     ({min(_r["random_days"]):.2f} to {max(_r["random_days"]):.2f} against
-    {_r["later_years"]:.2f}). Is that neighbouring days, sharing a storm, on both sides of the
-    split? Random whole years leave no neighbour of a test day in training, and they score the
-    same (median {np.median(_r["random_years"]):.2f} against {np.median(_r["random_days"]):.2f}
-    for random days): no leak shows. The gap is the later years themselves, drier (the 2012
-    drought) and harder for this model, and a random split hides them among easier years. A
-    forecast is used on days after its training: test on later years, and report how much the
-    score moves.
+    {_r["later_years"]:.2f}).
+    Random years have median {np.median(_r["random_years"]):.2f}. The later years were
+    drier and harder for this model. These scores alone cannot explain why.
+
+    With flow inputs, training histories include 2,190 to 2,191 distinct test dates for
+    random days and 28 to 84 for random years. Even a whole water year has a boundary.
+    Chronological training includes zero test flows. Use later years for a forecast.
 
     ### 5.2 The drought no training day saw
 

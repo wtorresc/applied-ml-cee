@@ -36,7 +36,7 @@ import sys
 import time
 import zipfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import matplotlib.dates as mdates
@@ -127,6 +127,8 @@ def window(
     Columns: rain t, t-1, ..., t-k+1, then flow t, ..., t-k+1 (left out when ``flow`` is
     False), then rain t+1 if asked. The target of row t is the flow of day t+1.
     """
+    if k < 1 or np.any(days < k - 1) or np.any(days >= len(r.flow) - 1):
+        raise ValueError("each window requires a full history and a next-day target")
     lags = np.arange(k)
     cols = [r.rain[days[:, None] - lags]]
     if flow:
@@ -221,7 +223,12 @@ class Setting:
 
 def setting_of(chosen: dict[str, object]) -> Setting:
     """The ``Setting`` in ``numbers["windows"]["chosen"]`` (which also holds its validation NSE)."""
-    return Setting(**{f.name: chosen[f.name] for f in fields(Setting)})
+    model, target, k = chosen["model"], chosen["target"], chosen["k"]
+    if not isinstance(model, str) or not isinstance(target, str):
+        raise TypeError("model and target must be names")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise ValueError("window length must be a positive integer")
+    return Setting(model, target, k)
 
 
 def chosen_forecast(
@@ -1520,15 +1527,21 @@ def water_year(dates: np.ndarray) -> np.ndarray:
     return year + (month >= 10)
 
 
-def random_split(r: River, chosen: Setting) -> dict[str, object]:
-    """The forest scored on random days, and on random whole years, of the same 25 years.
+def flow_overlap(fit_days: np.ndarray, test_days: np.ndarray, k: int) -> int:
+    """Count distinct test target dates used as lagged flow in training.
 
-    Ten draws of random test days (as many as the test years have), and ten draws of random
-    whole water years (as many as the test years: no test day has a neighbour in training),
-    against the later years (WY2009-2014); for the chosen forest (it sees today's flow) and for
-    the same forest on rain alone, to tomorrow (no flow input: it simulates). Every split is by
-    target day. If random years score like random days, the gap to the later years is the later
-    years themselves (harder: the 2012 drought), not neighbours leaking into training.
+    Both arrays contain issue dates. The target is the next day. Count dates,
+    even when the same flow appears in several training windows.
+    """
+    history = fit_days[:, None] - np.arange(k)
+    return int(np.intersect1d(test_days + 1, history).size)
+
+
+def random_split(r: River, chosen: Setting) -> dict[str, object]:
+    """Compare random target days, random water years and future years.
+
+    Adjacent water years can share flow through the input history. The rain-only
+    simulation has no flow inputs and uses rainfall through the target day.
     """
     targets = np.concatenate([r.train, r.val, r.test])  # every target day of WY1990-2014
     days = issued(targets)
@@ -1538,6 +1551,11 @@ def random_split(r: River, chosen: Setting) -> dict[str, object]:
     n_test_years = len(np.unique(water_year(r.dates[r.test])))
     assert (len(years), n_test_years) == (25, 6), (len(years), n_test_years)
     out: dict[str, object] = {"years": len(years), "test_years": n_test_years}
+    overlap_days: list[int] = []
+    overlap_years: list[int] = []
+    later = flow_overlap(fit_t, at_test, chosen.k)
+    if later:
+        raise ValueError("test flows appear in chronological training windows")
     for name, setting, kw in (
         ("with_flow", chosen, {}),
         ("rain_only", replace(chosen, target="level"), {"flow": False, "tomorrow_rain": True}),
@@ -1547,12 +1565,16 @@ def random_split(r: River, chosen: Setting) -> dict[str, object]:
         for _ in range(SPLIT_DRAWS):
             test = np.sort(rng.choice(days, size=len(r.test), replace=False))
             fit = np.setdiff1d(days, test)
+            if name == "with_flow":
+                overlap_days.append(flow_overlap(fit, test, chosen.k))
             draws.append(camels.nse(r.flow[test + 1], chosen_forecast(r, setting, fit, test, **kw)))
         rng = np.random.default_rng(SEED)
         year_draws = []
         for _ in range(SPLIT_DRAWS):
             held = np.isin(wy, rng.choice(years, size=n_test_years, replace=False))
             test_t, fit_t_years = targets[held], targets[~held]
+            if name == "with_flow":
+                overlap_years.append(flow_overlap(issued(fit_t_years), issued(test_t), chosen.k))
             f = chosen_forecast(r, setting, issued(fit_t_years), issued(test_t), **kw)
             year_draws.append(camels.nse(r.flow[test_t], f))
         out[name] = {
@@ -1568,6 +1590,11 @@ def random_split(r: River, chosen: Setting) -> dict[str, object]:
                 r.flow[r.test], chosen_forecast(r, setting, fit_t, at_test, **kw)
             ),
         }
+    out["test_dates_in_training_flow"] = {
+        "random_days": overlap_days,
+        "random_years": overlap_years,
+        "later_years": later,
+    }
     return out
 
 

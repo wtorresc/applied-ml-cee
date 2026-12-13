@@ -11,7 +11,7 @@ On your own, no notes, two minutes:
 
 1. Lecture 15: a 3 × 3 filter slid over a tile's pixels. What would a filter that slides over
    days of rain compute?
-2. Lecture 8: the forest scored R² +0.16 on random folds, 0.00 with whole sites held out. What
+2. Lecture 8: the untuned forest scored R² +0.16 on random folds, −0.005 on new sites. What
    will random *days* do to a river forecast?
 3. Lecture 19: a report's embedding lands near reports that mean the same. What would the
    embedding of a river's flow record land near?
@@ -23,10 +23,8 @@ Give the answers before moving on.
 1. A weighted sum of the last few days of rain: the flow it adds today. Hydrologists have used
    that filter since 1932 (the unit hydrograph); today it is the first model, and a 1-D CNN
    learns many of them.
-2. Usually inflate it: neighbouring days share their weather and their river, and a random split
-   puts them on both sides. Today's break-it slide tests that on a forecaster that sees today's
-   flow and on one that sees rain alone, against random whole years, which leave no neighbour
-   in training.
+2. A random split can mix nearby days and allow future data into training. Compare random
+   days with whole water years, then ask which split represents a forecast made in real time.
 3. Rivers that behave alike: snowmelt rivers near snowmelt rivers, flashy ones near flashy ones.
    Today a pretrained forecaster embeds all 671 CAMELS rivers, and the groups line up with
    climate it was never shown.
@@ -404,7 +402,7 @@ Write what happens to each, and why.
 Two minutes, alone. Each of the next four slides reveals one.
 :::
 
-## Random splits: a lottery, not a leak
+## What random splits can hide
 
 | The forest, 14-day windows | Later years | Random days | Random years |
 |:-------------|------:|------------------:|------------------:|
@@ -412,18 +410,15 @@ Two minutes, alone. Each of the next four slides reveals one.
 | Rain only, no flow | 0.33 | 0.43, 0.38 to 0.47 | 0.42, 0.35 to 0.50 |
 
 ::: notes
-The same model and settings; only the split changes. Ten draws of random test days from
-1990–2014, as many as the test years have; ten draws of 6 random whole water years of the 25,
-which leave no neighbour of a test day in training; and the later years, 2009–2014. Each cell:
-the median, then the range of the ten. With today's flow as an input, the random splits' medians
-sit next to the later years' 0.66; what the split changes is which floods land in the test set:
-one draw reports 0.54, another 0.76. The same forest on rain alone (to tomorrow's), with no flow
-input, simulates the river: every random-day draw scores above the later years, 0.38 to 0.47
-against 0.33. A leak, like Lecture 8's sites? Then random whole years would score lower than
-random days; they score the same (0.42 against 0.43). The gap is the later years themselves:
-drier (the 2012 drought) and harder for this model, and a random split mixes them in with
-easier years. The rule stands: a forecast is used on days after its training, so test on later
-years, and report how much the score moves.
+Hold the forest settings fixed. Compare ten draws each of random days and six random
+water years from 1990–2014 with the chronological test on 2009–2014. Report the median
+and range over draws. Random days give similar median NSE to later years with flow inputs,
+but different floods land in each draw. Check which test flows appear as training inputs.
+The 14-day history includes 2,190 to 2,191 distinct test dates for random days, 28 to 84
+for random years, and none for later years. Windows cross water-year boundaries.
+The rain-only simulation uses rainfall through the target day. Its later years are drier
+and scores are lower. Similar random-day and random-year medians cannot isolate the cause.
+For forecasts, train on the past and evaluate on later years.
 :::
 
 ## The drought no training day saw

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import cee_l11_conformal_shift as river
+import cee_l20_time_series as series
 import cee_l28_ai_infrastructure as energy
 import numpy as np
 import pandas as pd
@@ -135,3 +136,33 @@ class LedgerTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "run_end_unix_seconds"),
             ):
                 energy.gpu_runs()
+
+
+class WindowTest(unittest.TestCase):
+    """Check the dates used to build training inputs and test labels."""
+
+    def test_water_year_boundary(self) -> None:
+        """A valid calendar grouping can still expose held-out targets."""
+        dates = np.arange("2000-09-28", "2000-10-04", dtype="datetime64[D]")
+        years = series.water_year(dates)
+        early = series.issued(np.flatnonzero(years == 2000))
+        late = series.issued(np.flatnonzero(years == 2001))
+        self.assertEqual(series.flow_overlap(early, late, 2), 0)
+        self.assertEqual(series.flow_overlap(late, early, 2), 2)
+
+    def test_invalid_history(self) -> None:
+        """Negative indices would silently fill early histories with future data."""
+        values = np.arange(6, dtype=float)
+        days = np.arange(6)
+        basin = series.River(values, values, days, days[:2], days[2:4], days[4:])
+        with self.assertRaisesRegex(ValueError, "full history"):
+            series.window(basin, np.array([0]), 2)
+        with self.assertRaisesRegex(ValueError, "next-day"):
+            series.window(basin, np.array([5]), 2)
+        np.testing.assert_array_equal(series.window(basin, np.array([2]), 2), [[2, 1, 2, 1]])
+
+    def test_window_length(self) -> None:
+        """Do not coerce booleans or fractional lengths into integer day counts."""
+        for k in (True, 2.5, 0):
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                series.setting_of({"model": "forest", "target": "change", "k": k})
