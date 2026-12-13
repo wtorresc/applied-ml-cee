@@ -992,8 +992,8 @@ def rolling(cov_fixed: pd.Series, aci: pd.Series) -> tuple[dict[str, object], pd
         "fixed_max_pct": rnd(full["fixed"].max(), 1),
         "aci_min_pct": rnd(full["aci"].min(), 1),
         "aci_max_pct": rnd(full["aci"].max(), 1),
-        "fixed_dip_before_2000": int(dates(before).year[before["fixed"].argmin()]),
-        "fixed_dip_since_2000": int(dates(after).year[after["fixed"].argmin()]),
+        "fixed_dip_before_2000": int(dates(before).year.to_numpy()[before["fixed"].argmin()]),
+        "fixed_dip_since_2000": int(dates(after).year.to_numpy()[after["fixed"].argmin()]),
     }, roll
 
 
