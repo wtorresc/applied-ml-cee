@@ -29,7 +29,10 @@ jobs:
 
           features = tomllib.loads(Path("pixi.toml").read_text())["feature"]
           pins = features["ml"]["dependencies"] | features["notebook"]["dependencies"]
-          packages = "numpy scipy pandas scikit-learn statsmodels matplotlib pillow nbformat marimo".split()
+          packages = (
+              "numpy scipy pandas scikit-learn statsmodels wntr matplotlib pillow "
+              "transformers tokenizers nbformat marimo"
+          ).split()
           subprocess.run(
               [sys.executable, "-m", "pip", "install", *(pkg + pins[pkg] for pkg in packages)],
               check=True,

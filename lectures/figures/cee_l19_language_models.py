@@ -446,8 +446,13 @@ def attempt_report(test: pd.DataFrame) -> dict[str, object]:
     pool = test[test["naics"].str.startswith("23") & test["event"].str.startswith("4")]
     words_before = pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False).str.split().str.len()
     pool = pool[words_before.between(8, 24)]
+    if pool.empty:
+        raise ValueError("no fall report has the required prefix length")
     row = pool.iloc[int(np.random.default_rng(SEED).integers(len(pool)))]
-    cut = re.search(r" fell\b", row["text"]).start()
+    match = re.search(r"\bfell\b", row["text"])
+    if match is None:
+        raise ValueError("selected report lacks the target word")
+    cut = len(row["text"][: match.start()].rstrip())
     prefix = row["text"][:cut]
     return {
         "prefix": prefix,
@@ -642,7 +647,10 @@ def prefill(
     Returns:
         The cache after the last token, and that position's logits (V,).
     """
+    if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
+        raise ValueError("prefill requires one nonempty token sequence")
     cache = None
+    out = None
     for i in range(0, ids.shape[1], PREFILL):
         out = model(
             input_ids=ids[:, i : i + PREFILL],
@@ -651,6 +659,8 @@ def prefill(
             logits_to_keep=1,
         )
         cache = out.past_key_values
+    if out is None or out.logits is None:
+        raise RuntimeError("the model returned no next-token scores")
     return cache, out.logits[0, -1]
 
 
@@ -1552,6 +1562,14 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
         params[key] = parameters(q_model)
         vocab[key] = len(q_tok)
         tokens[key] = sum(map(len, q_tok(test, add_special_tokens=False)["input_ids"]))
+        if key == "qwen":
+            msgs = [
+                {"role": "system", "content": QA_SYSTEM},
+                {"role": "user", "content": QUESTIONS[7].text},
+            ]
+            numbers["chat_document"] = q_tok.apply_chat_template(
+                msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False
+            )
         del q_model
         torch.cuda.empty_cache()
     numbers["qwen_scoring_seconds"] = time.perf_counter() - t0
@@ -1562,13 +1580,6 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
     numbers["test_tokens"] = tokens | {"characters": n_chars}
     numbers["base_ratio"] = ratio = params["qwen_base"] / params["gpt2"]
     bits_figure(ft, unigram, numbers["qwen_base_bits_per_char"], ratio, out_dir)
-    msgs = [
-        {"role": "system", "content": QA_SYSTEM},
-        {"role": "user", "content": QUESTIONS[7].text},
-    ]
-    numbers["chat_document"] = q_tok.apply_chat_template(
-        msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False
-    )
 
 
 def embeddings(

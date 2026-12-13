@@ -1329,6 +1329,8 @@ def _(
         counts = pd.Series([w for d in docs for w in d]).value_counts()
         counts = counts[counts >= W2V_MIN]
         vocab = counts.index.tolist()
+        if not vocab or W2V_EPOCHS < 1:
+            raise ValueError("skip-gram needs a vocabulary and at least one epoch")
         index = {w: i for i, w in enumerate(vocab)}
         freq = counts.to_numpy(float) / counts.sum()
         keep = np.minimum(1.0, np.sqrt(W2V_SUBSAMPLE / freq) + W2V_SUBSAMPLE / freq)  # subsample
@@ -1339,10 +1341,12 @@ def _(
         nn.init.zeros_(context.weight)
         opt = torch.optim.Adam([*centre.parameters(), *context.parameters()], lr=W2V_LR)
         t0 = time.perf_counter()
+        loss = None
+        pair_count = 0
         for _ in range(W2V_EPOCHS):
             pairs = []
             for d in docs:
-                ids = np.array([index[w] for w in d if w in index])
+                ids = np.array([index[w] for w in d if w in index], dtype=np.int64)
                 ids = ids[rng.random(len(ids)) < keep[ids]]
                 for off in range(1, W2V_WINDOW + 1):  # (centre, context) both ways, 1-5 apart
                     pairs.append(np.stack([ids[:-off], ids[off:]], 1))
@@ -1350,7 +1354,10 @@ def _(
             pairs = torch.tensor(np.concatenate(pairs))[
                 torch.tensor(rng.permutation(sum(len(p) for p in pairs)))
             ]
-            for i in range(0, len(pairs), W2V_BATCH):
+            pair_count = len(pairs)
+            if not pair_count:
+                raise ValueError("no skip-gram pairs remain after subsampling")
+            for i in range(0, pair_count, W2V_BATCH):
                 b = pairs[i : i + W2V_BATCH]
                 neg = torch.multinomial(neg_p, len(b) * W2V_NEG, replacement=True).view(
                     len(b), W2V_NEG
@@ -1362,8 +1369,10 @@ def _(
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
+        if loss is None:
+            raise RuntimeError("no skip-gram updates were performed")
         vec = F.normalize(centre.weight.detach(), dim=1).numpy()
-        return vocab, vec, {"vocab": len(vocab), "pairs_per_epoch": len(pairs), "loss": float(loss.detach()),
+        return vocab, vec, {"vocab": len(vocab), "pairs_per_epoch": pair_count, "loss": float(loss.detach()),
                             "minutes": (time.perf_counter() - t0) / 60}  # fmt: skip
 
     w2v_vocab, w2v_vec, w2v_numbers = word2vec(osha_df)

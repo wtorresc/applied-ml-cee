@@ -914,8 +914,13 @@ def _(SEED, TRAIN_YEARS, np, osha_df, re):
             pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False).str.split().str.len()
         )
         pool = pool[words_before.between(8, 24)]
+        if pool.empty:
+            raise ValueError("no fall report has the required prefix length")
         row = pool.iloc[int(np.random.default_rng(SEED).integers(len(pool)))]
-        cut = re.search(r" fell\b", row["text"]).start()
+        match = re.search(r"\bfell\b", row["text"])
+        if match is None:
+            raise ValueError("selected report lacks the target word")
+        cut = len(row["text"][: match.start()].rstrip())
         return {"prefix": row["text"][:cut], "report": row["text"], "candidates": len(pool)}
 
     attempt = attempt_report()
@@ -2004,11 +2009,16 @@ def _(
         Returns:
             The cache after the last token, and that position's logits (V,).
         """
+        if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
+            raise ValueError("prefill requires one nonempty token sequence")
         cache = None
+        out = None
         for i in range(0, ids.shape[1], PREFILL):
             out = model(input_ids=ids[:, i : i + PREFILL], past_key_values=cache,
                         use_cache=True, logits_to_keep=1)  # fmt: skip
             cache = out.past_key_values
+        if out is None or out.logits is None:
+            raise RuntimeError("the model returned no next-token scores")
         return cache, out.logits[0, -1]
 
     def digit_logprobs(
