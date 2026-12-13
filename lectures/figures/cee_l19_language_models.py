@@ -64,6 +64,7 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -71,6 +72,7 @@ import pandas as pd
 import torch
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import Rectangle
+from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, confusion_matrix
@@ -976,10 +978,36 @@ def recall_at(
     s_sections: np.ndarray, targets: np.ndarray, citing: np.ndarray, ks: range
 ) -> list[float]:
     """Share of cross-references whose cited section ranks in the top k (citing one excluded)."""
-    s = s_sections.copy()
-    s[np.arange(len(s)), citing] = -np.inf
-    rank = (s > s[np.arange(len(s)), targets][:, None]).sum(1)
-    return [float(np.mean(rank < k)) for k in ks]
+    if s_sections.ndim != 2 or not s_sections.size or not np.isfinite(s_sections).all():
+        raise ValueError("expected a nonempty matrix of finite section scores")
+    n, width = s_sections.shape
+    for ids in (targets, citing):
+        if ids.shape != (n,) or not np.issubdtype(ids.dtype, np.integer):
+            raise ValueError("expected one integer section index per reference")
+        if np.any(ids < 0) or np.any(ids >= width):
+            raise ValueError("section index outside the score matrix")
+    if np.any(targets == citing):
+        raise ValueError("a reference cannot cite its own excluded section")
+    if any(k <= 0 for k in ks):
+        raise ValueError("recall requires positive cutoffs")
+    # Resolve equal scores in document order. Only k eligible sections can be returned.
+    columns = np.arange(width)
+    target_scores = s_sections[np.arange(n), targets][:, None]
+    earlier = (s_sections == target_scores) & (columns < targets[:, None])
+    ahead = (s_sections > target_scores) | earlier
+    rank = 1 + (ahead & (columns != citing[:, None])).sum(axis=1)
+    return [float(np.mean(rank <= k)) for k in ks]
+
+
+class Retrieval(TypedDict):
+    """Top-k section recall for the same references under each scoring method."""
+
+    k: list[int]
+    bge: list[float]
+    tfidf: list[float]
+    refs: int
+    cited_sections: int
+    examples: list[dict[str, str]]
 
 
 def retrieval(
@@ -990,14 +1018,16 @@ def retrieval(
     doc_emb: np.ndarray,
     query_emb: np.ndarray,
     refs: list[tuple[str, str, str]],
-) -> dict[str, object]:
+) -> Retrieval:
     """Recall@k of BGE and TF-IDF on the manual's cross-references."""
     ids = list(secs)
     pos = {k: i for i, k in enumerate(ids)}
     targets = np.array([pos[r[1]] for r in refs])
     citing = np.array([pos[r[0]] for r in refs])
     tfidf = TfidfVectorizer(stop_words="english", sublinear_tf=True).fit(texts)
-    s_tfidf = (tfidf.transform([r[2] for r in refs]) @ tfidf.transform(texts).T).toarray()
+    docs = csr_matrix(tfidf.transform(texts))
+    queries = csr_matrix(tfidf.transform([r[2] for r in refs]))
+    s_tfidf = (queries @ docs.T).toarray()
     ks = range(1, 21)
     return {
         "k": list(ks),
@@ -1127,7 +1157,7 @@ def question_answering(
     for q, s in zip(QUESTIONS, scores, strict=True):
         gold = sorted(k for k, (_, body) in secs.items() if q.evidence and q.evidence in body)
         assert q.evidence is None or gold, q.evidence
-        top = np.argsort(-s)[:TOP_K]
+        top = np.argsort(-s, kind="stable")[:TOP_K]
         context = "\n\n".join(texts[j] for j in top)
         closed = answer(tok, model, q.text)
         rag = answer(tok, model, f"Excerpts from the MUTCD:\n\n{context}\n\nQuestion: {q.text}")
@@ -1396,7 +1426,7 @@ def zero_shot_figure(icl: dict[str, object], test: pd.DataFrame, out_dir: Path) 
     aml_style.save(fig, out_dir, "zero_shot")
 
 
-def recall_figure(r: dict[str, object], hits: float, n: int, out_dir: Path) -> None:
+def recall_figure(r: Retrieval, hits: float, n: int, out_dir: Path) -> None:
     """Recall@k on the cross-references, and the hand-written questions' hit rate at 5."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     ax.plot(

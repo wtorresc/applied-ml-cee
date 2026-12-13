@@ -2491,10 +2491,25 @@ def _(
         Returns:
             Recall at each k.
         """
-        s = s_sections.copy()
-        s[np.arange(len(s)), citing] = -np.inf
-        rank = (s > s[np.arange(len(s)), targets][:, None]).sum(1)
-        return [float(np.mean(rank < k)) for k in ks]
+        if s_sections.ndim != 2 or not s_sections.size or not np.isfinite(s_sections).all():
+            raise ValueError("expected a nonempty matrix of finite section scores")
+        n, width = s_sections.shape
+        for ids in (targets, citing):
+            if ids.shape != (n,) or not np.issubdtype(ids.dtype, np.integer):
+                raise ValueError("expected one integer section index per reference")
+            if np.any(ids < 0) or np.any(ids >= width):
+                raise ValueError("section index outside the score matrix")
+        if np.any(targets == citing):
+            raise ValueError("a reference cannot cite its own excluded section")
+        if any(k <= 0 for k in ks):
+            raise ValueError("recall requires positive cutoffs")
+        # Resolve equal scores in document order. Only k eligible sections can be returned.
+        columns = np.arange(width)
+        target_scores = s_sections[np.arange(n), targets][:, None]
+        earlier = (s_sections == target_scores) & (columns < targets[:, None])
+        ahead = (s_sections > target_scores) | earlier
+        rank = 1 + (ahead & (columns != citing[:, None])).sum(axis=1)
+        return [float(np.mean(rank <= k)) for k in ks]
 
     doc_emb = embed(bge_tok, bge, chunk_texts)
     _query_emb = embed(bge_tok, bge, [_r[2] for _r in refs], BGE_QUERY)
@@ -2625,7 +2640,7 @@ def _(
     for _q, _s in zip(QUESTIONS, q_scores, strict=True):
         _gold = sorted(_k for _k, (_, _b) in secs.items() if _q.evidence and _q.evidence in _b)
         assert _q.evidence is None or _gold, _q.evidence
-        _top = np.argsort(-_s)[:TOP_K]
+        _top = np.argsort(-_s, kind="stable")[:TOP_K]
         _context = "\n\n".join(chunk_texts[_j] for _j in _top)
         _closed = answer(qwen_chat_tok, qwen_chat, _q.text)
         _rag = answer(qwen_chat_tok, qwen_chat,
@@ -2834,7 +2849,7 @@ def _(
     secs,
 ):
     _s = (embed(bge_tok, bge, [my_question.value], BGE_QUERY) @ doc_emb.T)[0]
-    _top = np.argsort(-_s)[:TOP_K]
+    _top = np.argsort(-_s, kind="stable")[:TOP_K]
     _rows = "\n    ".join(
         f"| {_i + 1} | {chunk_section[_j]} {secs[chunk_section[_j]][0]} | {_s[_j]:.3f} | "
         f"{chunk_texts[_j].split(': ', 1)[1][:160].replace('|', '/')} … |"

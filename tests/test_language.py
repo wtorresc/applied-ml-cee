@@ -72,3 +72,25 @@ class TransformerInputTest(unittest.TestCase):
         reverse = np.arange(4)[::-1]
         y = attention.shuffle_blocks(x, reverse, 2)
         self.assertTrue(torch.equal(x, attention.shuffle_blocks(y, reverse, 2)))
+
+
+class RetrievalTest(unittest.TestCase):
+    """Check section recall using a fixed ranking, including score ties."""
+
+    def test_tied_sections_fill_only_k_places(self) -> None:
+        """Exclude the citing section first, then break ties in document order."""
+        scores = np.array([[1, 3, 1, 1], [1, 1, 3, 1], [1, 1, 1, 3]])
+        targets = np.array([0, 1, 2])
+        citing = np.array([1, 2, 3])
+        actual = language.recall_at(scores, targets, citing, range(1, 4))
+        np.testing.assert_allclose(actual, [1 / 3, 2 / 3, 1])
+
+    def test_invalid_references(self) -> None:
+        """Negative indices, self-citations and non-finite scores cannot count as hits."""
+        scores = np.array([[0.2, 0.9]])
+        citing = np.array([1])
+        for target in ([-1], [2], [0.0], [1], []):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                language.recall_at(scores, np.array(target), citing, range(1, 2))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            language.recall_at(scores * np.nan, np.array([0]), citing, range(1, 2))
