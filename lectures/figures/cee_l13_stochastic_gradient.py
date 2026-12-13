@@ -359,7 +359,12 @@ def fit(
     """
     rng = np.random.default_rng(run.seed)
     N, D = A.shape
+    if BATCH < 1 or N < BATCH:
+        raise ValueError("training requires at least one complete minibatch")
+    if run.order not in ("shuffle", "file"):
+        raise ValueError(f"unknown visiting order {run.order!r}")
     per_pass = N // BATCH
+    visit = np.arange(N)
     total = round(passes * per_pass)
     at = {round(c * per_pass): c for c in checks if c <= passes}
     w, m, v, w_bar = (np.zeros(D) for _ in range(4))
@@ -367,8 +372,8 @@ def fit(
     kept: dict[float, np.ndarray] = {}
     for s in range(total):
         j = s % per_pass
-        if j == 0:
-            visit = rng.permutation(N) if run.order == "shuffle" else np.arange(N)
+        if j == 0 and run.order == "shuffle":
+            visit = rng.permutation(N)
         rows = visit[j * BATCH : (j + 1) * BATCH]
         g = gradient(w, A[rows], y[rows])
         if run.kind == "sgd":

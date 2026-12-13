@@ -2913,10 +2913,15 @@ def _(
     # the held-out ones. A bracketing search: while the best factor sits at an edge of those
     # tried, try the next one of the ladder past it; the kept factor must be interior.
     _t0 = time.perf_counter()
+    if TUNE_HOURS < 1 or not TUNE_START:
+        raise ValueError("tuning needs training hours and candidate factors")
     _seeds = [int(x) for x in episode_seeds(0)[:TUNE_HOURS]]
-    assert not set(_seeds) & set(EVAL_SEEDS)
+    if len(_seeds) != TUNE_HOURS or set(_seeds) & set(EVAL_SEEDS):
+        raise ValueError(
+            "tuning requires a complete set of training hours disjoint from evaluation"
+        )
     tune_delay, _grid = {}, list(TUNE_START)
-    while _grid:
+    while True:
         _res = run_pool([
             {"task": "fixed", "name": "tuning", "slug": f"tune_{round(100 * _f)}",
              "plan": webster_plans(sat["veh_per_h"], factor=_f)["15 min"], "seed": _e,
@@ -2927,6 +2932,8 @@ def _(
         for _k, _f in enumerate(_grid):
             _rs = _res[_k * len(_seeds) : (_k + 1) * len(_seeds)]
             tune_delay[_f] = float(np.mean([r["delay_s"] for r in _rs]))
+        if not all(np.isfinite(list(tune_delay.values()))):
+            raise ValueError("tuning requires finite delays")
         _best = min(tune_delay, key=tune_delay.__getitem__)
         _i = TUNE_LADDER.index(_best)
         if _best == min(tune_delay) and _i > 0:
@@ -2934,8 +2941,9 @@ def _(
         elif _best == max(tune_delay) and _i < len(TUNE_LADDER) - 1:
             _grid = [TUNE_LADDER[_i + 1]]
         else:
-            _grid = []
-    assert min(tune_delay) < _best < max(tune_delay), f"not interior: {tune_delay}"
+            break
+    if not min(tune_delay) < _best < max(tune_delay):
+        raise RuntimeError(f"not interior: {tune_delay}")
     tune_factor = _best
     tuned_plan = webster_plans(sat["veh_per_h"], factor=tune_factor)["15 min"]
     assert webster_plans(sat["veh_per_h"], factor=1.0)["15 min"] == plans["15 min"]

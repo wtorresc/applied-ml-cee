@@ -1874,7 +1874,7 @@ def agency_figure(agency: dict, policy: np.ndarray, out_dir: Path) -> None:
 
 # --------------------------------------------------------------------------- figures: signals
 
-CTRL_COLOR = dict(
+CTRL_COLOR: dict[str, str] = dict(
     zip(CONTROLLERS, ["#9a9a9a", "#6f6f6f", "#3d3d3d", ORANGE, BLUE, PINK, GREEN], strict=True)
 )
 
@@ -2256,11 +2256,16 @@ def tune_fixed(base: dict, sat: float) -> dict:
     Returns:
         The chosen factor, each factor's mean delay on the tuning hours, and the hours.
     """
+    if TUNE_HOURS < 1 or not TUNE_START:
+        raise ValueError("tuning needs training hours and candidate factors")
     seeds = [int(x) for x in episode_seeds(0)[:TUNE_HOURS]]
-    assert not set(seeds) & set(EVAL_SEEDS)
+    if len(seeds) != TUNE_HOURS or set(seeds) & set(EVAL_SEEDS):
+        raise ValueError(
+            "tuning requires a complete set of training hours disjoint from evaluation"
+        )
     tried: dict[float, float] = {}
     grid = list(TUNE_START)
-    while grid:
+    while True:
         specs = [
             {**base, "task": "fixed", "name": "tuning", "slug": f"tune_{round(100 * f)}",
              "plan": webster_plans(sat, factor=f)["15 min"], "seed": e, "routes": "demand",
@@ -2273,6 +2278,8 @@ def tune_fixed(base: dict, sat: float) -> dict:
             tried[f] = float(
                 np.mean([r["delay_s"] for r in res[k * len(seeds) : (k + 1) * len(seeds)]])
             )
+        if not all(np.isfinite(list(tried.values()))):
+            raise ValueError("tuning requires finite delays")
         best = min(tried, key=tried.__getitem__)
         i = TUNE_LADDER.index(best)
         if best == min(tried) and i > 0:
@@ -2280,8 +2287,9 @@ def tune_fixed(base: dict, sat: float) -> dict:
         elif best == max(tried) and i < len(TUNE_LADDER) - 1:
             grid = [TUNE_LADDER[i + 1]]
         else:
-            grid = []
-    assert min(tried) < best < max(tried), f"the chosen factor {best} is not interior: {tried}"
+            break
+    if not min(tried) < best < max(tried):
+        raise RuntimeError(f"the chosen factor {best} is not interior: {tried}")
     return {"factor": best, "tried": dict(sorted(tried.items())), "seeds": seeds}
 
 
