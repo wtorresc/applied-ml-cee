@@ -63,9 +63,10 @@ def features(paths: list[str]) -> np.ndarray:
     """CLIP image embeddings for each tile, shape (len(paths), 768)."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = transformers.CLIPModel.from_pretrained(MODEL, revision=REVISION)
+    if not isinstance(model, transformers.CLIPModel):
+        raise TypeError("expected a CLIP model for the image encoder")
     model.eval()
-    if device.type == "cuda":
-        model.cuda()
+    model.to(device=device)
     processor = transformers.CLIPImageProcessor.from_pretrained(MODEL, revision=REVISION)
     loader = DataLoader(Tiles(paths, processor), batch_size=128, num_workers=12, shuffle=False)
     out = []
