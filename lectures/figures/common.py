@@ -111,6 +111,28 @@ def require(path: Path, fetch_script: str, *then: str) -> Path:
     raise FileNotFoundError(f"{path} not found. Run {', then '.join(commands)}")
 
 
+def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+    """Convert a nonempty real array to double precision without rounding its values.
+
+    Args:
+        values: Numeric inputs to a calculation in double precision.
+        name: Input name for error messages.
+
+    Returns:
+        A finite float64 array of the original shape.
+
+    Raises:
+        TypeError: If the array contains nonnumeric, complex or boolean values.
+        ValueError: If empty, nonfinite or not exactly representable in float64.
+    """
+    array = np.asarray(values)
+    if array.dtype.kind not in "iuf":
+        raise TypeError(f"{name} must contain real numbers")
+    if not array.size or not np.isfinite(array).all():
+        raise ValueError(f"{name} must be nonempty and finite")
+    return array.astype(np.float64, casting="same_value", copy=False)
+
+
 def rmse(a: np.ndarray, b: np.ndarray) -> float:
     """Root-mean-square difference of two arrays of the same shape.
 

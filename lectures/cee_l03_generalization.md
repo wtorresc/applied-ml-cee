@@ -186,15 +186,15 @@ By k = 1,000, bias raises the held-out error to 1.24.
 
 ```python
 def cv_predict(X, y, folds, ks):               # ks: array of k values
-    pred = np.full((len(y), len(ks)), np.nan)
+    check_folds(folds, len(y))                 # once each, no overlap
+    pred = np.empty((len(y), len(ks)))
     for tr, te in folds:                       # te: one held-out block
         sc = StandardScaler().fit(X[tr])       # training rows only
         Z_tr, Z_te = sc.transform(X[tr]), sc.transform(X[te])
-        nn = NearestNeighbors(n_neighbors=ks.max(), algorithm="brute")
+        nn = NearestNeighbors(n_neighbors=int(ks.max()), algorithm="brute")
         _, idx = nn.fit(Z_tr).kneighbors(Z_te) # nearest first
-        total = np.cumsum(y[tr][idx], axis=1)  # sums of nearest 1..K
+        total = np.cumsum(y[tr][idx], axis=1, dtype=float)
         pred[te] = total[:, ks - 1] / ks
-    assert not np.isnan(pred).any()            # each row held out once
     return pred
 ```
 
@@ -207,7 +207,7 @@ KFold(5, shuffle=True) for random records; GroupKFold(5) by bridge, or by county
 change county code between inventories, so each bridge goes to its first county's fold. The reference
 is scikit-learn's cross_val_predict with a StandardScaler and KNeighborsRegressor pipeline and
 the same folds. One neighbor search per fold gives every k at once: the mean of the nearest k is a running sum
-divided by k. The scaler is part of the model, so it is fit inside each fold.
+divided by k. The notebook puts this inner loop in holdout_predict. Fit the scaler inside each fold.
 :::
 
 ## Between the mean and the twins

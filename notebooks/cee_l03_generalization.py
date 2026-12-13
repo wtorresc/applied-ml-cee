@@ -576,19 +576,57 @@ def _(FOLDS, GroupKFold, KFold, KS, NearestNeighbors, SEED, StandardScaler, TWIN
         _rows = np.arange(len(records))
         return [(_rows[_fold != _j], _rows[_fold == _j]) for _j in range(FOLDS)]
 
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
     def holdout_predict(
         X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, ks: np.ndarray = KS
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Fit on one set, predict another, for every k in ``ks``.
+        """Fit on one set and predict another, for every k in ``ks``.
+
+        Args:
+            X_tr: Training inputs.
+            y_tr: Training ratings.
+            X_te: Inputs to predict.
+            ks: Numbers of neighbors.
 
         Returns:
-            Predictions ``(len(X_te), len(ks))``; neighbor indices and distances,
-            ``(len(X_te), max(ks))``.
+            Predictions ``(len(X_te), len(ks))``; neighbor indices into ``X_tr`` and their
+            distances in standardized units, both ``(len(X_te), max(ks))``.
         """
+        if X_tr.ndim != 2 or X_te.ndim != 2 or y_tr.shape != (len(X_tr),):
+            raise ValueError("expected input matrices and one rating per training record")
+        if ks.ndim != 1 or not ks.size or ks.dtype.kind not in "iu":
+            raise ValueError("ks must be a nonempty vector of integers")
+        if ks.min() < 1 or ks.max() > len(X_tr):
+            raise ValueError("neighbor counts must be between 1 and the training size")
+        ks = ks.astype(np.intp, copy=False)
+        X_tr = finite_float64(X_tr, "training inputs")
+        X_te = finite_float64(X_te, "test inputs")
+        y_tr = finite_float64(y_tr, "ratings")
         sc = StandardScaler().fit(X_tr)
-        nn = NearestNeighbors(n_neighbors=int(ks.max()), algorithm="brute")
-        dist, idx = nn.fit(sc.transform(X_tr)).kneighbors(sc.transform(X_te))
-        total = np.cumsum(y_tr[idx], axis=1)
+        nn = NearestNeighbors(n_neighbors=int(ks.max()), algorithm="brute").fit(sc.transform(X_tr))
+        dist, idx = nn.kneighbors(sc.transform(X_te))
+        with np.errstate(over="raise", invalid="raise"):
+            total = np.cumsum(y_tr[idx], axis=1)
         return total[:, ks - 1] / ks, idx, dist
 
     def rmse_per_k(pred: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -602,11 +640,15 @@ def _(FOLDS, GroupKFold, KFold, KS, NearestNeighbors, SEED, StandardScaler, TWIN
             One RMSE per column.
 
         Raises:
-            ValueError: On any other shapes: a ``(N, 1)`` target would broadcast silently.
+            ValueError: If ``pred`` is not ``(N, len(ks))`` for a ``y`` of shape ``(N,)``: a
+                ``(N, 1)`` target would broadcast to a meaningless ``(N, N, len(ks))`` difference.
         """
         if pred.ndim != 2 or y.ndim != 1 or pred.shape[0] != y.shape[0]:
             raise ValueError(f"rmse_per_k of shapes {pred.shape} and {y.shape}")
-        return np.sqrt(((pred - y[:, None]) ** 2).mean(axis=0))
+        pred = finite_float64(pred, "predictions")
+        y = finite_float64(y, "ratings")
+        with np.errstate(over="raise", invalid="raise"):
+            return np.sqrt(((pred - y[:, None]) ** 2).mean(axis=0))
 
     def k_index(k: int) -> int:
         """Column of ``k`` in the prediction matrices."""
@@ -977,11 +1019,37 @@ def _(mo):
 
 
 @app.cell
-def _(NearestNeighbors, StandardScaler, np):
+def _(holdout_predict, np):
+    def check_folds(folds: list[tuple[np.ndarray, np.ndarray]], n: int) -> None:
+        """Check that the validation blocks partition the records without training leakage.
+
+        Args:
+            folds: Pairs of training and held-out row positions.
+            n: Number of records.
+
+        Raises:
+            ValueError: If a block is empty, positions are invalid, or a row is held out
+                more or less than once or occurs on both sides of a split.
+        """
+        seen = np.zeros(n, dtype=bool)
+        for tr, te in folds:
+            for rows in (tr, te):
+                if rows.ndim != 1 or rows.dtype.kind not in "iu" or not rows.size:
+                    raise ValueError("folds require nonempty vectors of integer row positions")
+                if rows.min() < 0 or rows.max() >= n or len(np.unique(rows)) != len(rows):
+                    raise ValueError("fold positions must be distinct and in bounds")
+            if np.intersect1d(tr, te, assume_unique=True).size:
+                raise ValueError("a held-out record also occurs in training")
+            if seen[te].any():
+                raise ValueError("a record is held out more than once")
+            seen[te] = True
+        if not n or not seen.all():
+            raise ValueError("every record must be held out once")
+
     def cv_predict(
         X: np.ndarray, y: np.ndarray, folds: list[tuple[np.ndarray, np.ndarray]], ks: np.ndarray
     ) -> np.ndarray:
-        """Out-of-fold k-NN predictions for every k in ks (the slide's listing).
+        """Out-of-fold k-NN predictions for every k in ``ks`` (the slide's listing).
 
         Args:
             X: Inputs, shape ``(N, D)``.
@@ -992,15 +1060,12 @@ def _(NearestNeighbors, StandardScaler, np):
         Returns:
             Predictions, shape ``(N, len(ks))``.
         """
-        pred = np.full((len(y), len(ks)), np.nan)
-        for tr, te in folds:  # te: one held-out block
-            sc = StandardScaler().fit(X[tr])  # training rows only
-            Z_tr, Z_te = sc.transform(X[tr]), sc.transform(X[te])
-            nn = NearestNeighbors(n_neighbors=ks.max(), algorithm="brute")
-            _, idx = nn.fit(Z_tr).kneighbors(Z_te)  # nearest first
-            total = np.cumsum(y[tr][idx], axis=1)  # sums of nearest 1..K
-            pred[te] = total[:, ks - 1] / ks
-        assert not np.isnan(pred).any()  # each row held out once
+        if X.ndim != 2 or y.shape != (len(X),):
+            raise ValueError("expected an input matrix and one rating per record")
+        check_folds(folds, len(y))
+        pred = np.empty((len(y), ks.size))
+        for tr, te in folds:
+            pred[te], _, _ = holdout_predict(X[tr], y[tr], X[te], ks)
         return pred
 
     return (cv_predict,)

@@ -40,6 +40,7 @@ import aml_style
 import title_art
 from bridges import COUNTY, FEATURES, POOR, find_twins, load_bridges
 from common import (
+    finite_float64,
     parse_out_dir,
     pct,
     rmse,
@@ -211,6 +212,33 @@ def encode(df: pd.DataFrame, extra: tuple[str, ...] = ()) -> np.ndarray:
 # Cross-validation (the code slide's listing) and held-out tests
 
 
+def check_folds(folds: list[tuple[np.ndarray, np.ndarray]], n: int) -> None:
+    """Check that the validation blocks partition the records without training leakage.
+
+    Args:
+        folds: Pairs of training and held-out row positions.
+        n: Number of records.
+
+    Raises:
+        ValueError: If a block is empty, positions are invalid, or a row is held out
+            more or less than once or occurs on both sides of a split.
+    """
+    seen = np.zeros(n, dtype=bool)
+    for tr, te in folds:
+        for rows in (tr, te):
+            if rows.ndim != 1 or rows.dtype.kind not in "iu" or not rows.size:
+                raise ValueError("folds require nonempty vectors of integer row positions")
+            if rows.min() < 0 or rows.max() >= n or len(np.unique(rows)) != len(rows):
+                raise ValueError("fold positions must be distinct and in bounds")
+        if np.intersect1d(tr, te, assume_unique=True).size:
+            raise ValueError("a held-out record also occurs in training")
+        if seen[te].any():
+            raise ValueError("a record is held out more than once")
+        seen[te] = True
+    if not n or not seen.all():
+        raise ValueError("every record must be held out once")
+
+
 def cv_predict(
     X: np.ndarray, y: np.ndarray, folds: list[tuple[np.ndarray, np.ndarray]], ks: np.ndarray
 ) -> np.ndarray:
@@ -225,15 +253,12 @@ def cv_predict(
     Returns:
         Predictions, shape ``(N, len(ks))``.
     """
-    pred = np.full((len(y), len(ks)), np.nan)
-    for tr, te in folds:  # te: one held-out block
-        sc = StandardScaler().fit(X[tr])  # training rows only
-        Z_tr, Z_te = sc.transform(X[tr]), sc.transform(X[te])
-        nn = NearestNeighbors(n_neighbors=ks.max(), algorithm="brute")
-        _, idx = nn.fit(Z_tr).kneighbors(Z_te)  # nearest first
-        total = np.cumsum(y[tr][idx], axis=1)  # sums of nearest 1..K
-        pred[te] = total[:, ks - 1] / ks
-    assert not np.isnan(pred).any()  # each row held out once
+    if X.ndim != 2 or y.shape != (len(X),):
+        raise ValueError("expected an input matrix and one rating per record")
+    check_folds(folds, len(y))
+    pred = np.empty((len(y), ks.size))
+    for tr, te in folds:
+        pred[te], _, _ = holdout_predict(X[tr], y[tr], X[te], ks)
     return pred
 
 
@@ -252,10 +277,21 @@ def holdout_predict(
         Predictions ``(len(X_te), len(ks))``; neighbor indices into ``X_tr`` and their
         distances in standardized units, both ``(len(X_te), max(ks))``.
     """
+    if X_tr.ndim != 2 or X_te.ndim != 2 or y_tr.shape != (len(X_tr),):
+        raise ValueError("expected input matrices and one rating per training record")
+    if ks.ndim != 1 or not ks.size or ks.dtype.kind not in "iu":
+        raise ValueError("ks must be a nonempty vector of integers")
+    if ks.min() < 1 or ks.max() > len(X_tr):
+        raise ValueError("neighbor counts must be between 1 and the training size")
+    ks = ks.astype(np.intp, copy=False)
+    X_tr = finite_float64(X_tr, "training inputs")
+    X_te = finite_float64(X_te, "test inputs")
+    y_tr = finite_float64(y_tr, "ratings")
     sc = StandardScaler().fit(X_tr)
     nn = NearestNeighbors(n_neighbors=int(ks.max()), algorithm="brute").fit(sc.transform(X_tr))
     dist, idx = nn.kneighbors(sc.transform(X_te))
-    total = np.cumsum(y_tr[idx], axis=1)
+    with np.errstate(over="raise", invalid="raise"):
+        total = np.cumsum(y_tr[idx], axis=1)
     return total[:, ks - 1] / ks, idx, dist
 
 
@@ -275,7 +311,10 @@ def rmse_per_k(pred: np.ndarray, y: np.ndarray) -> np.ndarray:
     """
     if pred.ndim != 2 or y.ndim != 1 or pred.shape[0] != y.shape[0]:
         raise ValueError(f"rmse_per_k of shapes {pred.shape} and {y.shape}")
-    return np.sqrt(((pred - y[:, None]) ** 2).mean(axis=0))
+    pred = finite_float64(pred, "predictions")
+    y = finite_float64(y, "ratings")
+    with np.errstate(over="raise", invalid="raise"):
+        return np.sqrt(((pred - y[:, None]) ** 2).mean(axis=0))
 
 
 def county_fold_of(df: pd.DataFrame) -> dict[str, int]:
@@ -630,11 +669,15 @@ def verify_listing(train: pd.DataFrame) -> dict[str, object]:
     ours = cv_predict(X, y, folds, KS)
     out: dict[str, object] = {"records": int(len(y))}
     for k in (1, K):  # the slide quotes k = 50 and the notes k = 1
-        ref = cross_val_predict(
-            make_pipeline(StandardScaler(), KNeighborsRegressor(n_neighbors=k, algorithm="brute")),
-            X,
-            y,
-            cv=folds,
+        ref = np.asarray(
+            cross_val_predict(
+                make_pipeline(
+                    StandardScaler(), KNeighborsRegressor(n_neighbors=k, algorithm="brute")
+                ),
+                X,
+                y,
+                cv=folds,
+            )
         )
         agree = np.isclose(ours[:, k_index(k)], ref, rtol=0, atol=1e-9)
         tie = np.zeros(len(y), dtype=bool)
@@ -992,8 +1035,8 @@ def leakage(train: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     by_interval = rec.groupby("inspection_interval")["rating"].agg(["mean", "size"])
     out["mean_rating_by_interval"] = {  # 1 decimal, as the slide quotes it
         str(int(i)): rnd(m, 1)
-        for i, m in by_interval["mean"].items()
-        if by_interval.at[i, "size"] >= MIN_INTERVAL_RECORDS
+        for i, m, size in by_interval.itertuples(name=None)
+        if size >= MIN_INTERVAL_RECORDS
     }
     lowest = rec[["superstructure", "substructure"]].min(axis=1)
     out["structural_eval_le_min_sup_sub_pct"] = pct((rec["structural_eval"] <= lowest).mean(), 0)
@@ -1169,7 +1212,7 @@ def county_errors(train: pd.DataFrame, curves: Curves) -> CountyErrors:
         "counties_300_plus": int(len(big)),
         "best": {"county": COUNTY[big.index[0]], "rmse": rnd(lo, 2)},
         "worst": {"county": COUNTY[big.index[-1]], "rmse": rnd(hi, 2)},
-        "cook": rnd(stats.at["031", "rmse"], 2),
+        "cook": rnd(stats["rmse"].loc["031"], 2),
         "rmse_sd": rnd(sd, 2),
         "null": {
             "permutations": NULL_PERMUTATIONS,
@@ -1284,7 +1327,7 @@ def pick_q(train: pd.DataFrame, neighbors: FoldNeighbors, held: set[int]) -> tup
     cand["gap"] = np.abs(y[cand["r1"]] - y[cand["c1"]])
     cand["adt"] = adt[cand["row"]]
     q_row = int(cand.sort_values(["gap", "adt"], ascending=False)["row"].iloc[0])
-    return q_row, int(tw.set_index("row").at[q_row, "twin_row"]), int(len(cand))
+    return q_row, int(tw.set_index("row")["twin_row"].loc[q_row]), int(len(cand))
 
 
 def trace_q(
@@ -1303,7 +1346,7 @@ def trace_q(
         The trace for the slides; ``_raw`` holds unrounded values for ``numbers.tex``.
     """
     y, st = train["rating"].to_numpy(float), train["structure"].to_numpy()
-    q = train.loc[q_row]
+    q = train.iloc[q_row]
     km = np.hypot(train["x_km"].to_numpy() - q["x_km"], train["y_km"].to_numpy() - q["y_km"])
     history = train[train["structure"] == q["structure"]].sort_values("nbi_year")
 
@@ -1333,7 +1376,7 @@ def trace_q(
         "county_k1": int(y[near_cty[0]]),
         "random_k1_m": int(round(1000 * float(km[near_rand[0]]), -1)),
         "county_k1_km": rnd(km[near_cty[0]], 1),
-        "county_k1_county": COUNTY[train.at[int(near_cty[0]), "county"]],
+        "county_k1_county": COUNTY[train["county"].iloc[near_cty[0]]],
         "random_k5": [kind(int(r)) for r in near_rand[:5]],
         "random_k5_mean": rnd(y[near_rand[:5]].mean(), 2),
         "county_k5_mean": rnd(y[near_cty[:5]].mean(), 2),
@@ -1368,16 +1411,17 @@ def attempt_and_trace(train: pd.DataFrame) -> tuple[dict[str, object], int]:
     rows = [int(near_rand[0]), int(near_rand[1]), int(near_cty[0]), int(near_cty[1])]
     assert rows[0] == twin_row or st[rows[0]] == st[twin_row], "random 1-NN is not the twin"
     assert len(set(rows)) == 4, rows
-    q = train.loc[q_row]
-    table = [describe(train.loc[r], q) | {"letter": c} for r, c in zip(rows, "ABCD", strict=True)]
+    q = train.iloc[q_row]
+    table = [describe(train.iloc[r], q) | {"letter": c} for r, c in zip(rows, "ABCD", strict=True)]
     trace = trace_q(train, q_row, twin_row, near_rand, near_cty) | {
         "n_train_random": int(len(folds["random"][fold_of["random"][q_row]][0])),
         "n_train_county": int(len(folds["county"][0][0])),
         "candidates": n_cand,
     }
+    ratings = train["rating"].to_numpy()[rows]
     estimates = {
-        "with_all": rnd(np.mean([t["rating"] for t in table]), 2),
-        "without_ab": rnd(np.mean([t["rating"] for t in table[2:]]), 2),
+        "with_all": rnd(ratings.mean(), 2),
+        "without_ab": rnd(ratings[2:].mean(), 2),
     }
     return {"table": table, "trace": trace, "estimates": estimates}, q_row
 
@@ -1408,7 +1452,7 @@ def tiny_loo(train: pd.DataFrame, attempt: dict[str, object], q_row: int) -> dic
     ]
     names = ["Q"] + [t["letter"] for t in table]
     sc = StandardScaler().fit(encode(train))
-    Z = sc.transform(encode(train.loc[rows]))
+    Z = np.asarray(sc.transform(encode(train.loc[rows])))
     d = np.sqrt(((Z[:, None, :] - Z[None, :, :]) ** 2).sum(-1))
     assert d.shape == (5, 5), d.shape
     y = train.loc[rows, "rating"].to_numpy(float)
@@ -1560,9 +1604,10 @@ def ratings_figure(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     assert (rec["rating"] % 1 == 0).all(), "ratings are whole numbers"
     counts = rec["rating"].astype(int).value_counts().reindex(range(10), fill_value=0)
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
-    poor = counts.index <= POOR
-    ax.bar(counts.index[~poor], counts.values[~poor], color=aml_style.PALETTE[0])
-    ax.bar(counts.index[poor], counts.values[poor], color=aml_style.PALETTE[1], hatch="//",
+    ratings, frequencies = counts.index.to_numpy(), counts.to_numpy()
+    poor = ratings <= POOR
+    ax.bar(ratings[~poor], frequencies[~poor], color=aml_style.PALETTE[0])
+    ax.bar(ratings[poor], frequencies[poor], color=aml_style.PALETTE[1], hatch="//",
            edgecolor="white")  # fmt: skip
     ax.set(xlabel="lowest of deck, superstructure, substructure", ylabel="bridges, 2018",
            xticks=range(10))  # fmt: skip
@@ -1655,8 +1700,8 @@ def county_map(train: pd.DataFrame, county: CountyErrors, out_dir: Path) -> None
         info = county.numbers[key]
         assert isinstance(info, dict)
         code = next(c for c, name in COUNTY.items() if name == info["county"])
-        x, y = centre.loc[code]
-        ax.scatter([x], [y], s=12 + stats.at[code, "n"] / 40, facecolor="none",
+        x, y = centre["lon"].loc[code], centre["lat"].loc[code]
+        ax.scatter([x], [y], s=12 + stats["n"].loc[code] / 40, facecolor="none",
                    edgecolor=aml_style.INK, lw=1.6)  # fmt: skip
         ax.annotate(f"{info['county']}: {info['rmse']:.2f}", (x, y),
                     xytext=(dx, -(y - centre["lat"].min()) * 40 - 30), textcoords="offset points",
