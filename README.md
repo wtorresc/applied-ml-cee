@@ -143,7 +143,9 @@ pixi exec --spec shellcheck shellcheck scripts/*.sh
 
 The [CI workflow](.github/workflows/course.yml) runs these checks on pushes and pull
 requests with a CPU test environment. It uses the [PyTorch CPU wheel pair](https://pytorch.org/get-started/previous-versions/#v2100)
-for import and fixture tests. Use the locked Pixi environment to reproduce results.
+and the [FAISS CPU wheel](https://pypi.org/project/faiss-cpu/1.10.0/) matching the
+course's FAISS version for import and fixture tests. Use the locked Pixi environment
+to reproduce results.
 The course check compares the lecture file sets, runs marimo and estimator checks on each
 notebook, and compares fresh exports with the published cells, ignoring generated cell IDs.
 

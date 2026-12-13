@@ -29,8 +29,10 @@ jobs:
 
           features = tomllib.loads(Path("pixi.toml").read_text())["feature"]
           pins = features["ml"]["dependencies"] | features["notebook"]["dependencies"]
+          # Use the same FAISS release as the course on the CPU runner.
+          pins["faiss-cpu"] = pins["faiss-gpu"]
           packages = (
-              "numpy scipy pandas scikit-learn statsmodels wntr matplotlib pillow "
+              "numpy scipy pandas scikit-learn statsmodels wntr networkx faiss-cpu matplotlib pillow "
               "transformers tokenizers nbformat marimo"
           ).split()
           subprocess.run(
