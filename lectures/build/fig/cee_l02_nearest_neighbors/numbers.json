@@ -426,13 +426,30 @@
   },
   "verify_listing": {
     "test_rows": 284,
-    "rows_matching": 283,
+    "rows_matching": 282,
     "rows_with_tie": 8,
     "ties_same_design": 4,
     "ties_identical_groups": 1,
     "ties_other": 3,
-    "rows_differing": 1,
+    "rows_differing": 2,
     "differing": [
+      {
+        "test_row": 326,
+        "strengths": [
+          28.7,
+          42.0
+        ],
+        "coarse_fine": [
+          [
+            987.8,
+            889.0
+          ],
+          [
+            987.8,
+            889.0
+          ]
+        ]
+      },
       {
         "test_row": 910,
         "strengths": [

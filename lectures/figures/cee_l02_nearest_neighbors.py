@@ -26,7 +26,16 @@ from sklearn.preprocessing import StandardScaler
 
 import aml_style
 import title_art
-from common import parse_out_dir, rmse, rnd, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    finite_float64,
+    parse_out_dir,
+    rmse,
+    rnd,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 from concrete import (
     CONCRETE_INGREDIENTS,
     FC,
@@ -133,10 +142,21 @@ def knn_regress(
     Returns:
         The mean and the sample standard deviation (ddof = 1) of the k nearest strengths.
     """
-    d2 = (Z_te**2).sum(1)[:, None] - 2 * Z_te @ Z_tr.T + (Z_tr**2).sum(1)[None, :]
-    assert d2.shape == (len(Z_te), len(Z_tr))
-    nn = np.argsort(d2, axis=1, kind="stable")[:, :k]  # k nearest
-    return y_tr[nn].mean(axis=1), y_tr[nn].std(axis=1, ddof=1)
+    if Z_tr.ndim != 2 or Z_te.ndim != 2 or Z_tr.shape[1] != Z_te.shape[1]:
+        raise ValueError("training and test matrices must have matching feature counts")
+    if y_tr.shape != (len(Z_tr),):
+        raise ValueError("expected one strength per training row")
+    if not isinstance(k, (int, np.integer)) or not 2 <= k <= len(Z_tr):
+        raise ValueError("sample spread requires an integer k from 2 to the training size")
+    Z_tr = finite_float64(Z_tr, "training inputs")
+    Z_te = finite_float64(Z_te, "test inputs")
+    y_tr = finite_float64(y_tr, "training strengths")
+    # Subtract first. Expanding the square can cancel all the significant digits.
+    with np.errstate(over="raise", invalid="raise"):
+        delta = Z_te[:, None, :] - Z_tr[None, :, :]
+        d2 = (delta**2).sum(axis=2)
+        nn = np.argsort(d2, axis=1, kind="stable")[:, :k]
+        return y_tr[nn].mean(axis=1), y_tr[nn].std(axis=1, ddof=1)
 
 
 def verify_listing(df: pd.DataFrame) -> dict[str, object]:
@@ -157,14 +177,13 @@ def verify_listing(df: pd.DataFrame) -> dict[str, object]:
         then k + 1) and their coarse and fine aggregate (kg/m³).
 
     Raises:
-        ValueError: If the two codes disagree away from a tie, or on a tie that is not between
-            identical groups (the slide says only that kind changes the mean).
+        ValueError: If the two codes disagree away from a tie.
     """
     y = df["strength"].to_numpy()
     tr, te = grouped_splits(df)[0]
     scaler = StandardScaler().fit(mix_groups(df.iloc[tr]))
-    Z_tr = scaler.transform(mix_groups(df.iloc[tr]))
-    Z_te = scaler.transform(mix_groups(df.iloc[te]))
+    Z_tr = np.asarray(scaler.transform(mix_groups(df.iloc[tr])))
+    Z_te = np.asarray(scaler.transform(mix_groups(df.iloc[te])))
     mean, _ = knn_regress(Z_tr, y[tr], Z_te, K)
     ref = KNeighborsRegressor(n_neighbors=K, algorithm="brute").fit(Z_tr, y[tr]).predict(Z_te)
     d2 = ((Z_te[:, None, :] - Z_tr[None, :, :]) ** 2).sum(-1)
@@ -181,8 +200,6 @@ def verify_listing(df: pd.DataFrame) -> dict[str, object]:
     same_design = tie & (design[r_k] == design[r_k1])
     same_groups = tie & np.isclose(groups[r_k], groups[r_k1]).all(axis=1)
     differing = np.flatnonzero(~agree)
-    if not (same_groups[differing] & ~same_design[differing]).all():
-        raise ValueError("a differing test is not a tie between two designs with equal groups")
     return {
         "test_rows": int(len(te)),
         "rows_matching": int(agree.sum()),
@@ -196,7 +213,7 @@ def verify_listing(df: pd.DataFrame) -> dict[str, object]:
                 "test_row": int(te[i]),
                 "strengths": [rnd(y[r_k[i]], 1), rnd(y[r_k1[i]], 1)],
                 "coarse_fine": [
-                    [rnd(df["coarse_agg"].iat[r], 1), rnd(df["fine_agg"].iat[r], 1)]
+                    [rnd(df["coarse_agg"].iloc[r], 1), rnd(df["fine_agg"].iloc[r], 1)]
                     for r in (r_k[i], r_k1[i])
                 ],
             }
@@ -490,9 +507,10 @@ def record_examples(df: pd.DataFrame) -> dict[str, dict[str, object]]:
         ValueError: If either example no longer is what the slide says.
     """
     first = df.groupby("mix")[[*CONCRETE_INGREDIENTS, "design"]].first()
-    a, b = (first.loc[m] for m in ROUNDING_EXAMPLE_MIXES)
-    differs = [c for c in CONCRETE_INGREDIENTS if a[c] != b[c]]
-    if a["design"] != b["design"] or differs != ["fine_agg"] or abs(a.fine_agg - b.fine_agg) >= 1:
+    pair = first.loc[list(ROUNDING_EXAMPLE_MIXES)]
+    differs = [c for c in CONCRETE_INGREDIENTS if pair[c].nunique() != 1]
+    fine = pair["fine_agg"].to_numpy()
+    if pair["design"].nunique() != 1 or differs != ["fine_agg"] or np.ptp(fine) >= 1:
         raise ValueError(f"mixes {ROUNDING_EXAMPLE_MIXES} are not a rounded copy: {differs}")
     twin = df.loc[list(DUPLICATE_RECORD_ROWS)]
     if twin["design"].nunique() != 1 or twin["strength"].nunique() != 1 or (twin.age != 28).any():
@@ -500,8 +518,8 @@ def record_examples(df: pd.DataFrame) -> dict[str, dict[str, object]]:
     return {
         "rounding": {
             "mixes": list(ROUNDING_EXAMPLE_MIXES),
-            "design": int(a["design"]),
-            "fine_agg": sorted(rnd(v, 1) for v in (a["fine_agg"], b["fine_agg"])),
+            "design": int(pair["design"].iloc[0]),
+            "fine_agg": sorted(rnd(v, 1) for v in fine),
         },
         "duplicate": {
             "rows": list(DUPLICATE_RECORD_ROWS),
@@ -725,11 +743,12 @@ def water_sweep(df: pd.DataFrame, trace_row: int, train: np.ndarray) -> Sweep:
     sweep["water"] = water
     Zs = mix_groups(sweep)
     scaler = StandardScaler().fit(X[train])
-    Z_tr = scaler.transform(X[train])
+    Z = np.asarray(scaler.transform(X))
+    Z_tr = Z[train]
     model = KNeighborsRegressor(n_neighbors=K).fit(Z_tr, y[train])
-    Zs_std = scaler.transform(Zs)
-    pred = model.predict(Zs_std)
+    Zs_std = np.asarray(scaler.transform(Zs))
     dist, nbr = model.kneighbors(Zs_std)
+    pred = y[train[nbr]].mean(axis=1)
     wb = Zs[:, 0]
     steps = np.diff(pred)
     ups = int((steps > 1e-9).sum())
@@ -740,17 +759,17 @@ def water_sweep(df: pd.DataFrame, trace_row: int, train: np.ndarray) -> Sweep:
     if any(not np.array_equal(np.sort(train[n]), five) for n in nbr[flat:]):
         raise ValueError("the neighbors change on the sweep's last terrace")
 
-    def nearest(Z: np.ndarray) -> np.ndarray:
-        """Distance from each row of ``Z`` (standardized) to its nearest training test."""
-        return model.kneighbors(Z, n_neighbors=1)[0][:, 0]
+    def nearest(queries: np.ndarray) -> np.ndarray:
+        """Distance from each standardized query to its nearest training test."""
+        return model.kneighbors(queries, n_neighbors=1)[0][:, 0]
 
-    held_out = nearest(scaler.transform(X[te0]))
+    held_out = nearest(Z[te0])
     wet = train[X[train, 0] > wb[flat]]  # training tests wetter than the last terrace starts
     other = slice(1, None)  # the groups other than w/b
-    z_row = scaler.transform(X[[trace_row]])
-    d_other = np.sqrt(((scaler.transform(X[wet])[:, other] - z_row[:, other]) ** 2).sum(1))
-    d_five = np.sqrt(((scaler.transform(X[five])[:, other] - z_row[:, other]) ** 2).sum(1))
-    d_wet_end = np.sqrt(((scaler.transform(X[wet]) - Zs_std[-1]) ** 2).sum(1))
+    z_row = Z[[trace_row]]
+    d_other = np.sqrt(((Z[wet][:, other] - z_row[:, other]) ** 2).sum(1))
+    d_five = np.sqrt(((Z[five][:, other] - z_row[:, other]) ** 2).sum(1))
+    d_wet_end = np.sqrt(((Z[wet] - Zs_std[-1]) ** 2).sum(1))
     a_const, b_const = abrams_constants(df)
     numbers: dict[str, float | int] = {
         "sweep_wb_min": WB_SWEEP[0],
@@ -881,6 +900,33 @@ def pooled_28d(df: pd.DataFrame) -> Pooled:
     return Pooled(rows=r, pred=p, spread=s, splits=len(splits))
 
 
+def bootstrap_counts(weights: np.ndarray, measured: np.ndarray) -> np.ndarray:
+    """Validate resampling counts and promote them before matrix multiplication.
+
+    Args:
+        weights: One row of multiplicities per draw.
+        measured: Measured strengths, one per column.
+
+    Returns:
+        Counts in float64, with exact whole-number sums for every draw.
+
+    Raises:
+        ValueError: If the counts are invalid or a draw lacks either class.
+    """
+    if weights.ndim != 2 or weights.shape[1] != len(measured):
+        raise ValueError("expected a count for each prediction in each draw")
+    counts = finite_float64(weights, "resampling counts")
+    if (counts < 0).any() or (counts != np.floor(counts)).any():
+        raise ValueError("resampling counts must be nonnegative integers")
+    # Every subset sum must fit in the exact integer range of float64.
+    if (counts.sum(axis=1) >= 2**53).any():
+        raise ValueError("draw too large for exact counts")
+    for mask in (measured < FC, measured >= FC):
+        if (counts[:, mask].sum(axis=1) == 0).any():
+            raise ValueError("each draw must contain both weak and strong mixes")
+    return counts
+
+
 def spread_vs_fixed(
     pred: np.ndarray, spread: np.ndarray, measured: np.ndarray, weights: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -903,8 +949,17 @@ def spread_vs_fixed(
         (B,).
 
     Raises:
-        ValueError: If no margin on the grid accepts as few weak mixes as the spread rule.
+        ValueError: If inputs are misaligned, counts or spreads are invalid, a draw
+            lacks a class, or no fixed margin accepts as few weak mixes as the spread rule.
     """
+    if pred.ndim != 1 or pred.shape != spread.shape or pred.shape != measured.shape:
+        raise ValueError("expected aligned vectors of predictions, spreads and strengths")
+    pred = finite_float64(pred, "predictions")
+    spread = finite_float64(spread, "spreads")
+    measured = finite_float64(measured, "strengths")
+    if (spread < 0).any():
+        raise ValueError("spreads cannot be negative")
+    weights = bootstrap_counts(weights, measured)
     grid = np.round(np.arange(0, MARGIN_MAX + 0.001, MARGIN_STEP), 2)
     weak, strong = measured < FC, measured >= FC
     acc_spread = pred - spread >= FC
@@ -937,7 +992,7 @@ def design_bootstrap(pooled: Pooled, measured: np.ndarray, design: np.ndarray) -
     designs, which = np.unique(design, return_inverse=True)
     rng = np.random.default_rng(BOOT_SEED)
     picks = rng.integers(0, len(designs), size=(BOOT_DRAWS, len(designs)))
-    counts = np.stack([np.bincount(d, minlength=len(designs)) for d in picks]).astype(float)
+    counts = np.stack([np.bincount(d, minlength=len(designs)) for d in picks])
     diff, _ = spread_vs_fixed(pooled.pred, pooled.spread, measured, counts[:, which])
     return diff
 
@@ -981,7 +1036,7 @@ def decision_tradeoff(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     fa0, fr0 = rates(p >= FC)
     fa5, fr5 = rates(p - MARGIN_FIXED >= FC)
     fas, frs = rates(p - s >= FC)
-    gap, m_eq = spread_vs_fixed(p, s, t, np.ones((1, len(t))))
+    gap, m_eq = spread_vs_fixed(p, s, t, np.ones((1, len(t)), dtype=int))
     m_eq_mpa = float(m_eq[0])
     fa_eq, fr_eq = rates(p - m_eq_mpa >= FC)
     boot = 100 * design_bootstrap(pooled, t, df["design"].to_numpy()[pooled.rows])
@@ -1146,9 +1201,33 @@ def attempt_rows(df: pd.DataFrame, row: int, train: np.ndarray) -> list[int]:
     return list(chosen.values())
 
 
+@dataclass(frozen=True)
+class AttemptMix:
+    """Unrounded observations for one candidate in the in-class exercise."""
+
+    row: int
+    letter: str
+    strengths: np.ndarray
+    wb: float
+    distance: float
+    water_share_pct: float
+
+    def numbers(self, df: pd.DataFrame) -> dict[str, object]:
+        """Round only the values printed for students."""
+        return {
+            "row": self.row,
+            **{c: rnd(df[c].iloc[self.row], 1) for c in RAW_INPUTS},
+            "strengths": [rnd(v, 1) for v in self.strengths],
+            "wb": rnd(self.wb, 2),
+            "raw_distance": rnd(self.distance, 1),
+            "water_share_pct": rnd(self.water_share_pct, 1),
+            "letter": self.letter,
+        }
+
+
 def describe_attempt(
     df: pd.DataFrame, row: int, train: np.ndarray, rows: list[int]
-) -> list[dict[str, object]]:
+) -> list[AttemptMix]:
     """Describe the attempt mixes, lettered A to D by raw distance to the traced mix.
 
     Args:
@@ -1160,7 +1239,6 @@ def describe_attempt(
     Returns:
         Per mix, nearest first: proportions, its strengths in training at the same age, w/b, raw
         distance to the proposed mix, and the share of the squared raw distance due to water.
-        Keys ``_wb`` and ``_distance`` hold unrounded values for the figure.
 
     Raises:
         ValueError: If a mix was tested at another age than the proposed mix.
@@ -1170,32 +1248,28 @@ def describe_attempt(
     w = CONCRETE_INGREDIENTS.index("water")
     mix, age = df["mix"].to_numpy(), df["age"].to_numpy()
     wb = mix_groups(df)[:, 0]
-    mixes: list[dict[str, object]] = []
-    for i in rows:
-        diff = X[i] - X[row]
-        d2 = float(diff @ diff)
+    if (age[rows] != age[row]).any():
+        raise ValueError("the attempt mixes must share the proposed mix's age")
+    diff = X[rows] - X[row]
+    d2 = (diff**2).sum(axis=1)
+    mixes = []
+    for letter, j in zip("ABCD", np.argsort(d2, kind="stable"), strict=True):
+        i = rows[j]
         same = train[(mix[train] == mix[i]) & (age[train] == age[i])]
         mixes.append(
-            {
-                "row": i,
-                **{c: rnd(df[c].iat[i], 1) for c in RAW_INPUTS},
-                "strengths": sorted(rnd(v, 1) for v in y[same]),
-                "wb": rnd(wb[i], 2),
-                "raw_distance": rnd(np.sqrt(d2), 1),
-                "water_share_pct": rnd(100 * diff[w] ** 2 / d2, 1),
-                "_wb": float(wb[i]),
-                "_distance": float(np.sqrt(d2)),
-            }
+            AttemptMix(
+                row=i,
+                letter=letter,
+                strengths=np.sort(y[same]),
+                wb=float(wb[i]),
+                distance=float(np.sqrt(d2[j])),
+                water_share_pct=float(100 * diff[j, w] ** 2 / d2[j]),
+            )
         )
-    mixes.sort(key=lambda m: m["_distance"])
-    for letter, m in zip("ABCD", mixes, strict=True):
-        m["letter"] = letter
-    if any(age[m["row"]] != age[row] for m in mixes):
-        raise ValueError("the attempt mixes must share the proposed mix's age")
     return mixes
 
 
-def plot_attempt(mixes: list[dict[str, object]], wb_row: float, out_dir: Path) -> None:
+def plot_attempt(mixes: list[AttemptMix], wb_row: float, out_dir: Path) -> None:
     """Raw distance against w/b for the attempt mixes: what raw units listen to.
 
     Args:
@@ -1215,18 +1289,18 @@ def plot_attempt(mixes: list[dict[str, object]], wb_row: float, out_dir: Path) -
     )
     for j, m in enumerate(mixes):
         ax.plot(
-            m["_distance"],
-            m["_wb"],
+            m.distance,
+            m.wb,
             marker=aml_style.MARKERS[j],
             ls="none",
             ms=10,
             color=aml_style.PALETTE[j],
         )
-        mpa = ", ".join(f"{v:.1f}" for v in m["strengths"])
-        below = m["_wb"] <= wb_row  # keep labels off the dashed line
+        mpa = ", ".join(f"{v:.1f}" for v in m.strengths)
+        below = m.wb <= wb_row  # keep labels off the dashed line
         ax.annotate(
-            f"{m['letter']}: {mpa} MPa",
-            (m["_distance"], m["_wb"]),
+            f"{m.letter}: {mpa} MPa",
+            (m.distance, m.wb),
             xytext=(9, -8 if below else 8),
             textcoords="offset points",
             fontsize=12,
@@ -1258,15 +1332,15 @@ def attempt_mixes(
     wb = mix_groups(df)[:, 0]
     mixes = describe_attempt(df, row, train, attempt_rows(df, row, train))
     plot_attempt(mixes, float(wb[row]), out_dir)
-    proposed = {c: rnd(df[c].iat[row], 1) for c in RAW_INPUTS}
+    proposed = {c: rnd(df[c].iloc[row], 1) for c in RAW_INPUTS}
     proposed |= {"wb": rnd(wb[row], 2), "strength": rnd(y[row], 1)}
-    matched = [m for m in mixes if abs(m["_wb"] - wb[row]) <= WB_MATCH]
+    matched = [m for m in mixes if abs(m.wb - wb[row]) <= WB_MATCH]
     return {
-        "mixes": mixes,
+        "mixes": [m.numbers(df) for m in mixes],
         "proposed": proposed,
-        "mean_raw_nearest": rnd(np.mean(mixes[0]["strengths"]), 1),
-        "mean_wb_matched": rnd(np.mean([v for m in matched for v in m["strengths"]]), 1),
-        "letters_wb_matched": [m["letter"] for m in matched],
+        "mean_raw_nearest": rnd(np.mean(mixes[0].strengths), 1),
+        "mean_wb_matched": rnd(np.mean([v for m in matched for v in m.strengths]), 1),
+        "letters_wb_matched": [m.letter for m in matched],
     }
 
 
@@ -1427,9 +1501,18 @@ def mixes_figure(df: pd.DataFrame, out_dir: Path) -> None:
     for m, tests in df.groupby("mix"):
         g = tests.groupby("age")["strength"].mean()
         if counts[m] > 1:
-            ax.plot(g.index, g.values, color=aml_style.PALETTE[0], lw=0.8, ls="-", alpha=0.45)
+            ax.plot(
+                g.index.to_numpy(),
+                g.to_numpy(),
+                color=aml_style.PALETTE[0],
+                lw=0.8,
+                ls="-",
+                alpha=0.45,
+            )
         else:
-            ax.plot(g.index, g.values, "o", color=aml_style.PALETTE[1], ms=3.5, alpha=0.7)
+            ax.plot(
+                g.index.to_numpy(), g.to_numpy(), "o", color=aml_style.PALETTE[1], ms=3.5, alpha=0.7
+            )
     ax.axhline(FC, color=aml_style.INK, lw=1.4, ls="--")
     ax.set(xscale="log", xlabel="age (days)", ylabel="strength (MPa)")
     ax.set_xticks([1, 7, 28, 90, 365], ["1", "7", "28", "90", "365"])
@@ -1514,13 +1597,13 @@ def terraces_figure(
     ax = fig.add_subplot(projection="3d")
     ax.computed_zorder = False
     aml_style.surface3d(ax, W, L, pred, cmap="cividis")
-    ax.scatter([X[row, 0]], [X[row, 5]], [y[row]], color=aml_style.PALETTE[1], s=70,
+    ax.scatter(X[[row], 0], X[[row], 5], y[[row]], color=aml_style.PALETTE[1], s=70,
                edgecolor="white", zorder=5)  # fmt: skip
     ax.set_xlabel("w/b", labelpad=-2, fontsize=12)
     ax.set_ylabel("age (days)", labelpad=-2, fontsize=12)
     ax.set_yticks(np.log([1, 7, 28, 365]), ["1", "7", "28", "365"])
     ax.set_xticks([0.3, 0.5, 0.7])
-    ax.set_zticks([20, 40, 60])
+    ax.zaxis.set_ticks([20, 40, 60])
     ax.set_title("5-NN prediction (MPa)", loc="left", fontsize=13, pad=0)
     aml_style.style3d(ax, elev=32, azim=-50)
     aml_style.save(fig, out_dir, "terraces")

@@ -156,9 +156,9 @@ both sets.
 def knn_regress(Z_tr: np.ndarray, y_tr: np.ndarray, Z_te: np.ndarray,
                 k: int) -> tuple[np.ndarray, np.ndarray]:
     """Mean and spread of the k nearest training strengths."""
-    d2 = ((Z_te**2).sum(1)[:, None] - 2 * Z_te @ Z_tr.T
-          + (Z_tr**2).sum(1)[None, :])
-    assert d2.shape == (len(Z_te), len(Z_tr))
+    # Finite float64 inputs, 2 <= k <= number of training rows
+    delta = Z_te[:, None, :] - Z_tr[None, :, :]
+    d2 = (delta**2).sum(axis=2)
     nn = np.argsort(d2, axis=1, kind="stable")[:, :k]  # k nearest
     return y_tr[nn].mean(axis=1), y_tr[nn].std(axis=1, ddof=1)
 ```
@@ -169,12 +169,12 @@ def knn_regress(Z_tr: np.ndarray, y_tr: np.ndarray, Z_te: np.ndarray,
 ::: notes
 Take a show of hands: on every test, on almost every test, or often different. The next slide
 answers. The spread is the sample standard deviation of the k strengths (ddof = 1: divide by
-k − 1, since the k neighbors are a sample).
+k − 1). Subtract first to avoid cancellation. The notebook checks the inputs before this step.
 :::
 
 ## Raw units pick the wrong neighbors
 
-Raw units pick A and B; the groups pick D, C, B. Matches scikit-learn on 283 of 284 tests (the one difference is a tie; 8 tests have ties).
+Raw units pick A and B; the groups pick D, C, B. 282 of 284 predictions matched scikit-learn. Both differences were among the 8 ties.
 
 | Rank | Raw: w/b | Raw: MPa | Groups: w/b | Groups: MPa |
 |:--|--:|--:|--:|--:|
@@ -190,8 +190,8 @@ Ties: 8 of the 284 tests have two training records equally far away at rank 5. F
 design tested at two ages equally far in log age (14 and 56 days around 28, or 7 and 28 around
 14); three come from a series that steps slag up and down around the test's design; one is two
 designs the encoder cannot tell apart (only the coarse/fine split differs), measured 25.6 and
-26.2 MPa. Which tied record counts is arbitrary in both codes; only that last one changes the
-mean. The 38.5 MPa records at ranks 1 and 2 are one more
+26.2 MPa. Our stable sort keeps training order at exact ties. In this run, one log-age tie
+and the identical groups gave different means. The 38.5 MPa records at ranks 1 and 2 are one more
 design, entered twice, left out of the attempt because both encoders find it.
 Return to the attempt: matching on w/b, as most engineers do, is what the groups encode. Error:
 +13.5 MPa with raw units, +6.7 MPa with the groups; measured 35.9. Work this by hand in the
@@ -320,7 +320,7 @@ mixes accepted, 14.9% of strong rejected. 5 MPa: 4.4% and 36.5%. The neighbors' 
 (sample standard deviation, median 4.7 MPa): 4.8% and 37.0%. A fixed 4.62 MPa margin accepts
 the same 4.8% of weak mixes and rejects 34.8% of strong ones: 2.2 points fewer. Resampling the
 308 designs (400 draws, the margin matched again in each) puts that gap between −5.2 and +8.9
-points, at or below zero in 29% of draws: the spread is no better than a fixed margin.
+points for the central 95% of draws. It is at or below zero in 29%. This leaves the fits fixed.
 :::
 
 ## Screen with k-NN; accept with cylinders
@@ -334,9 +334,9 @@ points, at or below zero in 29% of draws: the spread is no better than a fixed m
 ::: notes
 When not to use the method is part of the method. Duplicated records also make the spread too
 small: two copies of one test agree perfectly.
-The neighbors' spread (proposed mix: 42.6 ± 6.4 MPa, measured 35.9) is no better than a fixed
-margin: a fixed 4.62 MPa accepts as few weak mixes (4.8%) and rejects 34.8% of strong ones
-against 37.0%, a gap that resampling the designs puts between −5.2 and +8.9 points. With k = 5
+For the proposed mix, 42.6 ± 6.4 MPa describes neighboring strengths. The test measured 35.9.
+We matched the 4.62 MPa margin on the same held-out outcomes used to compare the rules.
+This comparison is retrospective. Choose the margin on separate data before testing it. With k = 5
 the spread is noisy itself. The engineer of record signs the design, not
 the model. Uncertainty with a guarantee comes later: calibration (Lecture 10), conformal
 prediction (Lecture 11).

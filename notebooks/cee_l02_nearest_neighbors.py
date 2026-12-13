@@ -730,28 +730,58 @@ def _(mo):
 
 @app.cell
 def _(np):
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
     def knn_regress(
         Z_tr: np.ndarray, y_tr: np.ndarray, Z_te: np.ndarray, k: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Mean and spread of the k nearest training strengths (the slide's listing).
+        """Mean and spread of the k nearest training strengths (the code slide's listing).
 
         Args:
-            Z_tr: Encoded training tests, shape ``(N, D)``.
-            y_tr: Training strengths, shape ``(N,)``.
-            Z_te: Encoded queries, shape ``(M, D)``.
+            Z_tr: Encoded training rows, shape (N, D).
+            y_tr: Their strengths, shape (N,).
+            Z_te: Encoded rows to predict, shape (M, D).
             k: Number of neighbors (at least 2, for the spread).
 
         Returns:
-            Mean and sample standard deviation (ddof = 1) of the k neighbors' strengths, each
-            shape ``(M,)``.
+            The mean and the sample standard deviation (ddof = 1) of the k nearest strengths.
         """
-        d2 = (Z_te**2).sum(1)[:, None] - 2 * Z_te @ Z_tr.T + (Z_tr**2).sum(1)[None, :]
-        assert d2.shape == (len(Z_te), len(Z_tr))
-        nn = np.argsort(d2, axis=1, kind="stable")[:, :k]  # k nearest
-        assert nn.shape == (len(Z_te), k)
-        return y_tr[nn].mean(axis=1), y_tr[nn].std(axis=1, ddof=1)
+        if Z_tr.ndim != 2 or Z_te.ndim != 2 or Z_tr.shape[1] != Z_te.shape[1]:
+            raise ValueError("training and test matrices must have matching feature counts")
+        if y_tr.shape != (len(Z_tr),):
+            raise ValueError("expected one strength per training row")
+        if not isinstance(k, (int, np.integer)) or not 2 <= k <= len(Z_tr):
+            raise ValueError("sample spread requires an integer k from 2 to the training size")
+        Z_tr = finite_float64(Z_tr, "training inputs")
+        Z_te = finite_float64(Z_te, "test inputs")
+        y_tr = finite_float64(y_tr, "training strengths")
+        # Subtract first. Expanding the square can cancel all the significant digits.
+        with np.errstate(over="raise", invalid="raise"):
+            delta = Z_te[:, None, :] - Z_tr[None, :, :]
+            d2 = (delta**2).sum(axis=2)
+            nn = np.argsort(d2, axis=1, kind="stable")[:, :k]
+            return y_tr[nn].mean(axis=1), y_tr[nn].std(axis=1, ddof=1)
 
-    return (knn_regress,)
+    return finite_float64, knn_regress
 
 
 @app.cell
@@ -772,7 +802,8 @@ def _(K, KNeighborsRegressor, StandardScaler, df, grouped_splits, knn_regress, m
     tr0, te0 = grouped_splits(df)[0]
     _sc = StandardScaler().fit(mix_groups(df.iloc[tr0]))
     Z_tr0, Z_te0 = _sc.transform(mix_groups(df.iloc[tr0])), _sc.transform(mix_groups(df.iloc[te0]))
-    _rows, _agree_at = [], {}
+    _rows = []
+    _exact = np.sort(((Z_te0[:, None, :] - Z_tr0[None, :, :]) ** 2).sum(-1), axis=1)
     for _k in (2, 3, 5, 9, 15):
         _mean, _ = knn_regress(Z_tr0, _y[tr0], Z_te0, _k)
         _ref = (
@@ -780,42 +811,40 @@ def _(K, KNeighborsRegressor, StandardScaler, df, grouped_splits, knn_regress, m
             .fit(Z_tr0, _y[tr0])
             .predict(Z_te0)
         )
-        _exact = np.sort(((Z_te0[:, None, :] - Z_tr0[None, :, :]) ** 2).sum(-1), axis=1)
         _tie = np.isclose(_exact[:, _k - 1], _exact[:, _k], rtol=0, atol=1e-9)
-        _agree_at[_k] = np.isclose(_mean, _ref, rtol=0, atol=1e-9)
-        assert _agree_at[_k][~_tie].all(), f"k={_k}: disagreement away from ties"
+        _agree = np.isclose(_mean, _ref, rtol=0, atol=1e-9)
+        assert _agree[~_tie].all(), f"k={_k}: disagreement away from ties"
         _rows.append(
             {
                 "k": _k,
                 "test rows": len(te0),
                 "rows with a tie": int(_tie.sum()),
-                "rows that differ": int((~_agree_at[_k]).sum()),
+                "rows that differ": int((~_agree).sum()),
             }
         )
-    differs_k5 = ~_agree_at[K]
     _check = pd.DataFrame(_rows).set_index("k")
-    # Slide "Raw units pick the wrong neighbors": 284 tests, 8 with a tie, 1 differs.
-    assert (len(te0), _check.at[K, "rows with a tie"], int(differs_k5.sum())) == (284, 8, 1)
+    # Exact ties keep training order here. The library can choose another tied row.
+    assert (len(te0), _check.at[K, "rows with a tie"]) == (284, 8)
     _check
-    return Z_te0, Z_tr0, differs_k5, te0, tr0
+    return Z_te0, Z_tr0, te0, tr0
 
 
 @app.cell
 def _(mo):
     mo.md(r"""
-    **Result.** At $k = 5$, 283 of the 284 tests match to $10^{-9}$; the other has a tie for the
-    5th neighbor: its 5th and 6th nearest training records are exactly equally far away. 8 of
-    the 284 tests have such a tie, and which tied record counts as the 5th is then arbitrary in
-    both codes. For one test the two codes pick differently, and the mean changes.
+    **Result.** At $k = 5$, 282 of the 284 predictions matched to $10^{-9}$ in the lecture
+    run. Eight tests have a tie at the cutoff within the distance tolerance. Our stable sort
+    keeps training order for exactly equal values. Small differences in arithmetic or a
+    different choice among tied rows can change the count. Check agreement away from ties.
 
-    **Investigate.** Why would two records be exactly equally far from a test? The next cell
-    lists the 8 ties, then the seven nearest training records of the test that differs.
+    **Investigate.** Why would two records be equally far from a test? The next cell lists the
+    eight ties and the nearest records for the example with identical encoded groups.
     """)
     return
 
 
 @app.cell
-def _(INGREDIENTS, K, Z_te0, Z_tr0, df, differs_k5, mix_groups, np, pd, te0, tr0):
+def _(INGREDIENTS, K, Z_te0, Z_tr0, df, mix_groups, np, pd, te0, tr0):
     _d2 = ((Z_te0[:, None, :] - Z_tr0[None, :, :]) ** 2).sum(-1)
     assert _d2.shape == (len(te0), len(tr0)), _d2.shape
     _order = np.argsort(_d2, axis=1, kind="stable")
@@ -829,12 +858,11 @@ def _(INGREDIENTS, K, Z_te0, Z_tr0, df, differs_k5, mix_groups, np, pd, te0, tr0
     _series = ~_same_design & ~_same_groups
     _mid = np.isclose(_g[_r5] + _g[_r6], 2 * _g[_tests])  # test halfway between the two, per group
     # 4 ties: one design at two ages equally far in ln age; 3: a series stepping slag by 10% of
-    # the binder, the test's design in the middle; 1: two designs with identical groups (the
-    # test where the codes differ). None is one design and age entered twice.
+    # the binder, the test's design in the middle; 1: two designs with identical groups.
+    # None is one design and age entered twice.
     assert (_same_design.sum(), _series.sum(), _same_groups.sum()) == (4, 3, 1)
     assert _mid[_same_design, 5].all() and _mid[_series, 1].all()
     assert np.allclose(np.abs(_g[_r5, 1] - _g[_r6, 1])[_series], 0.2)
-    assert list(_tests[_same_groups]) == list(te0[differs_k5])
     _a, _b = int(_r5[_same_groups][0]), int(_r6[_same_groups][0])
     assert df.at[_a, "coarse_agg"] != df.at[_b, "coarse_agg"]
     # Slide notes: test row 910; its two tied records measured 25.6 and 26.2 MPa, with coarse/fine
@@ -867,7 +895,7 @@ def _(INGREDIENTS, K, Z_te0, Z_tr0, df, differs_k5, mix_groups, np, pd, te0, tr0
             ),
         }
     )
-    _q = int(np.flatnonzero(differs_k5)[0])  # position of the differing test in te0
+    _q = int(np.flatnonzero(_tie)[_same_groups].item())
     _nbrs = (
         df.iloc[tr0[_order[_q, : K + 2]]][["design", *INGREDIENTS, "age", "strength"]]
         .assign(distance=np.sqrt(_sorted[_q, : K + 2]))
@@ -890,7 +918,7 @@ def _(mo):
     - 1 is two designs the encoder cannot tell apart: same binder, water, superplasticizer, and
       total aggregate, split differently between coarse and fine (1,002/689 against
       867/824 kg/m³). Aggregate$/b$ sums the two, so their groups are identical, yet they measured
-      25.6 and 26.2 MPa. This is the test where the two codes differ (ranks 5 and 6 above).
+      25.6 and 26.2 MPa. The two codes chose different rows here and at one log-age tie in the lecture run.
 
     "Matches except at ties" is only a check once you have counted the ties and looked at them.
     """)
@@ -1514,7 +1542,89 @@ def _(mo):
 
 
 @app.cell
-def _(FC, K, MARKERS, PALETTE, df, grouped_splits, knn_fit, mix_groups, np, pd, plt):
+def _(FC, finite_float64, np):
+    MARGIN_MAX, MARGIN_STEP = 15.0, 0.01
+
+    def bootstrap_counts(weights: np.ndarray, measured: np.ndarray) -> np.ndarray:
+        """Validate resampling counts and promote them before matrix multiplication.
+
+        Args:
+            weights: One row of multiplicities per draw.
+            measured: Measured strengths, one per column.
+
+        Returns:
+            Counts in float64, with exact whole-number sums for every draw.
+
+        Raises:
+            ValueError: If the counts are invalid or a draw lacks either class.
+        """
+        if weights.ndim != 2 or weights.shape[1] != len(measured):
+            raise ValueError("expected a count for each prediction in each draw")
+        counts = finite_float64(weights, "resampling counts")
+        if (counts < 0).any() or (counts != np.floor(counts)).any():
+            raise ValueError("resampling counts must be nonnegative integers")
+        # Every subset sum must fit in the exact integer range of float64.
+        if (counts.sum(axis=1) >= 2**53).any():
+            raise ValueError("draw too large for exact counts")
+        for mask in (measured < FC, measured >= FC):
+            if (counts[:, mask].sum(axis=1) == 0).any():
+                raise ValueError("each draw must contain both weak and strong mixes")
+        return counts
+
+    def spread_vs_fixed(
+        pred: np.ndarray, spread: np.ndarray, measured: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Strong mixes rejected by the spread rule minus by the fixed margin matched to it.
+
+        For each row of ``weights`` (how often each prediction counts), the fixed margin is the
+        smallest on a ``MARGIN_STEP`` grid that accepts no more weak mixes than the spread rule; the
+        result is the spread rule's share of strong mixes rejected minus that margin's. With
+        integer weights the counts are exact, so the comparison of accepted counts has no
+        round-off.
+
+        Args:
+            pred: Pooled predictions, MPa, shape (n,).
+            spread: The neighbors' spreads, MPa, shape (n,).
+            measured: Measured strengths, MPa, shape (n,).
+            weights: Non-negative integer weights, shape (B, n); a row of ones is the data itself.
+
+        Returns:
+            The difference in reject shares (fraction) and the matched margin (MPa), each shape
+            (B,).
+
+        Raises:
+            ValueError: If inputs are misaligned, counts or spreads are invalid, a draw
+                lacks a class, or no fixed margin accepts as few weak mixes as the spread rule.
+        """
+        if pred.ndim != 1 or pred.shape != spread.shape or pred.shape != measured.shape:
+            raise ValueError("expected aligned vectors of predictions, spreads and strengths")
+        pred = finite_float64(pred, "predictions")
+        spread = finite_float64(spread, "spreads")
+        measured = finite_float64(measured, "strengths")
+        if (spread < 0).any():
+            raise ValueError("spreads cannot be negative")
+        weights = bootstrap_counts(weights, measured)
+        grid = np.round(np.arange(0, MARGIN_MAX + 0.001, MARGIN_STEP), 2)
+        weak, strong = measured < FC, measured >= FC
+        acc_spread = pred - spread >= FC
+        acc_fixed = (pred[:, None] - grid[None, :]) >= FC  # (n, grid), as ``pred - m >= FC``
+        w_weak, w_strong = weights[:, weak], weights[:, strong]
+        ok = w_weak @ acc_fixed[weak] <= (w_weak @ acc_spread[weak])[:, None]
+        if not ok.any(axis=1).all():
+            raise ValueError("no fixed margin on the grid accepts as few weak mixes as the spread")
+        j = ok.argmax(axis=1)  # the first, smallest, margin that does
+        n_strong = w_strong.sum(axis=1)
+        rej_spread = w_strong @ ~acc_spread[strong] / n_strong
+        rej_fixed = (w_strong @ ~acc_fixed[strong])[np.arange(len(j)), j] / n_strong
+        return rej_spread - rej_fixed, grid[j]
+
+    return (spread_vs_fixed,)
+
+
+@app.cell
+def _(
+    FC, K, MARKERS, PALETTE, df, grouped_splits, knn_fit, mix_groups, np, pd, plt, spread_vs_fixed
+):
     _y = df["strength"].to_numpy()
     _Z = mix_groups(df)
     _age = df["age"].to_numpy()
@@ -1535,14 +1645,8 @@ def _(FC, K, MARKERS, PALETTE, df, grouped_splits, knn_fit, mix_groups, np, pd, 
 
     # The check on the spread: the smallest fixed margin (0.01 MPa grid) that accepts no more
     # weak mixes than the spread rule, and how many strong mixes each rejects.
-    _fa_spread = _rates(_p - _s >= FC)[0]
-    _m_eq = float(
-        next(
-            _x
-            for _x in np.round(np.arange(0, 15.001, 0.01), 2)
-            if _rates(_p - _x >= FC)[0] <= _fa_spread
-        )
-    )
+    _gap, _margin = spread_vs_fixed(_p, _s, _t, np.ones((1, len(_t)), dtype=int))
+    _m_eq = float(_margin[0])
     _decision = pd.DataFrame(
         {
             "no margin": _rates(_p >= FC),
@@ -1566,34 +1670,14 @@ def _(FC, K, MARKERS, PALETTE, df, grouped_splits, knn_fit, mix_groups, np, pd, 
     # Is the 2.2-point gap more than the noise? Resample the designs (with replacement, 400
     # draws), match the fixed margin again in each draw, and recompute the gap. Weights count
     # how often each prediction's design was drawn; with integer weights the counts are exact.
-    _grid = np.round(np.arange(0, 15.001, 0.01), 2)
-    _acc_s = _p - _s >= FC
-    _acc_f = (_p[:, None] - _grid[None, :]) >= FC  # (predictions, margins)
-
-    def _gap(weights: np.ndarray) -> np.ndarray:
-        """Spread's strong-mix reject share minus the matched fixed margin's, per weight row.
-
-        Args:
-            weights: How often each pooled prediction counts, shape (draws, predictions).
-
-        Returns:
-            The difference in reject shares, shape (draws,).
-        """
-        _ww, _ws = weights[:, _weak], weights[:, _strong]
-        _ok = _ww @ _acc_f[_weak] <= (_ww @ _acc_s[_weak])[:, None]
-        assert _ok.any(axis=1).all()
-        _j = _ok.argmax(axis=1)  # the smallest margin that accepts as few weak mixes
-        _n = _ws.sum(axis=1)
-        _fixed = (_ws @ ~_acc_f[_strong])[np.arange(len(_j)), _j]
-        return (_ws @ ~_acc_s[_strong] - _fixed) / _n
-
     _designs, _which = np.unique(df["design"].to_numpy()[_r], return_inverse=True)
     _picks = np.random.default_rng(0).integers(0, len(_designs), size=(400, len(_designs)))
-    _counts = np.stack([np.bincount(_d, minlength=len(_designs)) for _d in _picks]).astype(float)
-    _boot = 100 * _gap(_counts[:, _which])
+    _counts = np.stack([np.bincount(_d, minlength=len(_designs)) for _d in _picks])
+    _draws, _ = spread_vs_fixed(_p, _s, _t, _counts[:, _which])
+    _boot = 100 * _draws
     _lo, _hi = np.percentile(_boot, [2.5, 97.5])
     # Notes: 2.2 points; 308 designs; 95% of draws between −5.2 and +8.9; 29% at or below zero.
-    assert round(float(100 * _gap(np.ones((1, len(_t))))[0]), 1) == 2.2 and len(_designs) == 308
+    assert round(float(100 * _gap[0]), 1) == 2.2 and len(_designs) == 308
     assert (round(float(_lo), 1), round(float(_hi), 1)) == (-5.2, 8.9)
     assert round(float((_boot <= 0).mean()), 2) == 0.29
 
@@ -1623,11 +1707,12 @@ def _(mo):
 
     ### When not to use k-NN here: it can screen a mix; it cannot accept one
 
-    - **Rough uncertainty.** The neighbors' spread (proposed mix: 42.6 ± 6.4 MPa, measured 35.9)
-      is no better than a fixed margin: a fixed 4.62 MPa accepts as few weak mixes (4.8%) and
-      rejects 34.8% of strong ones against the spread's 37.0%. That 2.2-point gap is within the
-      noise: resampling the 308 designs puts it between −5.2 and +8.9 points, at or below zero
-      in 29% of the draws. With $k = 5$ the spread is noisy itself. Duplicated records make it
+    - **Rough uncertainty.** On these predictions the spread rule rejected 37.0% of strong
+      mixes. A fixed 4.62 MPa margin rejected 34.8% at the same weak-mix acceptance rate (4.8%).
+      We chose the fixed margin using the held-out outcomes, so this is a retrospective comparison.
+      Resampling the 308 designs and matching the margin again, the central 95% of gaps ranged
+      from −5.2 to +8.9 points. The gap was at or below zero in 29% of draws. The fits stay fixed,
+      so the draws omit variation from retraining. Duplicated records can make the spread
       too small: two copies of one test agree perfectly.
     - **Not beyond the data:** ages, $w/b$, or binders that no tested mix shares (§5).
     - **Not for new materials:** other cements, admixtures, or aggregates are not in these tests.

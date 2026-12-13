@@ -15,7 +15,7 @@ from sklearn.model_selection import GroupShuffleSplit, ShuffleSplit
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.preprocessing import StandardScaler
 
-from common import DATA_DIR, require
+from common import DATA_DIR, finite_float64, require
 
 CONCRETE_CSV: Path = DATA_DIR / "derived" / "Concrete_Data.csv"
 CONCRETE_COLUMNS: list[str] = [
@@ -202,11 +202,18 @@ def knn_predict(
         Predictions for ``te``, shape ``(len(te),)``, and the rows of their neighbours (indices
         into ``X``), shape ``(len(te), k)``.
     """
-    X_tr, X_te = X[tr], X[te]
+    if X.ndim != 2 or y.shape != (len(X),):
+        raise ValueError("expected an input matrix and one strength per row")
+    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or not 1 <= k <= len(tr):
+        raise ValueError("k must be an integer between 1 and the training size")
+    X_tr = finite_float64(X[tr], "training inputs")
+    X_te = finite_float64(X[te], "test inputs")
+    y_tr = finite_float64(y[tr], "training strengths")
     if scale:
         scaler = StandardScaler().fit(X_tr)
         X_tr, X_te = scaler.transform(X_tr), scaler.transform(X_te)
-    model = KNeighborsRegressor(n_neighbors=k).fit(X_tr, y[tr])
+    model = KNeighborsRegressor(n_neighbors=int(k)).fit(X_tr, y_tr)
     _, idx = model.kneighbors(X_te)
     assert idx.shape == (len(te), k), idx.shape
-    return model.predict(X_te), tr[idx]
+    # Use the same neighbors for the estimate and the reported spread, even at ties.
+    return y_tr[idx].mean(axis=1), tr[idx]
