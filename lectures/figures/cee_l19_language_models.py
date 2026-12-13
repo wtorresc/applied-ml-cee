@@ -81,7 +81,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import aml_style
 import title_art
-from common import DATA_DIR, parse_out_dir, require, seed_all, write_run_numbers
+from common import DATA_DIR, parse_out_dir, prepare_model, require, seed_all, write_run_numbers
 from osha import TRAIN_YEARS, osha
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")  # read when huggingface_hub is imported
@@ -276,19 +276,13 @@ QUESTIONS = (
 # ---------------------------------------------------------------- the models
 
 
-def _prepare_model(model: torch.nn.Module) -> None:
-    """Move all parameters to the experiment device and disable training-time dropout."""
-    model.to(DEVICE)
-    model.eval()
-
-
 def _causal_model(model: object) -> transformers.PreTrainedModel:
     """Check a loaded decoder before moving its weights to the experiment device."""
     if not isinstance(model, transformers.PreTrainedModel) or not isinstance(
         model, transformers.GenerationMixin
     ):
         raise TypeError("expected a pretrained model capable of text generation")
-    _prepare_model(model)
+    prepare_model(model, DEVICE)
     return model
 
 
@@ -1853,7 +1847,7 @@ def embeddings(df: pd.DataFrame, numbers: dict[str, object]) -> EmbeddingStudy:
     }
     b_tok = transformers.AutoTokenizer.from_pretrained(BGE, revision=BGE_REVISION)
     bge = transformers.AutoModel.from_pretrained(BGE, revision=BGE_REVISION)
-    _prepare_model(bge)
+    prepare_model(bge, DEVICE)
     probe = probe_coding(
         embed(b_tok, bge, pool["text"].tolist()),
         embed(b_tok, bge, test["text"].tolist()),

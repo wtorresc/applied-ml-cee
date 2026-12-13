@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 import cee_l15_convolutional_networks as cnn
+import cee_l18_vision_foundation as vision
 import numpy as np
 import pandas as pd
 import torch
@@ -99,3 +100,48 @@ class GradientTest(unittest.TestCase):
         ):
             cnn.effective_rf(model, torch.zeros((1, 3, 8, 8)))
         self.assertFalse(model.layer1._forward_hooks)
+
+
+class FoundationTest(unittest.TestCase):
+    """Protect CLIP scoring and SAM comparisons without downloading either model."""
+
+    def test_surface_coverage(self) -> None:
+        """Every tile must receive the prompt for exactly one known surface."""
+        encoder = mock.Mock(scale=1.0)
+        encoder.text.return_value = np.eye(2, dtype=np.float32)
+        features = np.eye(2, dtype=np.float32)
+        prompts = ("clean {s}", "cracked {s}")
+        for surfaces in (["wall"], ["wall", "other"]):
+            with self.subTest(surfaces=surfaces), self.assertRaisesRegex(ValueError, "surface"):
+                vision.zero_shot(encoder, features, np.array(surfaces), prompts)
+        encoder.text.assert_not_called()
+        p = vision.zero_shot(encoder, features, np.array(["wall", "deck"]), prompts)
+        np.testing.assert_allclose(p, [0.26894142, 0.73105858], atol=1e-7)
+
+    def test_invalid_cosine_inputs(self) -> None:
+        """Reject zero vectors, non-finite values and implicit conversion of integers."""
+        for features in (np.zeros((1, 2)), np.array([[np.nan, 1.0]]), np.array([[1, 2]])):
+            with self.subTest(features=features), self.assertRaises(ValueError):
+                vision.unit_rows(features)
+
+    def test_aligned_masks(self) -> None:
+        """Mask overlap counts pixels in a common frame and rejects empty unions."""
+        a = np.eye(3, dtype=bool)
+        self.assertEqual(vision.iou(a, a), 1.0)
+        self.assertEqual(vision.iou(a, ~a), 0.0)
+        for b in (a[:1], a.astype(np.uint8), a[:, None]):
+            with self.subTest(shape=b.shape), self.assertRaises(ValueError):
+                vision.iou(a, b)
+        empty = np.zeros_like(a)
+        with self.assertRaisesRegex(ValueError, "undefined"):
+            vision.iou(empty, empty)
+
+    def test_click_coordinates(self) -> None:
+        """Catch fractional and off-image clicks before the processor rescales them."""
+        sam = vision.Sam(mock.Mock(), mock.Mock())
+        image = np.zeros((2, 4, 3), dtype=np.uint8)
+        for point in ([0, 2], [4, 0], [-1, 0], [1, 0.5]):
+            with self.subTest(point=point), self.assertRaises((ValueError, TypeError)):
+                sam.masks(image, [[point]], [])
+        with self.assertRaisesRegex(ValueError, "interior"):
+            vision.along(np.eye(3, dtype=bool), 2)

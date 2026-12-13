@@ -18,9 +18,12 @@ import time
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import SupportsFloat
+from typing import TYPE_CHECKING, SupportsFloat
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 DATA_DIR: Path = Path(__file__).resolve().parents[2] / "data"
 MINUS: str = "\N{MINUS SIGN}"  # typeset minus for slides and diagrams; "-" is a hyphen
@@ -73,6 +76,12 @@ def seed_all(seed: int) -> None:
             "Python starts, for reproducible string hashing",
             stacklevel=2,
         )
+
+
+def prepare_model(model: torch.nn.Module, device: torch.device) -> None:
+    """Move model parameters to the experiment device and disable training-time dropout."""
+    model.to(device)
+    model.eval()
 
 
 def require(path: Path, fetch_script: str, *then: str) -> Path:

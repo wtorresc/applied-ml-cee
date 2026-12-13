@@ -204,11 +204,11 @@ flags 55% of cracked tiles and sends 22% of tiles to review. With a threshold ta
 ![Test average precision against labelled training photos per surface, 1 to 16 and all: CLIP's probe, the median of ten draws with their range as a band, climbs from 0.63 with one photo per surface to 0.76 with 16 and 0.78 with all; zero-shot CLIP is a flat dashed line at 0.52, below every draw; Lecture 17's ViT-B/16 probe, 0.77, and Lecture 15's ResNet-18 probe, 0.67, are marks at "all".](cee_l18_vision_foundation/shots.png)
 
 ::: notes
-Probes (Lecture 15's logistic regression) on CLIP's image embeddings, as an owner with k
-labelled photos per surface would fit them: ten random draws of k training photos per surface;
-C fixed at 0.01, since k photos leave no labels to tune it on; the 90% threshold set on k more
-labelled photos per surface, from the validation photos. Two choices borrow labels this owner
-would not have: 0.01 is the C the probe on all photos chose on all 47 validation photos, and
+For each k, draw k training photos per surface ten times and fit a CLIP probe.
+Set its recall threshold on up to k additional validation photos per surface. When
+a surface has fewer, use all available validation photos of that surface.
+Two earlier choices use labels from the full validation set. The full probe chose
+C = 0.01 on all 47 validation photos, which we reuse for every draw, and
 zero-shot's prompt pair was chosen on the same 47. Median test AP 0.63 with 1,
 0.68 with 2, 0.71 with 4, 0.73 with 8, 0.76 with 16, and 0.78 with all (32, 43, 62 photos of
 decks, walls, pavements, C and threshold on all 47 validation photos). One labelled photo per

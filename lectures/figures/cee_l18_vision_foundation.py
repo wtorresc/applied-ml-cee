@@ -28,6 +28,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -43,7 +44,7 @@ import aml_style
 import crack3d
 import spacenet8
 import title_art
-from common import DATA_DIR, parse_out_dir, seed_all, write_run_numbers
+from common import DATA_DIR, parse_out_dir, prepare_model, seed_all, write_run_numbers
 from probes import fit_probe, scores, threshold_for
 from sdnet import load, load_cache, load_vit, photo_split, read_tile
 
@@ -109,7 +110,14 @@ class Clip:
         """Unit-length text embeddings (n, 768)."""
         enc = self.tokenizer(prompts, padding=True, return_tensors="pt")
         with torch.no_grad():
-            t = self.model.get_text_features(**enc).pooler_output  # projected (n, 768)
+            output = self.model.get_text_features(**enc)
+        if isinstance(output, tuple) or output.pooler_output is None:
+            raise ValueError("CLIP did not return projected text embeddings")
+        t = output.pooler_output
+        if t.shape != (len(prompts), 768) or t.dtype != torch.float32:
+            raise ValueError("expected 768 float32 features per prompt")
+        if not torch.isfinite(t).all() or (t.norm(dim=1) == 0).any():
+            raise ValueError("expected finite nonzero text embeddings")
         return F.normalize(t, dim=1).numpy()
 
 
@@ -118,6 +126,16 @@ def clip() -> Clip:
     model = transformers.CLIPModel.from_pretrained(CLIP, revision=CLIP_REVISION).eval()
     tok = transformers.CLIPTokenizer.from_pretrained(CLIP, revision=CLIP_REVISION)
     return Clip(model, tok, float(model.logit_scale.detach().exp()))
+
+
+def unit_rows(img: np.ndarray) -> np.ndarray:
+    """Normalize finite, nonzero image embeddings for cosine similarity."""
+    if img.ndim != 2 or img.dtype.kind != "f" or not img.size:
+        raise ValueError("expected a nonempty matrix of floating-point image features")
+    norms = np.linalg.norm(img, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or np.any(norms == 0):
+        raise ValueError("cosine similarity requires finite nonzero image vectors")
+    return img / norms
 
 
 def zero_shot(
@@ -134,7 +152,9 @@ def zero_shot(
     Returns:
         P(cracked), shape (n,).
     """
-    z = img / np.linalg.norm(img, axis=1, keepdims=True)
+    z = unit_rows(img)
+    if surfaces.shape != (len(img),) or not np.isin(surfaces, list(SURFACE_NOUN)).all():
+        raise ValueError("expected one known surface per image")
     p = np.empty(len(img))
     for s, noun in SURFACE_NOUN.items():
         m = surfaces == s
@@ -144,7 +164,23 @@ def zero_shot(
     return p
 
 
-def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarray) -> dict:
+class PromptScreen(TypedDict):
+    """Validation choice, held-out prompt comparisons and the selected probabilities."""
+
+    val_ap: dict[str, float]
+    best: str
+    prompts: list[str]
+    at_half: dict[str, float]
+    at_90: dict[str, float]
+    t90: float
+    by_surface: dict[str, dict[str, float]]
+    test_ap_all_prompts: dict[str, float]
+    test_auc_by_surface: dict[str, dict[str, float]]
+    test_median_p_by_surface: dict[str, dict[str, float]]
+    _p: np.ndarray
+
+
+def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarray) -> PromptScreen:
     """Choose the prompt by validation AP. Compare test prompts only as a sensitivity check."""
     y = df["cracked"].to_numpy()
     surf = df["surface"].to_numpy()
@@ -154,10 +190,24 @@ def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarra
     for name, pr in PROMPTS.items():
         probs[name] = zero_shot(c, img, surf, pr)
         val_ap[name] = scores(probs[name][val], y[val], 0.5)["ap"]
-    best = max(val_ap, key=val_ap.get)
+    best = max(val_ap, key=val_ap.__getitem__)
     p = probs[best]
     t90 = threshold_for(p[val], y[val])
-    out = {
+    test_ap = {n: scores(probs[n][test], y[test], 0.5)["ap"] for n in PROMPTS}
+    # Within one surface (ranking only) against across surfaces (one scale): pooled AP can fall
+    # because a prompt shifts a whole surface's scores, while it still ranks within each surface.
+    test_auc = {
+        n: {
+            s: float(roc_auc_score(y[test & (surf == s)], probs[n][test & (surf == s)]))
+            for s in SURFACE_NOUN
+        }
+        for n in PROMPTS
+    }
+    medians = {
+        n: {s: float(np.median(probs[n][test & (surf == s)])) for s in SURFACE_NOUN}
+        for n in PROMPTS
+    }
+    return {
         "val_ap": val_ap,
         "best": best,
         "prompts": list(PROMPTS[best]),
@@ -167,29 +217,17 @@ def zero_shot_screen(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarra
         "by_surface": {
             s: scores(p[test & (surf == s)], y[test & (surf == s)], t90) for s in SURFACE_NOUN
         },
+        "test_ap_all_prompts": test_ap,
+        "test_auc_by_surface": test_auc,
+        "test_median_p_by_surface": medians,
+        "_p": p,  # private, omitted from numbers.json
     }
-    out["test_ap_all_prompts"] = {n: scores(probs[n][test], y[test], 0.5)["ap"] for n in PROMPTS}
-    # Within one surface (ranking only) against across surfaces (one scale): pooled AP can fall
-    # because a prompt shifts a whole surface's scores, while it still ranks within each surface.
-    out["test_auc_by_surface"] = {
-        n: {
-            s: float(roc_auc_score(y[test & (surf == s)], probs[n][test & (surf == s)]))
-            for s in SURFACE_NOUN
-        }
-        for n in PROMPTS
-    }
-    out["test_median_p_by_surface"] = {
-        n: {s: float(np.median(probs[n][test & (surf == s)])) for s in SURFACE_NOUN}
-        for n in PROMPTS
-    }
-    out["_p"] = p  # the chosen pair's P(cracked) for every tile (private: not in numbers.json)
-    return out
 
 
 def draw_photos(
     df: pd.DataFrame, among: np.ndarray, k: int, rng: np.random.Generator
 ) -> np.ndarray:
-    """The tiles of k photos of each surface, drawn at random from the photos of ``among``.
+    """Draw up to k photos per surface without replacement from ``among``.
 
     Args:
         df: The tile index.
@@ -227,7 +265,28 @@ def fixed_probe(feats: np.ndarray, y: np.ndarray, use: np.ndarray, c: float) -> 
     return m.predict_proba(scaler.transform(feats))[:, 1]
 
 
-def spread(v: list[float]) -> dict[str, object]:
+class Spread(TypedDict):
+    """All draws with their median and observed range."""
+
+    draws: list[float]
+    median: float
+    range: list[float]
+
+
+class PhotoBudget(TypedDict):
+    """Metrics and actual tile counts for one number of photos per surface."""
+
+    ap: Spread
+    recall: Spread
+    review: Spread
+    zero_shot: dict[str, Spread]
+    tiles: list[int]
+    cracked_tiles: list[int]
+    val_tiles: list[int]
+    ap_median_at_C: dict[str, float]
+
+
+def spread(v: list[float]) -> Spread:
     """Every draw's value, their median, and their range.
 
     Args:
@@ -241,16 +300,13 @@ def spread(v: list[float]) -> dict[str, object]:
 
 def few_shot(
     feats: np.ndarray, df: pd.DataFrame, part: np.ndarray, zero_p: np.ndarray
-) -> dict[str, object]:
+) -> dict[str, PhotoBudget]:
     """Probes on CLIP's image embeddings from k labelled photos per surface: the few-label screen.
 
-    An owner with k labelled photos per surface has no other labels. For each k and draw: k
-    training photos of each surface are drawn; the probe (Lecture 15's logistic regression on
-    standardized features) is fitted on their tiles at C = ``FEW_C`` (see its comment); the
-    threshold that flags 90% of the cracked tiles is set on k validation photos per surface,
-    drawn at random; and the test photos are scored once. Zero-shot CLIP (``zero_p``) gets its
-    threshold from the same k validation photos, like for like. The spread over the draws is
-    the price of so few labels.
+    Each draw uses k training and up to k validation photos per surface. The probe is fitted
+    on the training tiles. Both classifiers set their thresholds on the same validation
+    tiles, targeting 90% recall. The prompt and probe strength come from the larger
+    experiment, so these draws measure sensitivity to sampling given those choices.
 
     Args:
         feats: CLIP's image embeddings, one row per tile.
@@ -268,7 +324,7 @@ def few_shot(
     """
     y = df["cracked"].to_numpy()
     train, val, test = (part == r for r in ("train", "val", "test"))
-    out: dict[str, object] = {"C": FEW_C, "draws": len(SHOT_DRAWS)}
+    out: dict[str, PhotoBudget] = {}
     for k in SHOTS:
         rows: dict[str, list] = {key: [] for key in ("ap", "recall", "review", "zs_recall",
                                                     "zs_review", "tiles", "cracked_tiles",
@@ -291,7 +347,9 @@ def few_shot(
                 pc = fixed_probe(feats, y, use, c)
                 check[c].append(float(average_precision_score(y[test], pc[test])))
         out[str(k)] = {
-            **{m: spread(rows[m]) for m in ("ap", "recall", "review")},
+            "ap": spread(rows["ap"]),
+            "recall": spread(rows["recall"]),
+            "review": spread(rows["review"]),
             "zero_shot": {"recall": spread(rows["zs_recall"]), "review": spread(rows["zs_review"])},
             "tiles": rows["tiles"],  # labelled training tiles in the drawn photos, per draw
             "cracked_tiles": rows["cracked_tiles"],
@@ -337,14 +395,14 @@ def knn_screen(img: np.ndarray, y: np.ndarray, part: np.ndarray) -> dict[str, ob
         ValueError: If the best k sits at an end of the ladder.
     """
     train, val, test = (part == r for r in ("train", "val", "test"))
-    z = img / np.linalg.norm(img, axis=1, keepdims=True)
+    z = unit_rows(img)
     val_ap: dict[int, float] = {}
-    tried = list(KNN_START)
+    tried: list[int] = list(KNN_START)
     while True:
         for k in tried:
             if k not in val_ap:
                 val_ap[k] = float(average_precision_score(y[val], knn_scores(z, y, train, k)[val]))
-        best, ks = max(val_ap, key=val_ap.get), sorted(val_ap)
+        best, ks = max(val_ap, key=val_ap.__getitem__), sorted(val_ap)
         i = KNN_LADDER.index(best)
         if ks[0] < best < ks[-1]:
             break
@@ -354,7 +412,8 @@ def knn_screen(img: np.ndarray, y: np.ndarray, part: np.ndarray) -> dict[str, ob
         tried.append(KNN_LADDER[nxt])
     p = knn_scores(z, y, train, best)
     t = threshold_for(p[val], y[val])
-    return scores(p[test], y[test], t) | {
+    return {
+        **scores(p[test], y[test], t),
         "k": best,
         "val_ap": {str(k): v for k, v in sorted(val_ap.items())},
         "threshold": t,
@@ -375,7 +434,7 @@ MIN_BUILDING_PX = 400  # about 45 m2 at 0.3-0.4 m pixels: a house, not a shed
 
 @dataclass(frozen=True)
 class Sam:
-    """SAM 2.1's model and processor on the GPU."""
+    """SAM 2.1 with its processor and the model on the selected device."""
 
     model: transformers.Sam2Model
     proc: transformers.Sam2Processor
@@ -407,8 +466,16 @@ class Sam:
             Boolean masks (prompts, 3, h, w), SAM's three candidates per prompt, and SAM's
             predicted IoU of each (prompts, 3).
         """
+        coords = np.asarray(points)
+        if coords.ndim != 3 or coords.shape[2] != 2 or not coords.size:
+            raise ValueError("expected one or more [x, y] clicks per prompt")
+        if not np.issubdtype(coords.dtype, np.integer):
+            raise TypeError("clicks must be integer pixel coordinates")
+        if (coords < 0).any() or (coords >= (rgb.shape[1], rgb.shape[0])).any():
+            raise ValueError("click outside the image")
+        clicks = [[[float(x), float(y)] for x, y in prompt] for prompt in points]
         labels = [[[1] * len(p) for p in points]]
-        enc = self.proc(images=rgb, input_points=[points], input_labels=labels, return_tensors="pt")
+        enc = self.proc(images=rgb, input_points=[clicks], input_labels=labels, return_tensors="pt")
         with torch.no_grad():
             out = self.model(
                 image_embeddings=emb,
@@ -417,18 +484,30 @@ class Sam:
                 multimask_output=True,
             )
         masks = self.proc.post_process_masks(out.pred_masks.cpu(), enc["original_sizes"])[0]
-        return masks.numpy() > 0, out.iou_scores[0].float().cpu().numpy()
+        quality = out.iou_scores[0].float().cpu().numpy()
+        expected = (len(points), 3)
+        if masks.shape != (*expected, *rgb.shape[:2]) or quality.shape != expected:
+            raise ValueError("expected three aligned mask candidates per prompt")
+        if not np.isfinite(quality).all():
+            raise ValueError("non-finite mask quality scores")
+        return masks.numpy() > 0, quality
 
 
 def sam() -> Sam:
     """SAM 2.1 (Hiera base-plus) at a pinned revision."""
-    model = transformers.Sam2Model.from_pretrained(SAM, revision=SAM_REVISION).eval().to(device())
+    model = transformers.Sam2Model.from_pretrained(SAM, revision=SAM_REVISION)
+    prepare_model(model, device())
     return Sam(model, transformers.Sam2Processor.from_pretrained(SAM, revision=SAM_REVISION))
 
 
 def iou(a: np.ndarray, b: np.ndarray) -> float:
     """Intersection over union of two boolean masks."""
-    return float((a & b).sum() / max((a | b).sum(), 1))
+    if a.ndim != 2 or a.shape != b.shape or a.dtype != np.bool_ or b.dtype != np.bool_:
+        raise ValueError("expected two aligned boolean masks")
+    union = (a | b).sum()
+    if not union:
+        raise ValueError("IoU is undefined for two empty masks")
+    return float((a & b).sum() / union)
 
 
 def along(skeleton: np.ndarray, k: int) -> list[list[int]]:
@@ -437,6 +516,10 @@ def along(skeleton: np.ndarray, k: int) -> list[list[int]]:
     The centreline's pixels are ordered along the crack's main direction (their first principal
     axis); the clicks sit at evenly spaced ranks, ends excluded.
     """
+    if skeleton.ndim != 2 or skeleton.dtype != np.bool_:
+        raise ValueError("expected a boolean centreline mask")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1 or skeleton.sum() < k + 2:
+        raise ValueError("need k distinct interior click positions")
     rc = np.argwhere(skeleton).astype(float)
     axis = np.linalg.svd(rc - rc.mean(0), full_matrices=False)[2][0]
     order = rc[np.argsort((rc - rc.mean(0)) @ axis)]
@@ -444,7 +527,34 @@ def along(skeleton: np.ndarray, k: int) -> list[list[int]]:
     return [[int(order[r, 1]), int(order[r, 0])] for r in ranks]  # [x, y]
 
 
-def sam_cracks(s: Sam) -> dict[str, object]:
+class CrackResults(TypedDict):
+    """Crack overlap distributions and the example closest to the median."""
+
+    images: int
+    example_iou: float
+    iou_median: dict[str, float]
+    iou_oracle_median: dict[str, float]
+    iou: dict[str, list[float]]
+    example: tuple[int, list[list[int]], np.ndarray, float]
+    split: crack3d.Split
+
+
+class BuildingResults(TypedDict):
+    """Building overlap distribution and the first sampled building."""
+
+    candidates: int
+    buildings: int
+    iou_median: float
+    iou: list[float]
+    share_above_half: float
+    example_iou: float
+    example_mask_px: int
+    example_footprint_px: int
+    example: tuple[int, list[int], np.ndarray, np.ndarray]
+    tile: spacenet8.Tile
+
+
+def sam_cracks(s: Sam) -> CrackResults:
     """SAM on 3DCrack's 250 test range images: 1, 3, 5 clicks on the crack's centreline."""
     split = crack3d.load_split("Test")
     out: dict[str, list[float]] = {str(k): [] for k in CLICKS}
@@ -464,6 +574,8 @@ def sam_cracks(s: Sam) -> dict[str, object]:
             oracle[str(k)].append(max(iou(m[0, j], gt) for j in range(m.shape[1])))
             if k == 3:
                 shown.append((i, pts, m[0, pick], out[str(k)][-1]))
+    if not shown:
+        raise ValueError("no test crack supports the requested clicks")
     mid = float(np.median([e[3] for e in shown]))
     example = min(shown, key=lambda e: abs(e[3] - mid))  # a typical image, not the best
     return {
@@ -477,7 +589,7 @@ def sam_cracks(s: Sam) -> dict[str, object]:
     }
 
 
-def sam_buildings(s: Sam) -> dict[str, object]:
+def sam_buildings(s: Sam) -> BuildingResults:
     """SAM on SpaceNet 8's test buildings (pre-event images): one click inside each building."""
     from scipy.ndimage import distance_transform_edt  # noqa: PLC0415 (only this test needs it)
 
@@ -486,8 +598,8 @@ def sam_buildings(s: Sam) -> dict[str, object]:
     cand = [
         (ti, b)
         for ti, t in enumerate(test)
-        for b in np.unique(t.inst)[1:]
-        if (t.inst == b).sum() >= MIN_BUILDING_PX
+        for b in np.unique(t.inst)
+        if b != 0 and (t.inst == b).sum() >= MIN_BUILDING_PX
     ]
     pick = [
         cand[i]
@@ -500,6 +612,8 @@ def sam_buildings(s: Sam) -> dict[str, object]:
         pts = []
         for b in ids:
             d = distance_transform_edt(t.inst == b)  # the most interior pixel: a sure click
+            if not isinstance(d, np.ndarray):
+                raise TypeError("expected an array of distances to the building boundary")
             r, c = np.unravel_index(np.argmax(d), d.shape)
             pts.append([[int(c), int(r)]])
         m, pred = s.masks(t.pre, pts, s.embed(t.pre))
@@ -508,17 +622,19 @@ def sam_buildings(s: Sam) -> dict[str, object]:
             ious.append(iou(mj, t.inst == b))
             if example is None:
                 example = (ti, pts[j][0], mj, t.inst == b)
+    if example is None:
+        raise ValueError("no eligible buildings in the test tiles")
     return {
         "candidates": len(cand),
         "buildings": len(ious),
         "iou_median": float(np.median(ious)),
         "iou": ious,
         "share_above_half": float(np.mean(np.array(ious) > 0.5)),
-        "example_iou": iou(example[2], example[3]) if example else None,
-        "example_mask_px": int(example[2].sum()) if example else None,
-        "example_footprint_px": int(example[3].sum()) if example else None,
+        "example_iou": iou(example[2], example[3]),
+        "example_mask_px": int(example[2].sum()),
+        "example_footprint_px": int(example[3].sum()),
         "example": example,
-        "tile": test[example[0]] if example else None,
+        "tile": test[example[0]],
     }
 
 
@@ -599,7 +715,7 @@ def caption_probs(c: Clip, img: np.ndarray, rows: list[int] | np.ndarray) -> np.
     Returns:
         (len(rows), 6) probabilities, captions in ``CLASSES`` order.
     """
-    z = img[rows] / np.linalg.norm(img[rows], axis=1, keepdims=True)
+    z = unit_rows(img[rows])
     caps = [caption(s, k) for s, k in CLASSES]
     return torch.softmax(torch.tensor(c.scale * z @ c.text(caps).T), dim=1).numpy()
 
@@ -697,7 +813,7 @@ def six_captions(c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarray) -
 
 
 def shots_figure(
-    fs: dict[str, object], zs: dict[str, object], refs: dict[str, float], out_dir: Path
+    fs: dict[str, PhotoBudget], zs: PromptScreen, refs: dict[str, float], out_dir: Path
 ) -> None:
     """Test AP against labelled photos per surface: CLIP probes, zero-shot, and references."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
@@ -711,7 +827,7 @@ def shots_figure(
         color=aml_style.PALETTE[0],
         marker="o",
         lw=2,
-        label=f"CLIP probe, k photos per surface ({fs['draws']} draws; band: range)",
+        label=f"CLIP probe, k photos per surface ({len(SHOT_DRAWS)} draws; band: range)",
     )
     ax.axhline(
         zs["at_half"]["ap"],
@@ -735,7 +851,7 @@ def shots_figure(
     aml_style.save(fig, out_dir, "shots")
 
 
-def sam_figure(cr: dict[str, object], bl: dict[str, object], out_dir: Path) -> None:
+def sam_figure(cr: CrackResults, bl: BuildingResults, out_dir: Path) -> None:
     """A crack and a building with SAM's mask from clicks, and the IoU distributions."""
     fig, axes = plt.subplots(1, 3, figsize=aml_style.FULL, width_ratios=(1, 1, 1.3))
     fig.subplots_adjust(wspace=0.45)
@@ -809,7 +925,7 @@ def title_art_figure(out_dir: Path) -> None:
 def clip_numbers(
     c: Clip, img: np.ndarray, df: pd.DataFrame, part: np.ndarray, out_dir: Path
 ) -> dict[str, object]:
-    """CLIP's scale, the picture, the six captions on all test tiles, the loss, zero-shot.
+    """CLIP's scale, the picture, the six captions on all test tiles and the loss.
 
     Args:
         c: CLIP.
@@ -819,7 +935,7 @@ def clip_numbers(
         out_dir: Where the figures go.
 
     Returns:
-        The CLIP half of numbers.json, with zero-shot's chosen P(cracked) under ``"_p"``.
+        The caption and contrastive results for numbers.json.
     """
     rng = np.random.default_rng(SEED)
     return {
@@ -827,7 +943,6 @@ def clip_numbers(
         "picture": picture(c, img, df, part, out_dir),
         "six_captions": six_captions(c, img, df, part),
         "contrastive": contrastive_check(c, img, df, list(rng.choice(len(df), 16, replace=False))),
-        "zero_shot": zero_shot_screen(c, img, df, part),
     }
 
 
@@ -835,7 +950,7 @@ def adaptation_numbers(
     feats: dict[str, np.ndarray],
     df: pd.DataFrame,
     part: np.ndarray,
-    zs: dict[str, object],
+    zs: PromptScreen,
     out_dir: Path,
 ) -> dict[str, object]:
     """The few-label probes, the probes on all photos (CLIP, ViT-B/16, ResNet-18), and k-NN.
@@ -865,7 +980,7 @@ def adaptation_numbers(
         refs[name] = scores(p[test], y[test], threshold_for(p[val], y[val])) | {"C": pr.C}
     shots_figure(fs, zs, {k: v["ap"] for k, v in refs.items()}, out_dir)
     return {
-        "few_shot": fs,
+        "few_shot": {"C": FEW_C, "draws": len(SHOT_DRAWS), **fs},
         "full_probes": refs,
         "knn": knn_screen(feats["clip"], y, part),
         "photos_per_surface_train": {
@@ -915,8 +1030,11 @@ def main() -> None:
         "vit": load_vit(len(df)),
         "resnet": rfeat,
     }  # fmt: skip
-    numbers = clip_numbers(clip(), feats["clip"], df, part, out_dir)
-    numbers |= adaptation_numbers(feats, df, part, numbers["zero_shot"], out_dir)
+    encoder = clip()
+    numbers = clip_numbers(encoder, feats["clip"], df, part, out_dir)
+    numbers["zero_shot"] = screen = zero_shot_screen(encoder, feats["clip"], df, part)
+    del encoder
+    numbers |= adaptation_numbers(feats, df, part, screen, out_dir)
     print(f"CLIP in {time.perf_counter() - t0:.0f} s", flush=True)
     numbers["sam"] = sam_numbers(out_dir)
     print(f"SAM in {time.perf_counter() - t0:.0f} s", flush=True)

@@ -512,6 +512,15 @@ def _(
 
 @app.cell
 def _(SURFACES, load_tiles, np, photo_split):
+    def unit_rows(img):
+        """Normalize finite, nonzero image embeddings for cosine similarity."""
+        if img.ndim != 2 or img.dtype.kind != "f" or not img.size:
+            raise ValueError("expected a nonempty matrix of floating-point image features")
+        norms = np.linalg.norm(img, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or np.any(norms == 0):
+            raise ValueError("cosine similarity requires finite nonzero image vectors")
+        return img / norms
+
     tiles, rfeat, vfeat, cfeat = load_tiles()
     # Lecture 15's split, exactly: its notebook's seed (0) and lecture number, not this SEED
     part = photo_split(tiles, np.random.default_rng((0, 15)))
@@ -531,7 +540,19 @@ def _(SURFACES, load_tiles, np, photo_split):
     assert (
         tiles.groupby("photo").apply(lambda g: len(set(part[g.index])), include_groups=False) == 1
     ).all()
-    return cfeat, is_test, is_train, is_val, rfeat, surf, tiles, train_photos, vfeat, y_tile
+    return (
+        unit_rows,
+        cfeat,
+        is_test,
+        is_train,
+        is_val,
+        rfeat,
+        surf,
+        tiles,
+        train_photos,
+        vfeat,
+        y_tile,
+    )
 
 
 @app.cell
@@ -718,8 +739,14 @@ def _(
         """Unit-length text embeddings (n, 768), float32, from CLIP's text side on the CPU."""
         enc = clip_tok(prompts, padding=True, return_tensors="pt")
         with torch.no_grad():
-            t = clip_model.get_text_features(**enc).pooler_output  # projected (n, 768)
-        assert t.shape == (len(prompts), 768), t.shape
+            output = clip_model.get_text_features(**enc)
+        if isinstance(output, tuple) or output.pooler_output is None:
+            raise ValueError("CLIP did not return projected text embeddings")
+        t = output.pooler_output
+        if t.shape != (len(prompts), 768) or t.dtype != torch.float32:
+            raise ValueError("expected 768 float32 features per prompt")
+        if not torch.isfinite(t).all() or (t.norm(dim=1) == 0).any():
+            raise ValueError("expected finite nonzero text embeddings")
         return F.normalize(t, dim=1).numpy()
 
     _cfg = clip_model.config
@@ -909,6 +936,7 @@ def _(mo):
 
 @app.cell
 def _(
+    unit_rows,
     EXACT,
     Image,
     LOGIT_TOL,
@@ -938,7 +966,7 @@ def _(
             input_ids=_enc["input_ids"], attention_mask=_enc["attention_mask"], pixel_values=_px
         )
     _ref = _out.logits_per_image.numpy()  # (6 tiles, 6 captions): CLIP's own forward pass
-    _z = cfeat[six_rows] / np.linalg.norm(cfeat[six_rows], axis=1, keepdims=True)
+    _z = unit_rows(cfeat[six_rows])
     _W = clip_text(six_captions)  # (6, 768): the classifier's weights, one row per caption
     _ours = clip_scale * _z @ _W.T
     assert _ours.shape == _ref.shape == (6, 6)
@@ -1096,6 +1124,7 @@ def _(mo):
 
 @app.cell
 def _(
+    unit_rows,
     CLIP_TOL,
     cfeat,
     clip_scale,
@@ -1109,7 +1138,7 @@ def _(
     tiles,
     torch,
 ):
-    _z = cfeat[six_rows] / np.linalg.norm(cfeat[six_rows], axis=1, keepdims=True)
+    _z = unit_rows(cfeat[six_rows])
     six_prob = torch.softmax(
         torch.tensor(clip_scale * _z @ clip_text(six_captions).T), dim=1
     ).numpy()
@@ -1185,6 +1214,7 @@ def _(mo):
 
 @app.cell
 def _(
+    unit_rows,
     CLIP_TOL,
     SURFACE_NOUN,
     cfeat,
@@ -1200,7 +1230,7 @@ def _(
     torch,
     y_tile,
 ):
-    _z = cfeat[is_test] / np.linalg.norm(cfeat[is_test], axis=1, keepdims=True)
+    _z = unit_rows(cfeat[is_test])
     _p = torch.softmax(torch.tensor(clip_scale * _z @ clip_text(six_captions).T), dim=1).numpy()
     assert _p.shape == (int(is_test.sum()), 6)
     _names = list(SURFACE_NOUN)
@@ -1298,7 +1328,7 @@ def _(mo):
 
 
 @app.cell
-def _(SURFACE_NOUN, clip_scale, clip_text, np, torch):
+def _(unit_rows, SURFACE_NOUN, clip_scale, clip_text, np, torch):
     def zero_shot(img, surfaces, prompts):
         """P(cracked) for each tile: a softmax over the two prompts' scaled cosine similarities.
 
@@ -1310,7 +1340,9 @@ def _(SURFACE_NOUN, clip_scale, clip_text, np, torch):
         Returns:
             P(cracked), shape (n,).
         """
-        z = img / np.linalg.norm(img, axis=1, keepdims=True)
+        z = unit_rows(img)
+        if surfaces.shape != (len(img),) or not np.isin(surfaces, list(SURFACE_NOUN)).all():
+            raise ValueError("expected one known surface per image")
         p = np.empty(len(img))
         for s, noun in SURFACE_NOUN.items():
             m = surfaces == s
@@ -1643,16 +1675,17 @@ def _(mo):
     mo.md(r"""
     ### Few-shot probes beat the prompt here
 
-    Probes (Lecture 15's logistic regression) on CLIP's image embeddings, fitted as an owner
-    with $k$ labelled photos per surface would fit them, $k$ = 1, 2, 4, 8, 16. For each $k$, ten
-    random draws: $k$ training photos of each surface to fit the probe (seed
-    $(18, k, \text{draw})$), and $k$ validation photos of each surface to set the 90% threshold
-    (seed $(18, k, \text{draw}, 1)$). $C$ is fixed at 0.01, since $k$ photos leave no labels to
-    tune it on. Two choices borrow labels this owner would not have: 0.01 is the $C$ the probe on
-    all photos chose on all 47 validation photos (§5's last table), and zero-shot's prompt pair
-    was chosen on the same 47. The test photos are scored once. Zero-shot CLIP gets its threshold from the same $k$ photos, like for like. A photo is
-    about 240 tiles, so one photo per surface is several hundred labelled tiles, some of them
-    cracked.
+    Fit Lecture 15's logistic regression on CLIP image embeddings. For each $k$ in
+    1, 2, 4, 8 and 16, repeat the draw ten times. Sample $k$ training photos per surface
+    with seed $(18, k, \text{draw})$. Set the 90% recall threshold on up to $k$ separate
+    validation photos per surface with seed $(18, k, \text{draw}, 1)$. At $k=16$, there
+    are only 11 deck and 15 wall validation photos. With 16 pavement photos that gives
+    42 validation photos in each draw. Both classifiers use the same validation draw.
+
+    Two earlier choices use labels from all 47 validation photos. The full probe selected
+    $C=0.01$, which we reuse here, and the prompt comparison selected the zero-shot pair.
+    These results describe sampling variability conditional on those choices. Each photo
+    contributes about 240 labelled tiles.
     """)
     return
 
@@ -1685,7 +1718,7 @@ def _(
     _photos = tiles["photo"].to_numpy()
 
     def draw_photos(among, k, rng):
-        """The tiles of k photos of each surface, drawn at random from the photos of ``among``."""
+        """Draw up to k photos per surface without replacement from ``among``."""
         pick = []
         for s in SURFACE_NOUN:
             pool = np.unique(_photos[among & (surf == s)])
@@ -2104,6 +2137,7 @@ def _(few_shot, mo):
 
 @app.cell
 def _(
+    unit_rows,
     EXACT,
     KNN_LADDER,
     KNN_START,
@@ -2119,7 +2153,7 @@ def _(
     threshold_for,
     y_tile,
 ):
-    _z = cfeat / np.linalg.norm(cfeat, axis=1, keepdims=True)
+    _z = unit_rows(cfeat)
 
     def knn_scores(k):
         """Lecture 2's k-NN on CLIP's unit embeddings (cosine distance), votes weighted by
@@ -2274,8 +2308,16 @@ def _(
             Boolean masks (prompts, 3, h, w), SAM's three candidates per prompt, and SAM's
             predicted IoU of each (prompts, 3).
         """
+        coords = np.asarray(points)
+        if coords.ndim != 3 or coords.shape[2] != 2 or not coords.size:
+            raise ValueError("expected one or more [x, y] clicks per prompt")
+        if not np.issubdtype(coords.dtype, np.integer):
+            raise TypeError("clicks must be integer pixel coordinates")
+        if (coords < 0).any() or (coords >= (rgb.shape[1], rgb.shape[0])).any():
+            raise ValueError("click outside the image")
+        clicks = [[[float(x), float(y)] for x, y in prompt] for prompt in points]
         labels = [[[1] * len(p) for p in points]]
-        enc = sam_proc(images=rgb, input_points=[points], input_labels=labels, return_tensors="pt")
+        enc = sam_proc(images=rgb, input_points=[clicks], input_labels=labels, return_tensors="pt")
         with torch.no_grad():
             out = sam_model(
                 image_embeddings=emb,
@@ -2284,11 +2326,22 @@ def _(
                 multimask_output=True,
             )
         masks = sam_proc.post_process_masks(out.pred_masks.cpu(), enc["original_sizes"])[0]
-        return masks.numpy() > 0, out.iou_scores[0].float().cpu().numpy()
+        quality = out.iou_scores[0].float().cpu().numpy()
+        expected = (len(points), 3)
+        if masks.shape != (*expected, *rgb.shape[:2]) or quality.shape != expected:
+            raise ValueError("expected three aligned mask candidates per prompt")
+        if not np.isfinite(quality).all():
+            raise ValueError("non-finite mask quality scores")
+        return masks.numpy() > 0, quality
 
     def iou(a, b):
         """Intersection over union of two boolean masks."""
-        return float((a & b).sum() / max((a | b).sum(), 1))
+        if a.ndim != 2 or a.shape != b.shape or a.dtype != np.bool_ or b.dtype != np.bool_:
+            raise ValueError("expected two aligned boolean masks")
+        union = (a | b).sum()
+        if not union:
+            raise ValueError("IoU is undefined for two empty masks")
+        return float((a & b).sum() / union)
 
     def thin(mask):
         """A one-pixel skeleton (Zhang & Suen, 1984); a component it erases keeps its deepest pixel."""
@@ -2325,6 +2378,10 @@ def _(
         The centreline's pixels are ordered along the crack's main direction (their first
         principal axis, from the SVD).
         """
+        if skeleton.ndim != 2 or skeleton.dtype != np.bool_:
+            raise ValueError("expected a boolean centreline mask")
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1 or skeleton.sum() < k + 2:
+            raise ValueError("need k distinct interior click positions")
         rc = np.argwhere(skeleton).astype(float)
         axis = np.linalg.svd(rc - rc.mean(0), full_matrices=False)[2][0]
         order = rc[np.argsort((rc - rc.mean(0)) @ axis)]
@@ -2488,8 +2545,8 @@ def _(
     _cand = [
         (_ti, _b)
         for _ti, _t in enumerate(sn8_test)
-        for _b in np.unique(_t["inst"])[1:]
-        if (_t["inst"] == _b).sum() >= MIN_BUILDING_PX
+        for _b in np.unique(_t["inst"])
+        if _b != 0 and (_t["inst"] == _b).sum() >= MIN_BUILDING_PX
     ]
     _sel = np.sort(
         np.random.default_rng(SEED).choice(
