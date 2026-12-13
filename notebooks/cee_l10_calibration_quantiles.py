@@ -139,13 +139,16 @@ def _(mo):
     mo.md(r"""
     ## 1. The engineering question
 
-    A mean prediction is exceeded half the time (in Lecture 5, 57% of the 3,179 held-out 28-day
-    predictions were above the measured strength; 58% of the 425 tests). Codes count on a **low fractile**: the characteristic strength is the 5%
-    fractile (Eurocode 2, EN 1992-1-1), and resistance factors $\phi < 1$ reduce it further.
-    **The decision:** how much cement makes 95% of held-out designs like P (Lecture 5's proposed
-    mix) reach 35 MPa? For a new design, that 5% mostly reflects the model's error (held-out SD
-    7.6 MPa), not batch-to-batch scatter (repeat tests, SD 1.4 MPa): it is 95% of designs like
-    P, not 95% of batches of one design. Both SDs are computed below.
+    The **median** is the 50th percentile. A mean can be much higher or lower. For example,
+    strengths of 20, 21 and 40 MPa have mean 27 and median 21 MPa. In Lecture 5, 57% of
+    3,179 held-out predictions at 28 days exceeded the measurement. Repeated splits reuse tests.
+
+    Eurocode 2 uses a lower **5% fractile** for characteristic concrete strength. Here we ask
+    where the fitted 5% line for Lecture 5's proposed mix P reaches 35 MPa. Check how often
+    held-out strengths fall below that line, both overall and by strength band. A fitted
+    quantile by itself gives no coverage guarantee for P. Held-out errors (SD 7.6 MPa)
+    include model error. Repeat tests vary less (SD 1.4 MPa). Both SDs are computed below.
+    Batch acceptance and member resistance require separate checks.
     """)
     return
 

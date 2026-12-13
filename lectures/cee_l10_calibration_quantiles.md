@@ -30,23 +30,22 @@ Give the answers before moving on; recall helps most with feedback.
 
 ## Sign for the strength you count on
 
-- A mean is exceeded half the time.
-- Codes count on the **5% fractile**.
+- The median is the 50th percentile.
+- Eurocode 2 uses the **5% strength fractile**.
 
 ![28-day strength against water-binder ratio for 425 tests, with quantile-regression lines at 5, 25, 50, 75, and 95%, the 5% line thick, shading the 90% band, which is wider at low w/b, where strength is high (34 MPa) than at high w/b (25 MPa). A dashed line, the mean minus 1.645 sigma, runs parallel to the mean and crosses the 5% line.](cee_l10_calibration_quantiles/fan.png)
 
 ::: notes
-EN 1992-1-1 defines f_ck as the characteristic (5% fractile) cylinder strength at 28 days. In
-ACI 318, the specified strength f'c and the acceptance rules play the same role, and phi = 0.90
-for tension-controlled flexure reduces the nominal resistance. Today we predict the 5% quantile
-of a held-out test's strength, not its mean. P is Lecture 5's proposed mix. For a new design that
-5% mostly reflects the model's error (held-out SD 7.6 MPa), not batch-to-batch scatter (repeat
-tests, SD 1.4 MPa): it is 95% of designs like P, not 95% of batches of one design.
-A mean prediction is exceeded half the time: in Lecture 5, 57% of the 3,179 held-out 28-day
-predictions were above the measured strength (58% of the 425 tests). Codes count on a low
-fractile: the characteristic strength is the 5% fractile (Eurocode 2), and resistance factors phi < 1 reduce it further. The decision: how much cement
-makes 95% of held-out designs like P reach 35 MPa? Data: UCI Concrete, the Lecture 2 groups, 30
-splits holding out whole designs: 7,689 held-out predictions. The fan: one input, w/b, to see
+EN 1992-1-1 defines characteristic cylinder strength at 28 days using a lower fractile.
+ACI 318 has its own specification and acceptance rules. Its strength reduction factor
+applies to nominal member resistance. This exercise estimates a conditional strength
+quantile across mixes. It cannot establish batch acceptance or structural capacity.
+Held-out errors (SD 7.6 MPa) include model error. Repeat tests vary less (SD 1.4 MPa).
+A mean need not split outcomes in half. In Lecture 5, 57% of the 3,179 held-out 28-day
+predictions exceeded measured strength (58% of the 425 tests). Repeated splits reuse tests.
+For a continuous distribution the true median splits probability equally. Even a fitted
+median can miss that target. Where does the fitted 5% line reach 35 MPa for mix P?
+Data from UCI Concrete use the Lecture 2 groups and 30 splits holding out whole designs: 7,689 held-out predictions. The fan: one input, w/b, to see
 the spread change.
 :::
 
@@ -285,7 +284,7 @@ constraints, or sort the predicted quantiles.
 
 ## Count on the 5% line: 468 kg
 
-Mean at 35 MPa: **337** kg/m³. 95% of designs like P: **468** (quantile), 454 (normal).
+Mean at 35 MPa: **337** kg/m³. Fitted 5% line at 35 MPa: **468** (quantile), 454 (normal).
 
 ![Predicted 28-day strength against cement content for mix P's family, from 250 to 540 kilograms per cubic meter. The mean curve crosses 35 MPa at 337 kilograms. The mean minus 1.645 sigma crosses at 454 and the 5% quantile regression line at 468; the two lower curves cross each other near 420 kilograms, where the quantile line's margin grows past the constant one.](cee_l10_calibration_quantiles/cement_quantile.png)
 
