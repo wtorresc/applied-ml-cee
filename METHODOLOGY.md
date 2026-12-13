@@ -60,8 +60,8 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | 15 | Is the test photograph new? | Hold out all its tiles. In the sibling experiment, average only labelled neighbours. Use the training crack rate where none are available, keeping the same test denominator. A new structure or camera requires a stronger holdout. |
 | 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate images and the result without the duplicate. Report physical calibration separately from overlap, and group spatially adjacent tiles. |
 | 17 | How much information did the representation receive? | Compare the probes on identical photos. Separate pretraining data, local labels and inference cost. Use chronological reports when evaluating vocabulary transfer. |
-| 18 | Could a new owner reproduce the screen without any labels? | Prompt selection already uses 47 validation photos. Count these and all labels used for regularization and thresholds in a limited-budget study. |
-| 19 | Is a wrong answer a retrieval failure or a reading failure? | Score source retrieval, supported answers and abstention separately. A recent pretrained model could already have seen a public test document. |
+| 18 | Could a new owner reproduce the screen without any labels? | Prompt selection uses 47 validation photos. The largest threshold draw uses 42 of those same photos. Count unique labelled photos across fitting, prompt choice, regularization and threshold selection. |
+| 19 | Is a wrong answer a retrieval failure or a reading failure? | Exclude the citing section and resolve tied scores in document order. Score retrieval, supported answers and abstention separately. A recent pretrained model could already have seen a public test document. |
 | 20 | Can a held-out flow become a training input? | A 14-day history crosses even a whole-year boundary. Count overlaps in the flow model. Rain through the target day describes a simulation unless a rain forecast is supplied. |
 
 ### Structure, physics and professional decisions

@@ -57,6 +57,22 @@ and [Gibbs and Candès](https://arxiv.org/abs/2106.00170). The weighted conforma
 includes the new point's mass at infinity, as specified in
 [Tibshirani et al., Corollary 1](https://arxiv.org/pdf/1904.06019#page=4).
 
+### Lecture 15 · Keep held-out labels out of neighbouring-tile predictions
+
+The [sibling comparison](lectures/build/cee_l15_convolutional_networks.pdf#page=21)
+originally displayed ROC AUC 0.86 using labels from all surrounding tiles.
+A held tile could supply the label used to predict another held tile. Restricting votes to
+the 5,628 labelled siblings gives **0.802** on the same 5,580 held tiles. For the
+62 tiles without a labelled neighbour, the score is the training crack rate (15.26%).
+An independent grid calculation reproduced both values (0.86147 and 0.80195).
+A regression test flips the held labels and checks that every prediction stays the same.
+
+This diagnostic asks how useful local labels are when they are available. For a new
+photograph they are unavailable. The frozen probe gained 0.018 average precision
+beyond the median gain from adding the same number of other tiles. The estimate is
+conditional on this split and its three control draws. Evaluate new structures with
+structure-level holdouts if identifiers become available.
+
 ### Lectures 15, 17 and 18 · Count every label used for selection
 
 The [vision experiment](lectures/figures/cee_l18_vision_foundation.py) picks a prompt using
@@ -67,12 +83,38 @@ For a study of a new owner with no labels, freeze the prompt, cutoff and regular
 before seeing local labels. For a study of a limited labelling budget, include tuning
 photos in that budget. Reserve a separate owner or site for the final evaluation.
 
+The Lecture 18 draw uses up to k validation photos per surface. With 16 training
+photos per surface, each of the ten validation draws used all 11 deck and 15 wall
+photos and 16 of 21 pavement photos. That gives **42 validation photos**, in
+addition to the 48 training photos. Those 42 are a subset of the 47 used for
+prompt selection. The smaller draws have k photos per surface in both sets.
+The validation tile counts matched all 50 published draws.
+
 All 56,092 feature rows were checked against the tile index. All tiles from a photograph
-stay together, with 137 training, 47 validation and 46 test photos. The three probes
-matched the published metrics with default CPU settings. One thread moved ResNet average
-precision by 0.00000164 overall and 0.00000416 on pavement. The affected notebooks allow
+stay together in the standard split, with 137 training, 47 validation and 46 test photos.
+The three probes matched the published metrics with default CPU settings. Running
+on one thread moved ResNet average precision by 0.00000164 overall and 0.00000416 on pavement. The affected notebooks allow
 0.00001 on that metric while keeping the other checks. Ten draws on the same test photos
 describe variation in label choice. For uncertainty across photos, resample whole photos.
+
+The shared score function reports recall and review share at the chosen threshold.
+Accuracy always uses 0.5. Scores and labels must be aligned vectors. Otherwise a
+column of probabilities can be compared against every label by NumPy broadcasting.
+
+### Lectures 17 and 19 · Check each report and each retrieval candidate
+
+A batch can contain the expected total number of masks while an individual report
+has two and another has none. Lecture 17 now checks each report after tokenization.
+All 1,102 masked predictions were rescored on CPU and the summary matched. The
+image shuffle requires each block exactly once. The original images must reproduce
+the cached features before a shuffled result is interpreted.
+
+For [Lecture 19](lectures/figures/cee_l19_language_models.py), section recall excludes
+the citing section and resolves tied scores in document order. Counting only strictly
+higher scores could credit more than k sections in the top k. On all 221 cross-references,
+neither TF-IDF nor BGE had a tie at the cited section. Both methods reproduced
+the published recall curves for k from 1 to 20. This check uses the manual's own
+references. It does not estimate answer quality for questions written by students.
 
 ### Lecture 20 · Keep test outcomes out of training histories
 
@@ -135,14 +177,14 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  103 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  104 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
 | Lectures | Verification |
 |---|---|
-| 1–15, 23, 24, 26–28 | All 20 figure runs matched the published results under the numerical comparison rules, excluding run timings. This includes nested cross-validation in Lecture 8 and CPU training in Lecture 15. |
-| 16–19 | Checked 484 image geotransforms, synthetic masks, cached vision probes, sampled embeddings, report eligibility and the selected prefix. The complete CLIP checkpoint was unavailable offline. |
+| 1–15, 23, 24, 26–28 | The original 20 full runs matched the results published at that time, excluding timings. After correcting Lecture 15, the sibling experiment, probes, resolution test and gradient examples were repeated. Full training from scratch predates the correction. |
+| 16–19 | Checked 484 image geotransforms, synthetic masks, cached vision probes, sampled embeddings, report eligibility and the selected prefix. The complete CLIP checkpoint was unavailable offline. Synthetic embeddings were used to check the prompt and sampling code. |
 | 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
 | 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
 
@@ -152,15 +194,34 @@ the selected values of k stayed the same. Record thread settings with future run
 
 This host had no usable CUDA device. The full reference experiments for Lectures 16–22
 and 25 and GPU power measurements remain unverified. CPU attempts included partial
-training and a worker failure during tensor transfer. With the datasets, checkpoints and
-reference hardware available, `make -C lectures verify-gpu` runs the eight comparisons
+training. Lecture 17 now loads tiles in the main process on CPU after a tensor transfer
+failure with worker processes. With the datasets, checkpoints and reference
+hardware available, `make -C lectures verify-gpu` runs the eight comparisons
 serially and keeps their outputs separate from the published files.
+
+For Lecture 18, the SAM check recovered 197 eligible cracks and 750 building
+candidates. The previous and revised code gave identical masks and quality scores
+on the example crack. Its CPU intersection over union was 0.09857, compared with
+0.09848 on the reference GPU.
+
+For Lecture 19, GPT-2 reproduced the top five tokens and greedy continuation for
+the selected prefix. The largest change in its top-five probabilities compared with
+the GPU reference was 0.0000022. Two sample reports gave the same summed loss
+separately and in a batch. Cached Qwen prompts and independently read prompts agreed on the
+event codes in a small CPU check. Replaying the saved 22 answer pairs reproduced
+both scoring rules. This replay checked the scoring code without regenerating the
+full set of answers. Across Lectures 15, 17, 18 and 19, 23 regenerated PNG figures
+matched their previous files byte for byte.
 
 ### Publication and student setup
 
 - All 28 marimo sources passed static checks. The course checker validated the Jupyter
   files and compared the cells with fresh exports. This check does not execute every
-  notebook. The revised Lecture 12 notebook also completed on CPU.
+  notebook. Lecture 12 and the reduced Lecture 17 notebook completed on CPU.
+  Selected Lecture 15 Jupyter cells reproduced the corrected sibling comparison,
+  convolution checks, activation maps and resolution results.
+  The shared metric cells for Lectures 15, 17 and 18 were also checked against the
+  Python implementation with valid, non-finite, complex and misaligned inputs.
 - The numerical scan originally flagged 428 mentions. After the corrections,
   [159 source notes](lectures/number_sources.tsv) account for 427 remaining mentions
   without direct matches in each deck's own results. The register distinguishes
@@ -168,7 +229,7 @@ serially and keeps their outputs separate from the published files.
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
   or independently certify an external estimate.
-- The 69 regression tests passed in an isolated checkout. Cleaning preserved the
+- The 90 regression tests passed in a clean export. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -179,20 +240,19 @@ serially and keeps their outputs separate from the published files.
 
 ### Static typing
 
-Pyright 1.1.414 reported **760 diagnostics across 24 lecture figure scripts** in a
+Pyright 1.1.414 reported **527 diagnostics across 20 lecture figure scripts** in a
 pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
-figure modules and the scripts for Lectures 6, 11, 26 and 28 were clear. The previous
-pass reported 2,503 diagnostics. The two totals reflect changes in the code, the
-import paths and the availability of pandas type information. Their difference is
-not a count of runtime bugs fixed.
+figure modules and the scripts for Lectures 6, 11, 15, 17, 18, 19, 26 and 28 were clear.
+The previous pass reported 760 diagnostics. The 233 resolved diagnostics were in
+Lectures 15, 17, 18 and 19. Many related to the types of results passed to plots.
+A diagnostic count alone cannot measure how many runtime bugs were fixed.
 
 The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
-3.0.5.260730. Both the working tree and an isolated checkout gave the same result.
-There is one local Pyright exception for Matplotlib's fractional
+3.0.5.260730. There is one local Pyright exception for Matplotlib's fractional
 [3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html),
 which has a regression test. No diagnostic category is disabled in the project.
 
-The largest remaining groups are Lectures 17 (72), 15 (68) and 19 (67). Check
-whether an optional model output can be absent before accessing it. Then give the
-remaining nested experiment results explicit types and verify the plots against
-the saved results. Keep the full type check visible when changing these scripts.
+The largest remaining groups are Lectures 2 (48), 7 (46) and 3 (40). Check the
+assumptions behind each array shape and optional result before changing the types.
+Compare the resulting plots and predictions with the published runs, including
+the thread-sensitive neighbour order in Lecture 3.
