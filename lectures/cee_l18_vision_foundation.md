@@ -114,7 +114,7 @@ the diagonal; cross-entropy along each row picks each image's caption among N, a
 column each caption's image among N. Lecture 6's loss, twice. Predicting the exact caption is
 hopeless; picking it out of a batch is learnable, and every batch is a new 32,768-way
 classification task. Cost, from the paper: the largest ResNet took 18 days on 592 V100 GPUs,
-the largest ViT 12 days on 256 (CS 441: about $300K and $91K); the model used here is that
+the largest ViT 12 days on 256. A rental estimate would need a dated hourly rate. We use
 ViT-L/14, given one more epoch at 336 pixels.
 :::
 
