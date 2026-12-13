@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, NotRequired, TypedDict
 
 import faiss
 import matplotlib.pyplot as plt
@@ -34,7 +34,16 @@ from sklearn.preprocessing import StandardScaler
 import aml_style
 import title_art
 from buildings import MIN_COMPLETE, Portfolio, build_portfolio, load_bdg2, typical_weekday
-from common import parse_out_dir, pct, rmse, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    finite_float64,
+    parse_out_dir,
+    pct,
+    rmse,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 
 SEED: Final[int] = 0
 REPEATS: Final[int] = 30  # repeated site-held-out splits
@@ -102,6 +111,14 @@ CITED: Final[dict[str, dict[str, object]]] = {
 # Data
 
 
+def hourly_profiles(P: np.ndarray) -> np.ndarray:
+    """Validate daily load profiles before normalizing or grouping hours."""
+    P = finite_float64(P, "load profiles")
+    if P.ndim != 2 or P.shape[1] != 24:
+        raise ValueError("expected 24 hourly loads per profile")
+    return P
+
+
 def shape(P: np.ndarray) -> np.ndarray:
     """Divide each profile by its own mean: the shape, unitless with mean 1.
 
@@ -111,7 +128,11 @@ def shape(P: np.ndarray) -> np.ndarray:
     Returns:
         The shapes, shape ``(N, 24)``, each row with mean 1.
     """
-    return P / P.mean(axis=1, keepdims=True)
+    P = hourly_profiles(P)
+    means = P.mean(axis=1, keepdims=True)
+    if np.any(means <= 0):
+        raise ValueError("shape requires a positive daily mean")
+    return P / means
 
 
 def blocks(P: np.ndarray) -> np.ndarray:
@@ -123,9 +144,8 @@ def blocks(P: np.ndarray) -> np.ndarray:
     Returns:
         Block means, shape ``(N, 6)``: 0-4 h, 4-8 h, ..., 20-24 h.
     """
-    out = P.reshape(len(P), 6, 4).mean(axis=2)
-    assert out.shape == (len(P), 6), out.shape
-    return out
+    P = hourly_profiles(P)
+    return P.reshape(len(P), 6, 4).mean(axis=2)
 
 
 def night_day(P: np.ndarray) -> np.ndarray:
@@ -138,6 +158,8 @@ def night_day(P: np.ndarray) -> np.ndarray:
         The ratio for each profile, shape ``(N,)``.
     """
     b = blocks(P)
+    if np.any(b[:, DAY] <= 0):
+        raise ValueError("night/day ratio requires positive afternoon load")
     return b[:, NIGHT] / b[:, DAY]
 
 
@@ -150,8 +172,11 @@ def weekday_counts(dates: pd.DatetimeIndex) -> dict[int, int]:
     Returns:
         Year to its number of weekdays.
     """
-    wk = pd.Series(np.asarray(dates.dayofweek < 5), index=dates.year)
-    return {int(y): int(n) for y, n in wk.groupby(level=0).sum().items()}
+    if dates.hasnans:
+        raise ValueError("cannot count weekdays with missing dates")
+    years = dates.year.to_numpy()
+    weekday = dates.dayofweek.to_numpy() < 5
+    return {int(y): int(np.count_nonzero(weekday & (years == y))) for y in np.unique(years)}
 
 
 def campus_split(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
@@ -191,7 +216,10 @@ def site_splits(site: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
 
 def pca_svd(P: np.ndarray, r: int) -> tuple[np.ndarray, ...]:
     """Mean shape, top-r modes, their variances, and the scores."""
-    mu = P.mean(axis=0)  # mean shape, (24,)
+    P = finite_float64(P, "PCA data")
+    if P.ndim != 2 or len(P) < 2 or not 1 <= r <= min(P.shape):
+        raise ValueError("PCA needs at least two rows and a valid number of modes")
+    mu = P.mean(axis=0)
     _, sig, Vt = np.linalg.svd(P - mu, full_matrices=False)
     lam = sig**2 / (len(P) - 1)  # variance along each mode
     V = Vt[:r].T  # modes as columns, (24, r)
@@ -232,7 +260,8 @@ def kmeans(
         max_iter: Iteration cap.
 
     Returns:
-        Centers ``(K, D)``, assignments ``(N,)``, and the objective J after each assignment.
+        Updated centers, the assignments used for that update, and the objective
+        after each assignment. At the cap, assignments can still change.
 
     Raises:
         ValueError: If a cluster loses all its points (its center would become NaN, and the
@@ -240,7 +269,11 @@ def kmeans(
     """
     if max_iter < 1:
         raise ValueError(f"max_iter must be at least 1, got {max_iter}")
-    C, z, history = C0.copy(), None, []
+    X = finite_float64(X, "points")
+    C = finite_float64(C0, "initial centers")
+    if X.ndim != 2 or C.ndim != 2 or X.shape[1] != C.shape[1]:
+        raise ValueError("points and centers must have the same feature columns")
+    z, history = None, []
     for _ in range(max_iter):
         d2 = ((X[:, None, :] - C[None, :, :]) ** 2).sum(-1)  # (N, K)
         z_new = d2.argmin(axis=1)  # assign
@@ -292,7 +325,44 @@ def data_summary(
     }
 
 
-def attempt_row(pf: Portfolio, i: int, letter: str) -> dict[str, object]:
+class AttemptRow(TypedDict):
+    """One building in the class exercise, with distances for peers only."""
+
+    letter: str
+    row: int
+    name: str
+    site: str
+    use: str
+    kw: float
+    blocks_kw: list[float]
+    night_day: float
+    sqm: float
+    w_per_m2: float
+    shape_min: float
+    shape_max: float
+    d_raw_kw: NotRequired[float]
+    d_shape: NotRequired[float]
+
+
+class Attempt(TypedDict):
+    """Peer choices and load estimates for the held-out office."""
+
+    rows: list[AttemptRow]
+    q: int
+    office_ref_night_day: float
+    office_ref_exact: float
+    n_train_offices: int
+    q_excess_kw: float
+    q_excess_mwh_year: int
+    night_hours: int
+    weekdays: int
+    peer_letters: list[str]
+    shape_letters: list[str]
+    double_raw_kw: float
+    double_farther_than_all: bool
+
+
+def attempt_row(pf: Portfolio, i: int, letter: str) -> AttemptRow:
     """One building of the attempt's table: 2016 size, four-hour blocks, night/day, intensity.
 
     Args:
@@ -324,7 +394,7 @@ def attempt_row(pf: Portfolio, i: int, letter: str) -> dict[str, object]:
 
 def pick_attempt(
     pf: Portfolio, split: tuple[np.ndarray, np.ndarray], weekdays_2016: int
-) -> dict[str, object]:
+) -> Attempt:
     """Building Q and the four buildings A-D of the attempt.
 
     Q is the held-out office with the largest excess night load: its 0-4 h load minus the median
@@ -346,7 +416,7 @@ def pick_attempt(
     b = blocks(pf.P16)
     # The office yardstick: the median night/day ratio of the training offices (0.658), rounded
     # to two decimals (0.66) so that every excess on the slides can be checked by hand. The
-    # notes state both; owner's choice, 2026-11-20 (q1 D12).
+    # notes state both values.
     ref_exact = float(np.median(rho[tr][pf.use[tr] == "Office"]))
     ref = round(ref_exact, 2)
     excess = b[:, NIGHT] - ref * b[:, DAY]
@@ -394,7 +464,7 @@ def pick_attempt(
     }
 
 
-def attempt_figure(pf: Portfolio, att: dict[str, object], out_dir: Path) -> None:
+def attempt_figure(pf: Portfolio, att: Attempt, out_dir: Path) -> None:
     """Shapes of Q and A-D over the day: the worked example of dividing out size.
 
     Args:
@@ -405,7 +475,6 @@ def attempt_figure(pf: Portfolio, att: dict[str, object], out_dir: Path) -> None
     S = shape(pf.P16)
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     rows = att["rows"]
-    assert isinstance(rows, list)
     for j, r_ in enumerate(rows[1:]):
         ax.plot(
             HOURS,
@@ -428,7 +497,7 @@ def attempt_figure(pf: Portfolio, att: dict[str, object], out_dir: Path) -> None
     aml_style.save(fig, out_dir, "attempt_shapes")
 
 
-def lloyd_by_hand(pf: Portfolio, att: dict[str, object]) -> dict[str, object]:
+def lloyd_by_hand(pf: Portfolio, att: Attempt) -> dict[str, object]:
     """One Lloyd step with K = 2 on the block shapes of the five buildings Q, A-D.
 
     Each building's six four-hour blocks, divided by their mean; started at A and C.
@@ -442,7 +511,6 @@ def lloyd_by_hand(pf: Portfolio, att: dict[str, object]) -> dict[str, object]:
         update, the updated centers, and whether Lloyd's algorithm stops there.
     """
     rows = att["rows"]
-    assert isinstance(rows, list)
     idx = [r_["row"] for r_ in rows]
     Bs = blocks(pf.P16[idx])
     Bs = Bs / Bs.mean(axis=1, keepdims=True)  # block shapes, mean 1
@@ -515,6 +583,12 @@ def verify_pca(S_tr: np.ndarray) -> dict[str, object]:
     }
 
 
+def fit_centers(X: np.ndarray, k: int, starts: int) -> KMeans:
+    """Fit the lecture's seeded k-means++ baseline with multiple starts."""
+    model = KMeans(n_clusters=k, init="k-means++", algorithm="lloyd", random_state=SEED)
+    return model.set_params(n_init=starts).fit(X)
+
+
 def verify_kmeans(S_tr: np.ndarray) -> dict[str, object]:
     """Our Lloyd iterations against scikit-learn's, from the same K random training shapes.
 
@@ -531,11 +605,13 @@ def verify_kmeans(S_tr: np.ndarray) -> dict[str, object]:
     rng = np.random.default_rng(SEED)
     C0 = S_tr[rng.choice(len(S_tr), size=K, replace=False)]
     _, z, hist = kmeans(S_tr, C0)
-    ref = KMeans(n_clusters=K, init=C0, n_init=1, algorithm="lloyd", tol=0.0, max_iter=300).fit(
-        S_tr
-    )
+    ref = KMeans(n_clusters=K, algorithm="lloyd", tol=0.0, max_iter=300)
+    ref.set_params(init=C0, n_init=1).fit(S_tr)
+    if ref.labels_ is None or ref.inertia_ is None:
+        raise RuntimeError("missing fitted labels or inertia")
     same = bool(np.array_equal(z, ref.labels_))
-    J_rel = abs(hist[-1] - ref.inertia_) / ref.inertia_
+    delta = abs(hist[-1] - ref.inertia_)
+    J_rel = delta / ref.inertia_ if ref.inertia_ else delta
     decreasing = bool(np.all(np.diff(hist) <= 1e-12))
     if not (same and J_rel < KMEANS_J_TOL and decreasing):
         raise ValueError(f"Lloyd differs from scikit-learn: {same, J_rel, decreasing}")
@@ -644,17 +720,7 @@ def bracket(
             err[r].append(rmse(S17[te], mu + Zt @ V[:, :r].T))
         floor.append(rmse(S17[te], S16[te]))
         for k, errs in km.items():
-            C = (
-                KMeans(
-                    n_clusters=k,
-                    init="k-means++",
-                    n_init=N_INIT_BRACKET,
-                    algorithm="lloyd",
-                    random_state=SEED,
-                )
-                .fit(S16[tr])
-                .cluster_centers_
-            )
+            C = fit_centers(S16[tr], k, N_INIT_BRACKET).cluster_centers_
             d2 = ((S17[te][:, None, :] - C[None]) ** 2).sum(-1).min(axis=1)
             errs.append(float(np.sqrt(d2.mean() / 24)))
     mean = [pct(np.mean(err[r])) for r in rs]
@@ -750,6 +816,20 @@ def bracket_figure(
 # Step 2: the trace of Q (diagram)
 
 
+class TraceNumbers(TypedDict):
+    """Rounded measurements and training counts for building Q."""
+
+    kw_mean: float
+    z: list[float]
+    rmse_pct: float
+    captured_pct: float
+    z1_share_of_training_offices_below_pct: float
+    n_train_offices: int
+    n_train: int
+    n_train_sites: int
+    nearest_typical_day: str
+
+
 @dataclass(frozen=True)
 class Trace:
     """Building Q through the encoder and decoder: the slide numbers and the raw values.
@@ -764,7 +844,7 @@ class Trace:
         mean_shape: The training mean shape, shape ``(24,)``.
     """
 
-    numbers: dict[str, object]
+    numbers: TraceNumbers
     z: np.ndarray
     err: float
     below: float
@@ -775,7 +855,7 @@ class Trace:
 
 def trace(
     pf: Portfolio,
-    att: dict[str, object],
+    att: Attempt,
     split: tuple[np.ndarray, np.ndarray],
     centers: np.ndarray,
     center_names: list[str],
@@ -793,7 +873,7 @@ def trace(
         The trace: rounded numbers for the slides, raw values for the diagram's macros.
     """
     tr, _ = split
-    q = int(att["q"])
+    q = att["q"]
     S = shape(pf.P16)
     mu, V, _, _ = pca_svd(S[tr], R)
     V = orient(V)
@@ -806,7 +886,7 @@ def trace(
     offices = pf.use[tr] == "Office"
     below = float((Ztr[offices, 0] < z[0]).mean())
     nearest_center = int(((centers - S[q]) ** 2).sum(axis=1).argmin())
-    numbers = {
+    numbers: TraceNumbers = {
         "kw_mean": round(float(pf.P16[q].mean()), 0),
         "z": [round(float(v), 2) for v in z],
         "rmse_pct": pct(err),
@@ -910,6 +990,30 @@ def size_mode_figure(
     aml_style.save(fig, out_dir, "size_mode")
 
 
+def nearest_profiles(
+    queries: np.ndarray, database: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find exact squared L2 neighbors with FAISS's float32 arithmetic.
+
+    Convert only at the search boundary. FAISS can pad missing neighbors
+    with -1, which would silently select the last building in NumPy.
+    """
+    q = hourly_profiles(queries)
+    db = hourly_profiles(database)
+    if not 1 <= k <= len(db):
+        raise ValueError("neighbor count must be between one and the database size")
+    with np.errstate(over="raise"):
+        dist, rows = faiss.knn(
+            np.ascontiguousarray(q, dtype=np.float32),
+            np.ascontiguousarray(db, dtype=np.float32),
+            k,
+            metric=faiss.METRIC_L2,
+        )
+    if np.any((rows < 0) | (rows >= len(db))) or not np.isfinite(dist).all():
+        raise ValueError("FAISS did not find finite distances for all neighbors")
+    return dist, rows
+
+
 def day_leakage(
     pf: Portfolio,
     split: tuple[np.ndarray, np.ndarray],
@@ -940,8 +1044,7 @@ def day_leakage(
     days = hourly[:, keep, :]
     ok = ~np.isnan(days).any(axis=2) & (np.nan_to_num(days, nan=0.0).min(axis=2) > 0)
     b_i, d_i = np.nonzero(ok)
-    X = days[b_i, d_i].astype(np.float32)
-    X /= X.mean(axis=1, keepdims=True)
+    X = shape(days[b_i, d_i])
     rng = np.random.default_rng(SEED)
     q = rng.choice(np.flatnonzero(np.isin(b_i, te)), size=n_queries, replace=False)
     dbs = {
@@ -950,9 +1053,7 @@ def day_leakage(
     }
     res: dict[str, dict[str, float]] = {}
     for name, db in dbs.items():
-        index = faiss.IndexFlatL2(24)
-        index.add(np.ascontiguousarray(X[db]))
-        _, nn = index.search(np.ascontiguousarray(X[q]), 1)
+        _, nn = nearest_profiles(X[q], X[db], 1)
         nb, qb = b_i[db][nn[:, 0]], b_i[q]
         res[name] = {
             "same_building": pct((nb == qb).mean()),
@@ -1046,9 +1147,9 @@ def typical_days(
     """
     tr, _ = split
     S = shape(pf.P16[tr])
-    km = KMeans(
-        n_clusters=K, init="k-means++", n_init=N_INIT_TYPICAL, algorithm="lloyd", random_state=SEED
-    ).fit(S)
+    km = fit_centers(S, K, N_INIT_TYPICAL)
+    if km.labels_ is None or km.inertia_ is None:
+        raise RuntimeError("missing fitted labels or inertia")
     C = km.cluster_centers_
     names = name_centers(C)
     counts = np.bincount(km.labels_, minlength=K)
@@ -1177,6 +1278,11 @@ def visit_bootstrap(ex17: np.ndarray, scores: dict[str, np.ndarray]) -> dict[str
     Raises:
         ValueError: If a draw has no 2017 excess at all (its shares would be undefined).
     """
+    ex17 = finite_float64(ex17, "office excess")
+    if ex17.ndim != 1 or len(ex17) < VISITS or np.any(ex17 < 0):
+        raise ValueError("expected nonnegative excess for at least one office per visit")
+    if not {"size × shape", "shape only", "size only"} <= scores.keys():
+        raise ValueError("missing a visit ranking")
     rng = np.random.default_rng((SEED, 4))
     n = len(ex17)
     idx = rng.integers(0, n, size=(BOOT_DRAWS, n))
@@ -1185,7 +1291,10 @@ def visit_bootstrap(ex17: np.ndarray, scores: dict[str, np.ndarray]) -> dict[str
     if np.any(total <= 0):
         raise ValueError("a bootstrap draw has no 2017 excess")
     found = {}
-    for name, score in scores.items():
+    for name, raw_score in scores.items():
+        score = finite_float64(raw_score, name)
+        if score.shape != ex17.shape:
+            raise ValueError("expected one ranking score per office")
         top = np.argsort(-score[idx], axis=1, kind="stable")[:, :VISITS]
         found[name] = np.take_along_axis(e17, top, axis=1).sum(axis=1) / total
         assert found[name].shape == (BOOT_DRAWS,)
@@ -1211,7 +1320,7 @@ def visit_bootstrap(ex17: np.ndarray, scores: dict[str, np.ndarray]) -> dict[str
     }
 
 
-def decision(pf: Portfolio, att: dict[str, object], out_dir: Path) -> dict[str, object]:
+def decision(pf: Portfolio, att: Attempt, out_dir: Path) -> dict[str, object]:
     """Rank the offices on Q's campus by 2016 data; score the ranking on 2017 excess night load.
 
     Args:
@@ -1224,13 +1333,15 @@ def decision(pf: Portfolio, att: dict[str, object], out_dir: Path) -> dict[str, 
         random order, its office bootstrap, how many of the top 10 repeat, the largest moves,
         and the vote's cards.
     """
-    q = int(att["q"])
-    ref = float(att["office_ref_night_day"])  # the rounded yardstick, as in pick_attempt
+    q = att["q"]
+    ref = att["office_ref_night_day"]  # the rounded yardstick, as in pick_attempt
     o = np.flatnonzero((pf.site == pf.site[q]) & (pf.use == "Office"))
     b16, b17 = blocks(pf.P16[o]), blocks(pf.P17[o])
     ex16 = b16[:, NIGHT] - ref * b16[:, DAY]
     ex17_raw = b17[:, NIGHT] - ref * b17[:, DAY]
     ex17 = np.clip(ex17_raw, 0, None)
+    if not np.any(ex17 > 0):
+        raise ValueError("visit shares require positive total excess")
     scores = {
         "size × shape": ex16,
         "shape only": night_day(pf.P16[o]),
@@ -1243,8 +1354,8 @@ def decision(pf: Portfolio, att: dict[str, object], out_dir: Path) -> dict[str, 
     n = len(o)
     decision_figure(curves, n, out_dir)
 
-    top16 = set(np.argsort(-ex16)[:VISITS])
-    top17 = set(np.argsort(-ex17_raw)[:VISITS])
+    top16 = set(np.argsort(-ex16, kind="stable")[:VISITS])
+    top17 = set(np.argsort(-ex17_raw, kind="stable")[:VISITS])
     movers = {
         str(pf.name[o[i]]): [round(float(ex16[i]), 0), round(float(ex17_raw[i]), 0)]
         for i in np.argsort(-np.abs(ex17_raw - ex16))[:2]
@@ -1338,7 +1449,13 @@ def vote_cards(pf: Portfolio, q: int, ref: float) -> list[dict[str, object]]:
     return [card(i) for i in picks]
 
 
-def reidentify(pf: Portfolio) -> dict[str, object]:
+Reidentification = TypedDict(
+    "Reidentification",
+    {"shape": dict[str, float], "raw kW": dict[str, float], "buildings": int},
+)
+
+
+def reidentify(pf: Portfolio) -> Reidentification:
     """Does a building's 2017 typical weekday retrieve its own 2016 weekday among all buildings?
 
     Args:
@@ -1346,27 +1463,24 @@ def reidentify(pf: Portfolio) -> dict[str, object]:
 
     Returns:
         For shapes and raw kW, the share of buildings whose own 2016 weekday comes first and
-        within the top 5; and the number of buildings.
+        within the top 5, and the number of buildings.
     """
     out = {}
     for name, (a, b) in {
         "shape": (shape(pf.P17), shape(pf.P16)),
         "raw kW": (pf.P17, pf.P16),
     }.items():
-        index = faiss.IndexFlatL2(24)
-        index.add(np.ascontiguousarray(b.astype(np.float32)))
-        _, nn = index.search(np.ascontiguousarray(a.astype(np.float32)), 5)
+        _, nn = nearest_profiles(a, b, 5)
         own = np.arange(len(a))[:, None]
         out[name] = {
             "top1_pct": pct((nn[:, 0] == own[:, 0]).mean(), 0),
             "top5_pct": pct((nn == own).any(axis=1).mean(), 0),
         }
-    out["buildings"] = int(len(pf.P16))
-    return out
+    return {"shape": out["shape"], "raw kW": out["raw kW"], "buildings": len(pf.P16)}
 
 
 def retrieval_check(pf: Portfolio, split: tuple[np.ndarray, np.ndarray]) -> dict[str, object]:
-    """Brute-force NumPy retrieval against FAISS IndexFlatL2 for every held-out building.
+    """Brute-force NumPy retrieval against FAISS squared L2 for every held-out building.
 
     NumPy ranks by distances in float64; FAISS computes ||q||^2 - 2 q.x + ||x||^2 in float32,
     which is exact only to a few float32 epsilons times the squared norms. Two neighbors closer
@@ -1391,9 +1505,7 @@ def retrieval_check(pf: Portfolio, split: tuple[np.ndarray, np.ndarray]) -> dict
     d2 = sq[te][:, None] - 2 * S[te] @ S[tr].T + sq[tr][None, :]
     assert d2.shape == (len(te), len(tr))
     nn_np = np.argsort(d2, axis=1, kind="stable")[:, :5]
-    index = faiss.IndexFlatL2(24)
-    index.add(np.ascontiguousarray(S[tr].astype(np.float32)))
-    d_faiss, nn_fa = index.search(np.ascontiguousarray(S[te].astype(np.float32)), 5)
+    d_faiss, nn_fa = nearest_profiles(S[te], S[tr], 5)
     d_np, d_fa = np.take_along_axis(d2, nn_np, axis=1), np.take_along_axis(d2, nn_fa, axis=1)
     eps32 = float(np.finfo(np.float32).eps)
     bound_fa = 4 * eps32 * (sq[te][:, None] + sq[tr][nn_fa])  # FAISS's rounding, per neighbor
@@ -1417,7 +1529,7 @@ def retrieval_check(pf: Portfolio, split: tuple[np.ndarray, np.ndarray]) -> dict
 # numbers.tex for the diagram
 
 
-def tex_macros(tr_: Trace, att: dict[str, object], pf: Portfolio) -> dict[str, str]:
+def tex_macros(tr_: Trace, att: Attempt, pf: Portfolio) -> dict[str, str]:
     """The trace of Q as LaTeX macros, with plot coordinates for the two mini charts.
 
     Args:
@@ -1429,7 +1541,7 @@ def tex_macros(tr_: Trace, att: dict[str, object], pf: Portfolio) -> dict[str, s
         Macro name to LaTeX text, every number formatted once from its raw value.
     """
     z = tr_.z
-    q = int(att["q"])
+    q = att["q"]
     b = blocks(pf.P16[[q]])[0]
 
     def coords(v: np.ndarray) -> str:
@@ -1531,7 +1643,7 @@ def carpet_figure(
                    extent=(-0.5, 23.5, keep.sum() - 0.5, -0.5))  # fmt: skip
     fig.colorbar(im, ax=ax, label="kW", shrink=0.9)
     ax.set(xlabel="hour of the day", ylabel="day of 2016", xticks=[0, 6, 12, 18, 23])
-    month_starts = [int((dates[keep] < f"2016-{m:02d}-01").sum()) for m in (1, 4, 7, 10)]
+    month_starts = [int((dates[keep].month.to_numpy() < m).sum()) for m in (1, 4, 7, 10)]
     ax.set_yticks(month_starts, ["Jan", "Apr", "Jul", "Oct"])
     ax.set_title(f"building Q, {pf.use[q].lower()}: every hour of 2016", loc="left", fontsize=13)
     aml_style.save(fig, out_dir, "carpet")
@@ -1576,8 +1688,10 @@ def plane_figure(
     fig = plt.figure(figsize=aml_style.SIDE)
     ax = fig.add_subplot(projection="3d")
     ax.computed_zorder = False
-    a, b = np.meshgrid(np.linspace(*np.quantile(Z[core, 0], [0.0, 1.0]), 2),
-                       np.linspace(*np.quantile(Z[core, 1], [0.0, 1.0]), 2))  # fmt: skip
+    a, b = np.meshgrid(
+        [Z[core, 0].min(), Z[core, 0].max()],
+        [Z[core, 1].min(), Z[core, 1].max()],
+    )
     corners = mu[:, None, None] + V[:, 0, None, None] * a + V[:, 1, None, None] * b
     ax.plot_surface(*corners, color=aml_style.PALETTE[0], alpha=0.18, lw=0, zorder=1)
     for i in show:
@@ -1691,7 +1805,7 @@ def rebuild_figure(
     return {"scores": [round(float(v), 2) for v in z], "error_pct": err}
 
 
-def fingerprint_figure(reid: dict[str, object], out_dir: Path) -> None:
+def fingerprint_figure(reid: Reidentification, out_dir: Path) -> None:
     """Re-identification: a building's 2017 day finds its own 2016 day, top 1 and top 5.
 
     Args:
@@ -1702,7 +1816,7 @@ def fingerprint_figure(reid: dict[str, object], out_dir: Path) -> None:
     names = ("shape", "raw kW")
     kinds = (("top1_pct", None, "own day first"), ("top5_pct", "//", "own day in top 5"))
     for j, (key, hatch, label) in enumerate(kinds):
-        vals = [reid[n][key] for n in names]  # type: ignore[index]
+        vals = [reid["shape"][key], reid["raw kW"][key]]
         bars = ax.bar(np.arange(2) + 0.38 * j, vals, width=0.36, color=aml_style.PALETTE[j],
                       hatch=hatch, edgecolor="white", label=label)  # fmt: skip
         ax.bar_label(bars, [f"{v:.0f}%" for v in vals], fontsize=12, padding=2)
@@ -1720,7 +1834,7 @@ def main() -> None:
     data = load_bdg2()
     kwh, names, dates, _ = data
     pf = build_portfolio(data)
-    rows = pd.Index(names).get_indexer(pf.name)
+    rows = pd.Index(names).get_indexer(pd.Index(pf.name))
     if (rows < 0).any():
         raise ValueError("an eligible building is missing from the hourly file")
     hourly = kwh[rows]  # eligible buildings, (N, days, 24)
@@ -1733,6 +1847,7 @@ def main() -> None:
     attempt_figure(pf, att, out_dir)
     days, centers, center_names = typical_days(pf, split0, out_dir)
     tr_ = trace(pf, att, split0, centers, center_names)
+    retrieval = reidentify(pf)
     numbers: dict[str, object] = {
         "data": data_summary(pf, split0, weekdays),
         "attempt": att,
@@ -1747,19 +1862,19 @@ def main() -> None:
         "typical_days": days,
         "season": season(pf, hourly, dates, centers),
         "decision": decision(pf, att, out_dir),
-        "reidentify": reidentify(pf),
+        "reidentify": retrieval,
         "cited": CITED,
     }
     # Asserts FAISS against NumPy; the slides quote none of its numbers, so it is printed only.
     print(f"retrieval check: {retrieval_check(pf, split0)}")
     # the visuals that carry the slides
-    q = int(att["q"])
+    q = att["q"]
     title_art_figure(pf, split0, out_dir)
     numbers["carpet"] = carpet_figure(pf, hourly, dates, q, out_dir)
     numbers["plane"] = plane_figure(pf, split0, out_dir)
     numbers["kmeans_build"] = kmeans_build_figure(pf, split0, out_dir)
     numbers["rebuild"] = rebuild_figure(pf, split0, q, out_dir)
-    fingerprint_figure(numbers["reidentify"], out_dir)
+    fingerprint_figure(retrieval, out_dir)
     aml_style.thumbnails(out_dir, ("plane", "rebuild", "size_mode", "typical_days"))
     write_numbers(numbers, out_dir)
     print(write_tex_macros(tex_macros(tr_, att, pf), out_dir, "cee_l04_load_profiles.py"))

@@ -358,19 +358,73 @@ def _(mo):
 
 @app.cell
 def _(DAY, GroupShuffleSplit, NIGHT, REPEATS, SEED, TEST_SIZE, np, pd):
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def hourly_profiles(P: np.ndarray) -> np.ndarray:
+        """Validate daily load profiles before normalizing or grouping hours."""
+        P = finite_float64(P, "load profiles")
+        if P.ndim != 2 or P.shape[1] != 24:
+            raise ValueError("expected 24 hourly loads per profile")
+        return P
+
     def shape(P: np.ndarray) -> np.ndarray:
-        """Divide each profile by its own mean: the shape, unitless with mean 1."""
-        return P / P.mean(axis=1, keepdims=True)
+        """Divide each profile by its own mean: the shape, unitless with mean 1.
+
+        Args:
+            P: Profiles in kW, one per row, shape ``(N, 24)``.
+
+        Returns:
+            The shapes, shape ``(N, 24)``, each row with mean 1.
+        """
+        P = hourly_profiles(P)
+        means = P.mean(axis=1, keepdims=True)
+        if np.any(means <= 0):
+            raise ValueError("shape requires a positive daily mean")
+        return P / means
 
     def blocks(P: np.ndarray) -> np.ndarray:
-        """Mean of each four-hour block of the day, shape ``(N, 6)``."""
-        out = P.reshape(len(P), 6, 4).mean(axis=2)
-        assert out.shape == (len(P), 6), out.shape
-        return out
+        """Mean of each four-hour block of the day.
+
+        Args:
+            P: Profiles, one per row, shape ``(N, 24)``.
+
+        Returns:
+            Block means, shape ``(N, 6)``: 0-4 h, 4-8 h, ..., 20-24 h.
+        """
+        P = hourly_profiles(P)
+        return P.reshape(len(P), 6, 4).mean(axis=2)
 
     def night_day(P: np.ndarray) -> np.ndarray:
-        """Night (0-4 h) over afternoon (12-16 h) load."""
+        """Night (0-4 h) over afternoon (12-16 h) load: the hand-made measure of a day-night swing.
+
+        Args:
+            P: Profiles, one per row, shape ``(N, 24)``.
+
+        Returns:
+            The ratio for each profile, shape ``(N,)``.
+        """
         b = blocks(P)
+        if np.any(b[:, DAY] <= 0):
+            raise ValueError("night/day ratio requires positive afternoon load")
         return b[:, NIGHT] / b[:, DAY]
 
     def campus_split(site: np.ndarray, use: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -384,16 +438,40 @@ def _(DAY, GroupShuffleSplit, NIGHT, REPEATS, SEED, TEST_SIZE, np, pd):
         return list(gss.split(np.zeros(len(site)), groups=site))
 
     def rms(a: np.ndarray, b: np.ndarray) -> float:
-        """Root-mean-square difference over every building and hour.
+        """Root-mean-square difference of two arrays of the same shape.
 
-        Raises ValueError if the shapes differ: (n,) against (n, 1) would broadcast to an n x n
-        difference and return a meaningless number.
+        Args:
+            a: Predictions (or any array).
+            b: Targets, the same shape as ``a``.
+
+        Returns:
+            sqrt(mean((a - b)^2)).
+
+        Raises:
+            TypeError: If the inputs are not real numeric arrays.
+            ValueError: If shapes differ, inputs are empty or non-finite, or integer
+                values would lose precision when converted for subtraction.
+            FloatingPointError: If arithmetic overflows.
         """
-        if np.shape(a) != np.shape(b):
-            raise ValueError(f"rms of arrays of different shapes: {np.shape(a)} and {np.shape(b)}")
-        return float(np.sqrt(np.mean((a - b) ** 2)))
+        x, y = np.asarray(a), np.asarray(b)
+        if x.shape != y.shape:
+            raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+        if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+            raise TypeError("RMSE requires real numbers")
+        if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("RMSE requires nonempty, finite inputs")
+        # Promote before subtraction. Unsigned differences and integer squares
+        # can wrap without a warning. Preserve the precision of trained models.
+        dtype = np.result_type(x, y, np.float32)
+        if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+            dtype = np.result_type(dtype, np.float64)
+        with np.errstate(over="raise", invalid="raise"):
+            left = x.astype(dtype, casting="same_value", copy=False)
+            right = y.astype(dtype, casting="same_value", copy=False)
+            error = left - right
+            return float(np.sqrt(np.mean(np.square(error))))
 
-    return blocks, campus_split, night_day, rms, shape, site_splits
+    return blocks, campus_split, finite_float64, hourly_profiles, night_day, rms, shape, site_splits
 
 
 @app.cell
@@ -731,10 +809,13 @@ def _(mo):
 
 
 @app.cell
-def _(np):
+def _(finite_float64, np):
     def pca_svd(P: np.ndarray, r: int) -> tuple[np.ndarray, ...]:
         """Mean shape, top-r modes, their variances, and the scores."""
-        mu = P.mean(axis=0)  # mean shape, (24,)
+        P = finite_float64(P, "PCA data")
+        if P.ndim != 2 or len(P) < 2 or not 1 <= r <= min(P.shape):
+            raise ValueError("PCA needs at least two rows and a valid number of modes")
+        mu = P.mean(axis=0)
         _, sig, Vt = np.linalg.svd(P - mu, full_matrices=False)
         lam = sig**2 / (len(P) - 1)  # variance along each mode
         V = Vt[:r].T  # modes as columns, (24, r)
@@ -911,10 +992,10 @@ def _(mo):
 
 
 @app.cell
-def _(np):
+def _(finite_float64, np):
     def kmeans(
         X: np.ndarray, C0: np.ndarray, max_iter: int = 300
-    ) -> tuple[np.ndarray, np.ndarray, list]:
+    ) -> tuple[np.ndarray, np.ndarray, list[float]]:
         """Lloyd's algorithm from the given centers; stops when no assignment changes.
 
         Args:
@@ -923,9 +1004,20 @@ def _(np):
             max_iter: Iteration cap.
 
         Returns:
-            Centers ``(K, D)``, assignments ``(N,)``, and J after each assignment step.
+            Updated centers, the assignments used for that update, and the objective
+            after each assignment. At the cap, assignments can still change.
+
+        Raises:
+            ValueError: If a cluster loses all its points (its center would become NaN, and the
+                next assignment would send every point to it), or if ``max_iter`` is below 1.
         """
-        C, z, history = C0.copy(), None, []
+        if max_iter < 1:
+            raise ValueError(f"max_iter must be at least 1, got {max_iter}")
+        X = finite_float64(X, "points")
+        C = finite_float64(C0, "initial centers")
+        if X.ndim != 2 or C.ndim != 2 or X.shape[1] != C.shape[1]:
+            raise ValueError("points and centers must have the same feature columns")
+        z, history = None, []
         for _ in range(max_iter):
             d2 = ((X[:, None, :] - C[None, :, :]) ** 2).sum(-1)  # (N, K)
             z_new = d2.argmin(axis=1)  # assign
@@ -933,8 +1025,8 @@ def _(np):
             if z is not None and np.array_equal(z_new, z):
                 break
             z = z_new
-            # An empty cluster would get a NaN center, and argmin then sends every point to it.
-            assert np.bincount(z, minlength=len(C)).min() > 0, "a cluster lost all its points"
+            if np.bincount(z, minlength=len(C)).min() == 0:
+                raise ValueError("a cluster lost all its points")
             C = np.stack([X[z == k].mean(axis=0) for k in range(len(C))])  # update
         assert z is not None and C.shape == C0.shape
         return C, z, history
@@ -968,8 +1060,8 @@ def _(K, KMeans, SEED, kmeans, np, pf, shape, tr0):
 @app.cell
 def _(mo):
     mo.md(r"""
-    **Retrieval, exactly.** Brute force is a distance, a sort, and a cut, $O(ND)$ per query. FAISS's
-    `IndexFlatL2` does the same exact search, in float32: it computes
+    **Retrieval, exactly.** Computing distances costs $O(ND)$ per query. A full sort adds
+    $O(N\log N)$. FAISS's `knn` searches all rows in float32. For batches it can compute
     $\lVert\mathbf{q}\rVert^2-2\mathbf{q}^\top\mathbf{x}+\lVert\mathbf{x}\rVert^2$, which is
     exact only to a few float32 epsilons ($\approx10^{-7}$) times the squared norms. Two neighbors
     closer than that are a **tie**, and either order is right. So the check is: for every building
@@ -980,17 +1072,43 @@ def _(mo):
 
 
 @app.cell
-def _(attempt_rows, np, pf, shape, te0, tr0):
-    import faiss as _faiss
+def _(hourly_profiles, np):
+    import faiss
 
+    def nearest_profiles(
+        queries: np.ndarray, database: np.ndarray, k: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Find exact squared L2 neighbors with FAISS's float32 arithmetic.
+
+        Convert only at the search boundary. FAISS can pad missing neighbors
+        with -1, which would silently select the last building in NumPy.
+        """
+        q = hourly_profiles(queries)
+        db = hourly_profiles(database)
+        if not 1 <= k <= len(db):
+            raise ValueError("neighbor count must be between one and the database size")
+        with np.errstate(over="raise"):
+            dist, rows = faiss.knn(
+                np.ascontiguousarray(q, dtype=np.float32),
+                np.ascontiguousarray(db, dtype=np.float32),
+                k,
+                metric=faiss.METRIC_L2,
+            )
+        if np.any((rows < 0) | (rows >= len(db))) or not np.isfinite(dist).all():
+            raise ValueError("FAISS did not find finite distances for all neighbors")
+        return dist, rows
+
+    return (nearest_profiles,)
+
+
+@app.cell
+def _(attempt_rows, nearest_profiles, np, pf, shape, te0, tr0):
     _S = shape(pf.P16)
     _sq = (_S**2).sum(axis=1)
     _d2 = _sq[te0][:, None] - 2 * _S[te0] @ _S[tr0].T + _sq[tr0][None, :]  # float64
     assert _d2.shape == (len(te0), len(tr0))
     _nn_np = np.argsort(_d2, axis=1, kind="stable")[:, :5]
-    _index = _faiss.IndexFlatL2(24)
-    _index.add(np.ascontiguousarray(_S[tr0].astype(np.float32)))
-    _D_fa, _nn_fa = _index.search(np.ascontiguousarray(_S[te0].astype(np.float32)), 5)
+    _D_fa, _nn_fa = nearest_profiles(_S[te0], _S[tr0], 5)
     # Exact (float64) distances of each method's neighbors, and FAISS's float32 rounding bound.
     _d_np = np.take_along_axis(_d2, _nn_np, axis=1)
     _d_fa = np.take_along_axis(_d2, _nn_fa, axis=1)
@@ -1265,17 +1383,14 @@ def _(mo):
 
 
 @app.cell
-def _(PALETTE, SEED, dates, kwh, names, np, pd, pf, plt, te0, tr0):
-    import faiss as _faiss
-
+def _(PALETTE, SEED, dates, kwh, names, nearest_profiles, np, pd, pf, plt, shape, te0, tr0):
     _rows = pd.Index(names).get_indexer(pf.name)
     assert (_rows >= 0).all(), "an eligible building is missing from the hourly file"
     _keep = np.asarray((dates.dayofweek < 5) & (dates.year == 2016))
     _days = kwh[_rows][:, _keep, :]
     _ok = ~np.isnan(_days).any(axis=2) & (np.nan_to_num(_days, nan=0.0).min(axis=2) > 0)
     _b, _d = np.nonzero(_ok)
-    _X = _days[_b, _d].astype(np.float32)
-    _X /= _X.mean(axis=1, keepdims=True)
+    _X = shape(_days[_b, _d])
     _q = np.random.default_rng(SEED).choice(
         np.flatnonzero(np.isin(_b, te0)), size=2000, replace=False
     )
@@ -1285,9 +1400,7 @@ def _(PALETTE, SEED, dates, kwh, names, np, pd, pf, plt, te0, tr0):
     }
     _res = {}
     for _name, _db in _dbs.items():
-        _index = _faiss.IndexFlatL2(24)
-        _index.add(np.ascontiguousarray(_X[_db]))
-        _, _nn = _index.search(np.ascontiguousarray(_X[_q]), 1)
+        _, _nn = nearest_profiles(_X[_q], _X[_db], 1)
         _nb, _qb = _b[_db][_nn[:, 0]], _b[_q]
         _res[_name] = {
             "same building": round(100 * float((_nb == _qb).mean()), 1),
@@ -1457,6 +1570,8 @@ def _(
     _ex16 = _b16[:, NIGHT] - office_ref * _b16[:, DAY]
     _ex17_raw = _b17[:, NIGHT] - office_ref * _b17[:, DAY]
     _ex17 = np.clip(_ex17_raw, 0, None)
+    if not np.any(_ex17 > 0):
+        raise ValueError("visit shares require positive total excess")
     _scores = {
         "size × shape": _ex16,
         "shape only": night_day(pf.P16[_o]),
@@ -1468,7 +1583,10 @@ def _(
     }
     _at10 = {_n: round(100 * float(_c[10])) for _n, _c in _curves.items()}
     _at5 = {_n: round(100 * float(_c[5])) for _n, _c in _curves.items()}
-    _top16, _top17 = set(np.argsort(-_ex16)[:10]), set(np.argsort(-_ex17_raw)[:10])
+    _top16, _top17 = (
+        set(np.argsort(-_ex16, kind="stable")[:10]),
+        set(np.argsort(-_ex17_raw, kind="stable")[:10]),
+    )
     _q_ex = float(blocks(pf.P16[[_q]])[0, NIGHT] - office_ref * blocks(pf.P16[[_q]])[0, DAY])
     _moved = sorted(
         zip(np.round(_ex16), np.round(_ex17_raw), strict=True), key=lambda _t: -abs(_t[1] - _t[0])
@@ -1489,6 +1607,8 @@ def _(
     # Resample the offices with replacement 1,000 times; rank each draw by each score (paired).
     _idx = np.random.default_rng((SEED, 4)).integers(0, len(_o), size=(1000, len(_o)))
     _e17 = _ex17[_idx]
+    if np.any(_e17.sum(axis=1) <= 0):
+        raise ValueError("a bootstrap draw has no 2017 excess")
     _found = {
         _n: np.take_along_axis(
             _e17, np.argsort(-_s[_idx], axis=1, kind="stable")[:, :10], axis=1
@@ -1635,17 +1755,13 @@ def _(mo):
 
 
 @app.cell
-def _(np, pf, shape):
-    import faiss as _faiss
-
+def _(nearest_profiles, np, pf, shape):
     _out = {}
     for _name, (_a, _b) in {
         "shape": (shape(pf.P17), shape(pf.P16)),
         "raw kW": (pf.P17, pf.P16),
     }.items():
-        _index = _faiss.IndexFlatL2(24)
-        _index.add(np.ascontiguousarray(_b.astype(np.float32)))
-        _, _nn = _index.search(np.ascontiguousarray(_a.astype(np.float32)), 5)
+        _, _nn = nearest_profiles(_a, _b, 5)
         _own = np.arange(len(_a))[:, None]
         _out[_name] = {
             "top 1 (%)": round(100 * float((_nn[:, 0] == _own[:, 0]).mean())),
