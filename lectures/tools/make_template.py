@@ -448,7 +448,7 @@ def build(out: Path) -> None:
 
 def main() -> None:
     """Parse arguments and build the template."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True, help="output .pptx path")
     build(parser.parse_args().out)
 

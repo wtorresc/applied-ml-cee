@@ -19,6 +19,7 @@ import numpy as np
 from cycler import cycler
 from matplotlib import font_manager
 from matplotlib.colors import LightSource, Normalize
+from matplotlib.figure import Figure
 from matplotlib.patheffects import withStroke
 from mpl_toolkits.mplot3d import Axes3D, axis3d
 from PIL import Image
@@ -174,7 +175,7 @@ def surface3d(
     )  # fmt: skip
 
 
-def save(fig: plt.Figure, out_dir: Path, name: str) -> Path:
+def save(fig: Figure, out_dir: Path, name: str) -> Path:
     """Save ``fig`` as ``<out_dir>/<name>.png`` (``DPI``) and close it.
 
     Args:

@@ -49,6 +49,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.axes import Axes
 from matplotlib.colors import LogNorm
 from scipy.linalg import solve_banded
 from scipy.optimize import brentq, least_squares
@@ -693,7 +694,7 @@ def attempt_figure(r: dict[str, np.ndarray], out_dir: Path) -> None:
     aml_style.save(fig, out_dir, "attempt")
 
 
-def plane_axes(ax: plt.Axes) -> None:
+def plane_axes(ax: Axes) -> None:
     """Time across, depth down."""
     ax.set(xlim=(0, T_MAX), ylim=(H, 0), xlabel="years", ylabel="depth, m")
 

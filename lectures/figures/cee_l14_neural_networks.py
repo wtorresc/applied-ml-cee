@@ -40,6 +40,7 @@ from typing import Final
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.patches import Rectangle
 from scipy.stats import norm, qmc
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
@@ -2636,9 +2637,7 @@ def kinks_start_figure(data: Data, out_dir: Path) -> dict[str, int]:
             )
         n_in = kinks_in_box(net)
         out[slug] = n_in
-        ax.add_patch(
-            plt.Rectangle((LO, LO), HI - LO, HI - LO, fill=False, ec=aml_style.INK, lw=2.4)
-        )
+        ax.add_patch(Rectangle((LO, LO), HI - LO, HI - LO, fill=False, ec=aml_style.INK, lw=2.4))
         ax.set(
             xlim=(-5, 95),
             ylim=(-5, 95),

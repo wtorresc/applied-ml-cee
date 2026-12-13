@@ -43,6 +43,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812 - the PyTorch convention
+from matplotlib.axes import Axes
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import FancyArrowPatch, Rectangle
 from PIL import Image
@@ -452,7 +453,7 @@ def train_unet(
 # The question and the attempt
 
 
-def overlay(ax: plt.Axes, img: np.ndarray, b: np.ndarray | None, y: np.ndarray) -> None:
+def overlay(ax: Axes, img: np.ndarray, b: np.ndarray | None, y: np.ndarray) -> None:
     """A range image with true positives (green), false positives (orange), misses (blue).
 
     Args:
@@ -865,7 +866,7 @@ def transpose_build(out_dir: Path) -> dict[str, object]:
     return {"x": BUILD_X.tolist(), "k": (BUILD_K * 4).tolist(), "out": full.tolist()}
 
 
-def _grid(ax: plt.Axes, a: np.ndarray, title: str, hi: tuple[int, int, int] | None) -> None:
+def _grid(ax: Axes, a: np.ndarray, title: str, hi: tuple[int, int, int] | None) -> None:
     """Draw a small array as numbered cells; ``hi`` (row, col, size) outlines a square."""
     ax.imshow(a, cmap="Blues", vmin=0, vmax=max(float(np.abs(a).max()), 1e-9) * 1.6)
     for (r, c), v in np.ndenumerate(a):

@@ -52,6 +52,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.axes import Axes
 from matplotlib.patches import Polygon
 from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation
@@ -610,9 +611,7 @@ def coarse_start(scan: np.ndarray, bim: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------- figures
 
 
-def _scatter3(
-    ax: plt.Axes, p: np.ndarray, color: object, s: float = 1.0, alpha: float = 0.6
-) -> None:
+def _scatter3(ax: Axes, p: np.ndarray, color: object, s: float = 1.0, alpha: float = 0.6) -> None:
     ax.scatter(p[:, 0], p[:, 1], p[:, 2], c=color, s=s, alpha=alpha, linewidths=0, depthshade=False)
 
 

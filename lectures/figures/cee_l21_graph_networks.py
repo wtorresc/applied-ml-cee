@@ -44,6 +44,7 @@ import numpy as np
 import pandas as pd
 import torch
 import wntr
+from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
 from torch import nn
 
@@ -785,7 +786,7 @@ def pick_closure(
 # ---------------------------------------------------------------- figures
 
 
-def _pipes(ax: plt.Axes, g: Graph, color: str = "#c9c9c9", lw: float = 0.6) -> None:
+def _pipes(ax: Axes, g: Graph, color: str = "#c9c9c9", lw: float = 0.6) -> None:
     """Every link as a grey segment."""
     seg = [(g.xy[a], g.xy[b]) for a, b in zip(g.src[::2], g.dst[::2], strict=True)]
     ax.add_collection(LineCollection(seg, colors=color, linewidths=lw, zorder=1))

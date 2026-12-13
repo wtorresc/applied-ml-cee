@@ -35,7 +35,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
-from matplotlib.patches import Rectangle
+from matplotlib.axes import Axes
+from matplotlib.patches import Circle, Rectangle
 from PIL import Image
 from scipy.ndimage import correlate
 from sklearn.linear_model import LogisticRegression
@@ -107,7 +108,7 @@ SMALL_START: tuple[int, ...] = (16, 33, 66)
 # Data (the loaders are in sdnet.py)
 
 
-def outline_tiles(ax: plt.Axes, tiles: pd.DataFrame, px: int, **style: object) -> None:
+def outline_tiles(ax: Axes, tiles: pd.DataFrame, px: int, **style: object) -> None:
     """Draw a square around each tile in ``tiles`` on a mosaic of ``px``-pixel tiles.
 
     Args:
@@ -252,7 +253,7 @@ def filter_build(out_dir: Path) -> dict[str, object]:
     }
 
 
-def _arithmetic(ax: plt.Axes, patch: np.ndarray, value: float) -> None:
+def _arithmetic(ax: Axes, patch: np.ndarray, value: float) -> None:
     """Draw the 3 x 3 pixel values, the filter's weights, and their weighted sum.
 
     Args:
@@ -776,7 +777,7 @@ def residual_figure(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
             "res32": round(float(curves[True][0]))}  # fmt: skip
 
 
-def _blocks_schematic(ax: plt.Axes) -> None:
+def _blocks_schematic(ax: Axes) -> None:
     """A plain block, x -> F -> ReLU -> y, and a residual block, x -> F -> (+ x) -> ReLU -> y.
 
     Args:
@@ -795,7 +796,7 @@ def _blocks_schematic(ax: plt.Axes) -> None:
         ax.text(3.9, y0, "conv, BN, ReLU,\nconv, BN", ha="center", va="center", fontsize=9)
         out_x = 5.9
         if res:
-            ax.add_patch(plt.Circle((7.0, y0), 0.42, fc="white", ec=aml_style.INK, lw=1.4))
+            ax.add_patch(Circle((7.0, y0), 0.42, fc="white", ec=aml_style.INK, lw=1.4))
             ax.text(7.0, y0 - 0.04, "+", ha="center", va="center", fontsize=15)
             ax.annotate("", (6.58, y0), (5.9, y0), arrowprops=arrow)
             top = y0 + 1.35

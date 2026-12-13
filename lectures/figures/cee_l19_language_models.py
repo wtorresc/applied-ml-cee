@@ -70,6 +70,7 @@ import numpy as np
 import pandas as pd
 import torch
 from matplotlib.colors import ListedColormap
+from matplotlib.patches import Rectangle
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, confusion_matrix
@@ -1462,7 +1463,7 @@ def scorecard_figure(t: dict[str, dict[str, int]], out_dir: Path) -> None:
         for side in ("top", "right", "bottom"):
             ax.spines[side].set_visible(False)
     handles = [
-        plt.Rectangle((0, 0), 1, 1, color=colors[k], hatch=hatch[k], ec="white")
+        Rectangle((0, 0), 1, 1, color=colors[k], hatch=hatch[k], ec="white")
         for k in ("correct", "number only", "declined", "wrong")
     ]
     fig.legend(

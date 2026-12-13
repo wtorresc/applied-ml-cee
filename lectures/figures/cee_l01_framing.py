@@ -28,6 +28,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
+from matplotlib.axes import Axes
 from scipy import integrate, stats
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, cross_val_predict
 from sklearn.neighbors import KNeighborsRegressor
@@ -1044,7 +1045,7 @@ def margin_figure(
     }
 
 
-def _subtitle(ax: plt.Axes, title: str, line: str) -> None:
+def _subtitle(ax: Axes, title: str, line: str) -> None:
     """A bold panel title with a muted line under it.
 
     Args:

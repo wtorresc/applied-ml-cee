@@ -30,6 +30,7 @@ from typing import Final
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.axes import Axes
 from matplotlib.patches import Ellipse
 from scipy.special import logsumexp
 from scipy.stats import gaussian_kde, norm
@@ -1112,7 +1113,7 @@ def day_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     }
 
 
-def _ellipse(ax: plt.Axes, mean: np.ndarray, cov: np.ndarray, color: str, ls: str = "-") -> None:
+def _ellipse(ax: Axes, mean: np.ndarray, cov: np.ndarray, color: str, ls: str = "-") -> None:
     """Draw the 2-standard-deviation ellipse of a 2D Gaussian.
 
     Args:

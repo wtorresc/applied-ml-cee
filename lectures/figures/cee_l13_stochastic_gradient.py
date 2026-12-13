@@ -33,6 +33,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
+from matplotlib.axes import Axes
+from matplotlib.patches import Rectangle
 from scipy.special import expit
 from sklearn.linear_model import LogisticRegression
 from threadpoolctl import threadpool_limits
@@ -1463,9 +1465,7 @@ def two_weight_pairs(t: pd.DataFrame, train: np.ndarray) -> dict[str, Pair]:
     }
 
 
-def _contour(
-    ax: plt.Axes, pair: Pair, box: tuple[float, float, float, float], n: int = 121
-) -> None:
+def _contour(ax: Axes, pair: Pair, box: tuple[float, float, float, float], n: int = 121) -> None:
     """Filled loss contours over ``box`` = (w0_lo, w0_hi, w1_lo, w1_hi).
 
     Args:
@@ -1523,7 +1523,7 @@ def batches_figure(pair: Pair, w_star: np.ndarray, out_dir: Path) -> dict[str, o
             "spread_deg": float(np.ptp(ang)),
             "mean_err": float(np.linalg.norm(steps.mean(0) - full)),
         }
-    axes[0].add_patch(plt.Rectangle((zoom[0], zoom[2]), 0.6, 0.6, fill=False, lw=1.4,
+    axes[0].add_patch(Rectangle((zoom[0], zoom[2]), 0.6, 0.6, fill=False, lw=1.4,
                                     ec=aml_style.INK))  # fmt: skip
     axes[0].set_title(f"far off: {ARROWS} batches agree", loc="left", fontsize=13)
     axes[1].set_title("near the bottom: they scatter", loc="left", fontsize=13)
@@ -1533,7 +1533,7 @@ def batches_figure(pair: Pair, w_star: np.ndarray, out_dir: Path) -> dict[str, o
 
 
 def _surface_with_paths(
-    ax: plt.Axes,
+    ax: Axes,
     pair: Pair,
     box: tuple[float, float, float, float],
     paths: list[tuple],

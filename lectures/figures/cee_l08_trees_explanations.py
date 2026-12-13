@@ -32,6 +32,7 @@ from typing import Final
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle
 from scipy.stats import t as student_t
 from sklearn.base import clone
@@ -1232,7 +1233,7 @@ def partition_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
 
     walk(0, [[float(lo[0]), float(hi[0])], [float(lo[1]), float(hi[1])]])
     vals = np.array([v for _, v in boxes])
-    cmap, norm = plt.get_cmap("cividis"), plt.Normalize(vals.min(), vals.max())
+    cmap, norm = plt.get_cmap("cividis"), Normalize(vals.min(), vals.max())
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     for (bx, by), v in boxes:
         ax.add_patch(Rectangle((bx[0], by[0]), bx[1] - bx[0], by[1] - by[0], color=cmap(norm(v)),
