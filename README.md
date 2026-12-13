@@ -86,8 +86,8 @@ source.
 ## Quick start
 
 ```bash
-# Install the pinned environment (one time, a few minutes)
-pixi install -e aml-env
+# Install the pinned Linux environment
+pixi install --locked -e aml-env
 
 # Fetch the data for a lecture
 bash scripts/fetch_concrete.sh
@@ -99,8 +99,32 @@ pixi run -e aml-env marimo edit notebooks/cee_l02_nearest_neighbors.py
 pixi run -e aml-env python notebooks/cee_l02_nearest_neighbors.py
 ```
 
-The Jupyter exports in `ipynb/` open in any Jupyter environment. The environment file targets Linux
-with an NVIDIA GPU. The notebooks choose the device at run time and also run on a CPU.
+The Jupyter exports in `ipynb/` can be read without installing the course environment.
+Execution needs the packages and the data used by each notebook. The lock file targets
+Linux x86-64 with CUDA 12. On a Linux machine without an NVIDIA driver, Pixi can reject
+the platform before it runs Python. For CPU exercises such as Lecture 2, use a dedicated
+shell with the following settings.
+
+```bash
+export CONDA_OVERRIDE_CUDA=12
+pixi install --locked -e aml-env
+pixi run -e aml-env test
+```
+
+This changes the platform check for the session. The environment still installs the CUDA
+libraries and PyTorch still checks for hardware at run time. Allow space for the full
+environment. GPU measurements require a GPU. Close that shell or run
+`unset CONDA_OVERRIDE_CUDA` when you finish.
+
+If you only need the CPU exercises and cannot install the SUMO simulator for Lecture 26,
+use [Pixi's selective install](https://pixi.prefix.dev/latest/reference/cli/pixi/install/)
+and keep `--as-is` on subsequent runs in this partial environment.
+
+```bash
+export CONDA_OVERRIDE_CUDA=12
+pixi install --locked -e aml-env --skip-with-deps eclipse-sumo --skip-with-deps libsumo
+pixi run --as-is -e aml-env test
+```
 
 ## Checking a change
 
