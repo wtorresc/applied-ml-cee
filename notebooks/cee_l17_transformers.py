@@ -146,7 +146,7 @@ def _():
     hf_logging.disable_progress_bar()  # head the masked-word model does not use; no report
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     GPU = DEVICE.type == "cuda"
-    WORKERS = min(12, os.cpu_count() or 1)  # processes that decode tiles for the network
+    WORKERS = min(12, os.cpu_count() or 1) if GPU else 0
 
     # The setting, independent of the device: "reduced" (default) or "slides" (the header cell)
     SETTING = os.environ.get("L17_SETTING", "reduced").strip().lower()
@@ -472,7 +472,7 @@ def _(
     def vit():
         """torchvision's ViT-B/16, ImageNet weights, classifier removed: the class token, 768."""
         model = vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1)
-        model.heads = nn.Identity()
+        model.set_submodule("heads", nn.Identity(), strict=True)
         return model.eval()
 
     def photo_split(df, rng):
@@ -748,20 +748,20 @@ def _(TRAIN_YEARS, osha, training):
 
 
 @app.cell
-def _(SEED, TRAIN_YEARS, jaccard, mo, osha_df):
+def _(SEED, TRAIN_YEARS, jaccard, mo, np, osha_df):
     _t = osha_df[(osha_df["year"] > TRAIN_YEARS[1]) & osha_df["naics"].str.startswith("23")].copy()
     _t["n"] = _t["lower"].str.count(r"[a-z]+")
     _t = _t[_t["n"].between(20, 40)]
     _fall = _t["event"].str.startswith("43")  # OIICS 43xx: a fall to a lower level
     _a = _t[_fall & _t["lower"].str.contains("ladder")].sample(1, random_state=SEED).iloc[0]
     _b_pool = _t[_fall & _t["lower"].str.contains("scaffold") & ~_t["lower"].str.contains("ladder")]
-    _b = _b_pool.loc[_b_pool["lower"].map(lambda x: jaccard(x, _a["lower"])).idxmin()]
+    _b = _b_pool.iloc[np.argmin([jaccard(t, _a["lower"]) for t in _b_pool["lower"]])]
     _c_pool = _t[
         ~_t["event"].str.startswith("4")
         & _t["lower"].str.contains("ladder")
         & ~_t["lower"].str.contains(r"\bfell\b|\bfall")
     ]
-    _c = _c_pool.loc[_c_pool["lower"].map(lambda x: jaccard(x, _a["lower"])).idxmax()]
+    _c = _c_pool.iloc[np.argmax([jaccard(t, _a["lower"]) for t in _c_pool["lower"]])]
     reports = {"A": _a["text"], "B": _b["text"], "C": _c["text"]}
     report_events = {"A": _a["event"], "B": _b["event"], "C": _c["event"]}
     _slide = {
@@ -1773,6 +1773,23 @@ def _(
     torch,
     training,
 ):
+    def _mask_positions(ids, mask_id):
+        """Locate exactly one mask in each report, even after truncation."""
+        if (
+            not isinstance(ids, torch.Tensor)
+            or ids.ndim != 2
+            or ids.dtype not in (torch.int32, torch.int64)
+            or not isinstance(mask_id, int)
+            or isinstance(mask_id, bool)
+            or mask_id < 0
+        ):
+            raise ValueError("expected token IDs and a mask token")
+        positions = (ids == mask_id).nonzero()
+        rows = torch.arange(len(ids), device=ids.device)
+        if not torch.equal(positions[:, 0], rows):
+            raise ValueError("each tokenized report must contain exactly one [MASK]")
+        return positions
+
     _seen = training(osha_df).str.extract(FELL)[1].dropna().value_counts()
     _test = osha_df.loc[osha_df["year"] > TRAIN_YEARS[1], "lower"]
     _mlm = AutoModelForMaskedLM.from_pretrained(BERT, revision=BERT_REVISION).eval().to(DEVICE)
@@ -1788,9 +1805,8 @@ def _(
             _batch = _rows[_i : _i + 64]
             _enc = bert_tok([_r[0] for _r in _batch], return_tensors="pt", padding=True,
                             truncation=True, max_length=256).to(DEVICE)  # fmt: skip
-            _logits = _mlm(**_enc).logits  # (batch, tokens, 30,522)
-            _pos = (_enc["input_ids"] == bert_tok.mask_token_id).nonzero()  # one [MASK] each
-            assert len(_pos) == len(_batch)
+            _pos = _mask_positions(_enc["input_ids"], bert_tok.mask_token_id)
+            _logits = _mlm(**_enc).logits
             for (_b, _j), (_, _answer) in zip(_pos.tolist(), _batch, strict=True):
                 _best = bert_tok.convert_ids_to_tokens(_logits[_b, _j].topk(5).indices.tolist())
                 _guesses[_best[0]] = _guesses.get(_best[0], 0) + 1
@@ -1801,7 +1817,7 @@ def _(
         _enc = bert_tok(
             BARE.lower().replace("[mask]", bert_tok.mask_token), return_tensors="pt"
         ).to(DEVICE)
-        _j = int((_enc["input_ids"][0] == bert_tok.mask_token_id).nonzero()[0, 0])
+        _j = int(_mask_positions(_enc["input_ids"], bert_tok.mask_token_id)[0, 1])
         _bare = bert_tok.convert_ids_to_tokens(_mlm(**_enc).logits[0, _j].topk(50).indices.tolist())
     del _mlm
     _answers = pd.Series([_r[1] for _r in _rows])
@@ -1928,10 +1944,27 @@ def _(
 ):
     def shuffle_blocks(x, perm, block=BLOCK):
         """An image (3, s, s) cut into ``block``-pixel squares, put back in the order ``perm``."""
+        if x.ndim != 3 or x.shape[1] != x.shape[2]:
+            raise ValueError("expected a square image with channels first")
         c, s, _ = x.shape
+        if (
+            isinstance(block, bool)
+            or not isinstance(block, int)
+            or block < 1
+            or s == 0
+            or s % block
+        ):
+            raise ValueError("block size must divide the image side")
         g = s // block
+        if (
+            perm.shape != (g * g,)
+            or not np.issubdtype(perm.dtype, np.integer)
+            or not np.array_equal(np.sort(perm), np.arange(g * g))
+        ):
+            raise ValueError("expected a permutation of all image blocks")
         p = x.unfold(1, block, block).unfold(2, block, block)  # (3, g, g, block, block)
-        p = p.reshape(c, g * g, block, block)[:, torch.as_tensor(perm)]
+        order = torch.tensor(perm.tolist(), dtype=torch.long, device=x.device)
+        p = p.reshape(c, g * g, block, block)[:, order]
         p = p.reshape(c, g, g, block, block).permute(0, 1, 3, 2, 4)  # rows of pixels again
         return p.reshape(c, s, s)
 
@@ -1955,7 +1988,9 @@ def _(
             Shuffled(paths, perm), batch_size=256, num_workers=WORKERS, shuffle=False
         )
         with torch.inference_mode():
-            out = [model(_x.to(DEVICE)).float().cpu().numpy() for _x in loader]
+            out = [model(_x.to(DEVICE)).cpu().numpy() for _x in loader]
+        if not out or any(batch.dtype != np.float32 for batch in out):
+            raise ValueError("expected nonempty float32 feature batches")
         return np.concatenate(out)
 
     # The identity permutation reassembles a tile exactly; otherwise block k of the output is
@@ -2006,6 +2041,12 @@ def _(
         _model = _make()
         _t0 = time.perf_counter()
         _plain = embed(_model, _paths, None)
+        _expected = _cached[_rows]
+        if _plain.shape != _expected.shape or _plain.dtype != _expected.dtype:
+            raise ValueError(f"{_name} feature shape or dtype differs from the cache")
+        _gap = float(np.abs(_plain - _expected).max())
+        if not np.isfinite(_gap) or _gap > 1e-3:
+            raise ValueError(f"{_name} features do not reproduce the cache")
         _shuffled = [embed(_model, _paths, _p) for _p in _perms]
         _seconds = time.perf_counter() - _t0
         _base = screen(_plain, _y, _part, _sub).numbers["all"]
@@ -2014,7 +2055,7 @@ def _(
             "plain": _base,
             "shuffled": _runs,
             "ap_drop": [_base["ap"] - _r["ap"] for _r in _runs],
-            "cache_gap": float(np.abs(_plain - _cached[_rows]).max()),
+            "cache_gap": _gap,
             "ms_per_tile": 1e3 * _seconds / ((1 + len(_perms)) * len(_paths)),
         }
         del _model
@@ -2025,7 +2066,6 @@ def _(
             f"{100 * _base['review']:.1f}% -> {[round(100 * _r['review'], 1) for _r in _runs]}%"
         )
     # Fresh embeddings against the caches, on any device (TF32 off): float32 round-off
-    assert all(shuffle[_n]["cache_gap"] < 1e-3 for _n in ("resnet18", "vit_b_16"))
     if SLIDES:
         # Every permutation costs both networks average precision and adds tiles to review (the
         # reduced sample's 877 tiles are too few to test that: its numbers are printed only)

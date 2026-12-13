@@ -38,3 +38,37 @@ class LanguageTest(unittest.TestCase):
         """An empty prompt has no final token and must fail before any model call."""
         with self.assertRaisesRegex(ValueError, "nonempty"):
             language.prefill(mock.Mock(), torch.empty((1, 0), dtype=torch.long))
+
+
+class TransformerInputTest(unittest.TestCase):
+    """Protect the one-to-one matches in the image and text experiments."""
+
+    def test_mask_per_report(self) -> None:
+        """Two masks in one report cannot stand in for another report's missing mask."""
+        ids = torch.tensor([[2, 3, 3], [2, 1, 0]])
+        with self.assertRaisesRegex(ValueError, "each tokenized report"):
+            attention.mask_positions(ids, 3)
+        ids = torch.tensor([[2, 3, 0], [3, 1, 0]])
+        self.assertEqual(attention.mask_positions(ids, 3).tolist(), [[0, 1], [1, 0]])
+        with self.assertRaisesRegex(ValueError, "token IDs"):
+            attention.mask_positions(ids.float(), 3)
+
+    def test_invalid_blocks(self) -> None:
+        """Repeated or negative indices silently reuse the same block in torch."""
+        image = torch.arange(48).reshape(3, 4, 4)
+        for perm in ([0, 1, 1, 3], [0, 1, 2, -1], [0.0, 1, 2, 3], [[0, 1], [2, 3]]):
+            with self.subTest(perm=perm), self.assertRaisesRegex(ValueError, "permutation"):
+                attention.shuffle_blocks(image, np.array(perm), 2)
+        with self.assertRaisesRegex(ValueError, "divide"):
+            attention.shuffle_blocks(image, np.array([0]), 3)
+
+    def test_shuffle_round_trip(self) -> None:
+        """Moving whole blocks and undoing the permutation restores every channel."""
+        x = torch.arange(48).reshape(3, 4, 4)
+        perm = np.array([3, 2, 0, 1], dtype=np.uint8)
+        y = attention.shuffle_blocks(x, perm, 2)
+        self.assertTrue(torch.equal(y[:, :2, :2], x[:, 2:, 2:]))
+        self.assertTrue(torch.equal(x, attention.shuffle_blocks(y, np.argsort(perm), 2)))
+        reverse = np.arange(4)[::-1]
+        y = attention.shuffle_blocks(x, reverse, 2)
+        self.assertTrue(torch.equal(x, attention.shuffle_blocks(y, reverse, 2)))

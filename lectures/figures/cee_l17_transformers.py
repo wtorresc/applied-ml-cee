@@ -31,6 +31,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -43,6 +44,7 @@ from torch import nn
 from torch.nn import functional as F  # noqa: N812 (PyTorch's convention)
 from torch.utils.data import DataLoader, Dataset
 from torchvision.models import vit_b_16
+from torchvision.models.vision_transformer import EncoderBlock, VisionTransformer
 from transformers import (
     AutoModelForMaskedLM,
     AutoTokenizer,
@@ -123,7 +125,7 @@ def choose_tau(z: np.ndarray, y: np.ndarray, groups: np.ndarray) -> float:
             _, pred = attend(z[b], z[a], y[a], tau)
             sq.append((pred - y[b]) ** 2)
         err[tau] = float(np.sqrt(np.mean(np.concatenate(sq))))
-    tau = min(err, key=err.get)
+    tau = min(err, key=err.__getitem__)
     if tau in (TAUS[0], TAUS[-1]):
         raise ValueError(f"temperature {tau} is at the edge of TAUS; widen the grid")
     return tau
@@ -230,10 +232,10 @@ def attention_build(out_dir: Path) -> dict[str, object]:
 # --------------------------------------------------------------------------------------------
 
 
-def vit() -> nn.Module:
+def vit() -> VisionTransformer:
     """The ViT-B/16 of torchvision, with ImageNet weights, classifier removed, in eval mode."""
     model = vit_b_16(weights=VIT_WEIGHTS)
-    model.heads = nn.Identity()
+    model.set_submodule("heads", nn.Identity(), strict=True)
     return model.eval()
 
 
@@ -246,7 +248,7 @@ def tile_tensor(path: str) -> torch.Tensor:
     return preprocess(read_tile(path))[None]
 
 
-def tokens(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def tokens(model: VisionTransformer, x: torch.Tensor) -> torch.Tensor:
     """Patch tokens plus the class token plus position embeddings: (n, 197, 768)."""
     t = model._process_input(x)  # (n, 196, 768): one token per 16 x 16 patch
     cls = model.class_token.expand(t.shape[0], -1, -1)  # (n, 1, 768)
@@ -277,6 +279,10 @@ def self_attention(
 
 def block(x: torch.Tensor, blk: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     """One pre-norm transformer block: x + attention(norm x), then + MLP(norm)."""
+    if not isinstance(blk, EncoderBlock):
+        raise TypeError("expected a torchvision vision transformer block")
+    if not isinstance(blk.ln_1, nn.LayerNorm) or not isinstance(blk.ln_2, nn.LayerNorm):
+        raise TypeError("this derivation assumes layer normalization")
     a_out, a = self_attention(
         F.layer_norm(x, (x.shape[-1],), blk.ln_1.weight, blk.ln_1.bias, blk.ln_1.eps),
         blk.self_attention,
@@ -284,17 +290,23 @@ def block(x: torch.Tensor, blk: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     x = x + a_out
     y = F.layer_norm(x, (x.shape[-1],), blk.ln_2.weight, blk.ln_2.bias, blk.ln_2.eps)
     lin1, lin2 = blk.mlp[0], blk.mlp[3]
+    if not isinstance(lin1, nn.Linear) or not isinstance(lin2, nn.Linear):
+        raise TypeError("expected two linear projections in the transformer MLP")
+    if lin1.bias is None or lin2.bias is None:
+        raise ValueError("the MLP derivation requires bias terms")
     return x + F.gelu(y @ lin1.weight.T + lin1.bias) @ lin2.weight.T + lin2.bias, a
 
 
-def verify_block(path: str) -> dict[str, object]:
+def verify_block(path: str) -> dict[str, float]:
     """Our block against torchvision's first ViT block, in float64, on one real tile."""
     model = vit().double()
+    blk = model.encoder.layers[0]
+    if not isinstance(blk, EncoderBlock):
+        raise TypeError("expected a torchvision vision transformer block")
     with torch.no_grad():
         x0 = tokens(model, tile_tensor(path).double())
-        ours, _ = block(x0, model.encoder.layers[0])
-        ref = model.encoder.layers[0](x0)
-    blk = model.encoder.layers[0]
+        ours, _ = block(x0, blk)
+        ref = blk(x0)
     return {
         "max_abs": float((ours - ref).abs().max()),
         "tokens": int(x0.shape[1]),
@@ -339,13 +351,24 @@ def positions_figure(out_dir: Path) -> dict[str, float]:
 # --------------------------------------------------------------------------------------------
 
 
+class ScreenScores(TypedDict):
+    """Validation settings and held-out metrics by surface."""
+
+    C: float
+    val_ap: float
+    all: dict[str, float]
+    deck: dict[str, float]
+    wall: dict[str, float]
+    pavement: dict[str, float]
+
+
 @dataclass(frozen=True)
 class Screen:
     """One backbone's probe on Lecture 15's photo split."""
 
     p: np.ndarray  # probability of "cracked" for every tile
     t: float  # threshold that flags 90% of the validation photos' cracked tiles
-    numbers: dict[str, object]
+    numbers: ScreenScores
 
 
 def screen(feats: np.ndarray, y: np.ndarray, part: np.ndarray, df: pd.DataFrame) -> Screen:
@@ -354,10 +377,19 @@ def screen(feats: np.ndarray, y: np.ndarray, part: np.ndarray, df: pd.DataFrame)
     pr = fit_probe(feats, y, train, val)
     p = pr.score(feats)
     t = threshold_for(p[val], y[val])
-    out = {"C": pr.C, "val_ap": pr.val_ap, "all": scores(p[test], y[test], t)}
-    for s in ("deck", "wall", "pavement"):
-        m = test & (df["surface"] == s).to_numpy()
-        out[s] = scores(p[m], y[m], t)
+
+    def surface(name: str) -> dict[str, float]:
+        mask = test & (df["surface"] == name).to_numpy()
+        return scores(p[mask], y[mask], t)
+
+    out: ScreenScores = {
+        "C": pr.C,
+        "val_ap": pr.val_ap,
+        "all": scores(p[test], y[test], t),
+        "deck": surface("deck"),
+        "wall": surface("wall"),
+        "pavement": surface("pavement"),
+    }
     return Screen(p, t, out)
 
 
@@ -372,10 +404,21 @@ def shuffle_blocks(x: torch.Tensor, perm: np.ndarray, block: int = BLOCK) -> tor
     Returns:
         The shuffled image (3, s, s); the identity permutation returns ``x`` exactly.
     """
+    if x.ndim != 3 or x.shape[1] != x.shape[2]:
+        raise ValueError("expected a square image with channels first")
     c, s, _ = x.shape
+    if isinstance(block, bool) or not isinstance(block, int) or block < 1 or s == 0 or s % block:
+        raise ValueError("block size must divide the image side")
     g = s // block
+    if (
+        perm.shape != (g * g,)
+        or not np.issubdtype(perm.dtype, np.integer)
+        or not np.array_equal(np.sort(perm), np.arange(g * g))
+    ):
+        raise ValueError("expected a permutation of all image blocks")
     p = x.unfold(1, block, block).unfold(2, block, block)  # (3, g, g, block, block)
-    p = p.reshape(c, g * g, block, block)[:, torch.as_tensor(perm)]
+    order = torch.tensor(perm.tolist(), dtype=torch.long, device=x.device)
+    p = p.reshape(c, g * g, block, block)[:, order]
     p = p.reshape(c, g, g, block, block).permute(0, 1, 3, 2, 4)  # rows of pixels again
     return p.reshape(c, s, s)
 
@@ -401,15 +444,40 @@ def embed(model: nn.Module, paths: list[str], perm: np.ndarray | None) -> np.nda
     """Features of ``paths`` under ``model``, blocks in the order ``perm`` (None: as taken)."""
     dev = device()
     model = model.eval().to(dev)
-    loader = DataLoader(Shuffled(paths, perm), batch_size=256, num_workers=12, shuffle=False)
+    workers = 12 if dev.type == "cuda" else 0
+    loader = DataLoader(Shuffled(paths, perm), batch_size=256, num_workers=workers, shuffle=False)
     with torch.inference_mode():
-        out = [model(x.to(dev)).float().cpu().numpy() for x in loader]
+        out = [model(x.to(dev)).cpu().numpy() for x in loader]
+    if not out or any(batch.dtype != np.float32 for batch in out):
+        raise ValueError("expected nonempty float32 feature batches")
     return np.concatenate(out)
+
+
+class ShuffleRun(TypedDict):
+    """One backbone evaluated with the original tiles and the same block permutations."""
+
+    plain: dict[str, float]
+    shuffled: list[dict[str, float]]
+    ap_drop: list[float]
+    review_rise: list[float]
+    cache_max_abs: float
+    passes: int
+    ms_per_tile: float
+
+
+class ShuffleTest(TypedDict):
+    """Matched perturbations and their outcomes on both networks."""
+
+    block: int
+    blocks: int
+    fixed_points: list[int]
+    resnet18: ShuffleRun
+    vit_b_16: ShuffleRun
 
 
 def shuffle_test(
     df: pd.DataFrame, part: np.ndarray, rfeat: np.ndarray, vfeat: np.ndarray
-) -> dict[str, object]:
+) -> ShuffleTest:
     """Break it: shuffle every tile's 32-px blocks; the probes are refitted on shuffled tiles.
 
     The same ``SHUFFLES`` permutations (seeds (17, 0), (17, 1), ...) for both networks; each
@@ -423,33 +491,39 @@ def shuffle_test(
     y = df["cracked"].to_numpy()
     perms = [np.random.default_rng((SEED, i)).permutation(BLOCKS**2) for i in range(SHUFFLES)]
     paths = df["path"].tolist()
-    out: dict[str, object] = {
-        "block": BLOCK,
-        "blocks": BLOCKS**2,
-        "fixed_points": [int((p == np.arange(BLOCKS**2)).sum()) for p in perms],
-    }
-    for name, model, cached in (("resnet18", backbone(), rfeat), ("vit_b_16", vit(), vfeat)):
+
+    def evaluate(name: str, model: nn.Module, cached: np.ndarray) -> ShuffleRun:
         t0 = time.perf_counter()
         plain = embed(model, paths, None)
+        if plain.shape != cached.shape or plain.dtype != cached.dtype:
+            raise ValueError(f"{name}: feature shape or dtype differs from the cache")
+        gap = float(np.abs(plain - cached).max())
+        if not np.isfinite(gap) or gap > 1e-3:
+            raise ValueError(f"{name}: tiles as taken do not reproduce the cache")
         shuffled = [embed(model, paths, p) for p in perms]
         seconds = time.perf_counter() - t0
         base = screen(plain, y, part, df).numbers["all"]
         runs = [screen(f, y, part, df).numbers["all"] for f in shuffled]
-        out[name] = {
+        return {
             "plain": base,
             "shuffled": runs,
             "ap_drop": [base["ap"] - r["ap"] for r in runs],
             "review_rise": [r["review"] - base["review"] for r in runs],
-            "cache_max_abs": float(np.abs(plain - cached).max()),
+            "cache_max_abs": gap,
             "passes": (1 + len(perms)) * len(paths),  # tiles through the network, in all
             "ms_per_tile": 1e3 * seconds / ((1 + len(perms)) * len(paths)),
         }
-        if out[name]["cache_max_abs"] > 1e-3:
-            raise ValueError(f"{name}: tiles as taken differ from the cache by more than 1e-3")
-    return out
+
+    return {
+        "block": BLOCK,
+        "blocks": BLOCKS**2,
+        "fixed_points": [int((p == np.arange(BLOCKS**2)).sum()) for p in perms],
+        "resnet18": evaluate("resnet18", backbone(), rfeat),
+        "vit_b_16": evaluate("vit_b_16", vit(), vfeat),
+    }
 
 
-def rollout(model: nn.Module, path: str) -> np.ndarray:
+def rollout(model: VisionTransformer, path: str) -> np.ndarray:
     """Attention rollout (Abnar & Zuidema, 2020): what the class token draws on, 14 x 14.
 
     Each block's attention, averaged over heads, is mixed half and half with the identity (the
@@ -764,7 +838,45 @@ def neighbours(vocab: list[str], vec: np.ndarray, words: tuple[str, ...], k: int
     return out
 
 
-def masked_words(df: pd.DataFrame) -> dict[str, object]:
+class MaskedWords(TypedDict):
+    """Word counts and ranks for the held-out reports and the bare sentence."""
+
+    test_cases: int
+    single_wordpiece: int
+    bert_top1: float
+    bert_top5: float
+    baseline_word: str
+    baseline_top1: float
+    baseline_top5: float
+    answers_top: dict[str, int]
+    bert_guesses_top: dict[str, int]
+    answers_all: dict[str, int]
+    bert_guesses_all: dict[str, int]
+    bare_sentence: str
+    bare_top8: list[str]
+    bare_ladder_rank: int | None
+    plotted: NotRequired[dict[str, list[int]]]
+
+
+def mask_positions(ids: object, mask_id: object) -> torch.Tensor:
+    """Locate exactly one mask in each report, even after truncation."""
+    if (
+        not isinstance(ids, torch.Tensor)
+        or ids.ndim != 2
+        or ids.dtype not in (torch.int32, torch.int64)
+        or not isinstance(mask_id, int)
+        or isinstance(mask_id, bool)
+        or mask_id < 0
+    ):
+        raise ValueError("expected token IDs and a mask token")
+    positions = (ids == mask_id).nonzero()
+    rows = torch.arange(len(ids), device=ids.device)
+    if not torch.equal(positions[:, 0], rows):
+        raise ValueError("each tokenized report must contain exactly one [MASK]")
+    return positions
+
+
+def masked_words(df: pd.DataFrame) -> MaskedWords:
     """BERT fills the blank in "fell from a ___" in the test years' reports.
 
     Every report from 2023-2025 with "fell from/off a/an/the X" has X replaced by [MASK]; BERT
@@ -776,15 +888,28 @@ def masked_words(df: pd.DataFrame) -> dict[str, object]:
     tok = AutoTokenizer.from_pretrained(BERT, revision=BERT_REVISION)
     mlm = AutoModelForMaskedLM.from_pretrained(BERT, revision=BERT_REVISION).eval().to(device())
     rows = blanks(df.loc[df["year"] > TRAIN_YEARS[1], "lower"], tok.mask_token)
+    if seen.empty or not rows:
+        raise ValueError("masked-word scoring needs examples in training and test")
     first = bert_guesses(rows, tok, mlm)
     answers = pd.Series([r[1] for r in rows])
     top1 = sum(g[0] == a for g, (_, a) in zip(first, rows, strict=True))
     top5 = sum(a in g for g, (_, a) in zip(first, rows, strict=True))
-    guesses = pd.Series([g[0] for g in first]).value_counts()
+
+    def counts(words: pd.Series) -> dict[str, int]:
+        result = {}
+        for word, count in words.value_counts().items():
+            if not isinstance(word, str):
+                raise TypeError("masked-word labels must be strings")
+            result[word] = int(count)
+        return result
+
+    observed = counts(answers)
+    guesses = counts(pd.Series([g[0] for g in first]))
     base = seen.index[0]
     enc = tok(BARE.lower().replace("[mask]", tok.mask_token), return_tensors="pt").to(device())
     with torch.no_grad():
-        logits = mlm(**enc).logits[0, (enc["input_ids"][0] == tok.mask_token_id).nonzero()[0, 0]]
+        j = mask_positions(enc["input_ids"], tok.mask_token_id)[0, 1]
+        logits = mlm(**enc).logits[0, j]
     ranked = [tok.convert_ids_to_tokens(int(k)) for k in logits.topk(50).indices]
     return {
         "test_cases": len(rows),
@@ -794,11 +919,11 @@ def masked_words(df: pd.DataFrame) -> dict[str, object]:
         "baseline_word": base,
         "baseline_top1": float((answers == base).mean()),
         "baseline_top5": float(answers.isin(seen.index[:5]).mean()),
-        "answers_top": answers.value_counts().head(8).to_dict(),
-        "bert_guesses_top": guesses.head(8).to_dict(),
+        "answers_top": dict(itertools.islice(observed.items(), 8)),
+        "bert_guesses_top": dict(itertools.islice(guesses.items(), 8)),
         # Every answer and every first guess, counted: the figure draws these, not the top 8s
-        "answers_all": answers.value_counts().to_dict(),
-        "bert_guesses_all": guesses.to_dict(),
+        "answers_all": observed,
+        "bert_guesses_all": guesses,
         "bare_sentence": BARE,
         "bare_top8": ranked[:8],
         "bare_ladder_rank": ranked.index("ladder") + 1 if "ladder" in ranked else None,
@@ -847,9 +972,8 @@ def bert_guesses(
                 truncation=True,
                 max_length=256,
             ).to(mlm.device)
+            pos = mask_positions(enc["input_ids"], tok.mask_token_id)
             logits = mlm(**enc).logits
-            pos = (enc["input_ids"] == tok.mask_token_id).nonzero()
-            assert len(pos) == len(batch), "one [MASK] per report"
             out += [
                 [tok.convert_ids_to_tokens(int(k)) for k in logits[b, j].topk(5).indices]
                 for b, j in pos.tolist()
@@ -877,13 +1001,13 @@ def similarity_attempt(df: pd.DataFrame, vocab: list[str], vec: np.ndarray) -> d
     fall = t["event"].str.startswith("43")
     a = t[fall & t["lower"].str.contains("ladder")].sample(1, random_state=SEED).iloc[0]
     b_pool = t[fall & t["lower"].str.contains("scaffold") & ~t["lower"].str.contains("ladder")]
-    b = b_pool.loc[b_pool["lower"].map(lambda x: jaccard(x, a["lower"])).idxmin()]
+    b = b_pool.iloc[np.argmin([jaccard(t, a["lower"]) for t in b_pool["lower"]])]
     c_pool = t[
         ~t["event"].str.startswith("4")
         & t["lower"].str.contains("ladder")
         & ~t["lower"].str.contains(r"\bfell\b|\bfall")
     ]
-    c = c_pool.loc[c_pool["lower"].map(lambda x: jaccard(x, a["lower"])).idxmax()]
+    c = c_pool.iloc[np.argmax([jaccard(t, a["lower"]) for t in c_pool["lower"]])]
     texts = {"A": a["text"], "B": b["text"], "C": c["text"]}
     index = {w: i for i, w in enumerate(vocab)}
 
@@ -1029,7 +1153,7 @@ def try_it() -> dict[str, object]:
     }
 
 
-def masked_figure(mw: dict[str, object], out_dir: Path) -> None:
+def masked_figure(mw: MaskedWords, out_dir: Path) -> None:
     """What workers fell from, in the test years, against BERT's first guesses.
 
     The words are the eight commonest answers and the eight commonest guesses (the first ten
@@ -1110,8 +1234,9 @@ def text_numbers(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     numbers["try_it"] = try_it()
     numbers["attempt"] = similarity_attempt(df, vocab, vec)
     numbers["similarity_all"] = similarity_all(df, vocab, vec)
-    numbers["masked"] = masked_words(df)
-    masked_figure(numbers["masked"], out_dir)
+    masked = masked_words(df)
+    masked_figure(masked, out_dir)
+    numbers["masked"] = masked
     return numbers
 
 
@@ -1131,19 +1256,33 @@ def vision_numbers(out_dir: Path) -> dict[str, object]:
     res, vit_s = screen(rfeat, y, part, tiles), screen(vfeat, y, part, tiles)
     numbers: dict[str, object] = {"screen": {"resnet18": res.numbers, "vit_b_16": vit_s.numbers}}
     decide_figure(res, vit_s, out_dir)
-    numbers["verify"] = v = verify_block(VERIFY_TILE)
-    v["millions"] = {k: v[f"{k}_weights"] / 1e6 for k in ("block", "vit", "resnet")}  # slides
+    v = verify_block(VERIFY_TILE)
+    millions = {k: v[f"{k}_weights"] / 1e6 for k in ("block", "vit", "resnet")}
+    numbers["verify"] = {**v, "millions": millions}
     numbers["positions"] = positions_figure(out_dir)
     numbers["maps"] = attention_maps_figure(tiles, part, vit_s, out_dir)
-    numbers["shuffle"] = sh = shuffle_test(tiles, part, rfeat, vfeat)
+    sh = shuffle_test(tiles, part, rfeat, vfeat)
+    numbers["shuffle"] = sh
     decks = int((tiles["surface"] == "deck").sum())
-    nets = ("resnet18", "vit_b_16")
     numbers["timing"] = {
         "deck_tiles": decks,
         "deck_photos": int(tiles.loc[tiles["surface"] == "deck", "photo"].nunique()),
-        **{f"{m}_deck_seconds": decks * sh[m]["ms_per_tile"] / 1e3 for m in nets},
+        "resnet18_deck_seconds": decks * sh["resnet18"]["ms_per_tile"] / 1e3,
+        "vit_b_16_deck_seconds": decks * sh["vit_b_16"]["ms_per_tile"] / 1e3,
         "ratio": sh["vit_b_16"]["ms_per_tile"] / sh["resnet18"]["ms_per_tile"],
     }
+    write_tex_macros(
+        {
+            "Tokens": str(v["tokens"]),
+            "Dim": str(v["dim"]),
+            "Heads": str(v["heads"]),
+            "Blocks": str(v["blocks"]),
+            "BlockWeights": f"{v['block_weights'] / 1e6:.2f}",
+            "VitWeights": f"{v['vit_weights'] / 1e6:.1f}",
+        },
+        out_dir,
+        Path(__file__).name,
+    )
     return numbers
 
 
@@ -1165,19 +1304,6 @@ def main() -> None:
     numbers |= vision_numbers(out_dir)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("attention_3", "masked", "positions", "decide"))
-    v = numbers["verify"]
-    write_tex_macros(
-        {
-            "Tokens": str(v["tokens"]),
-            "Dim": str(v["dim"]),
-            "Heads": str(v["heads"]),
-            "Blocks": str(v["blocks"]),
-            "BlockWeights": f"{v['block_weights'] / 1e6:.2f}",
-            "VitWeights": f"{v['vit_weights'] / 1e6:.1f}",
-        },
-        out_dir,
-        Path(__file__).name,
-    )
     write_run_numbers(numbers, out_dir, t0)
     print(f"done in {time.perf_counter() - t0:.0f} s")
 
