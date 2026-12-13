@@ -1797,7 +1797,7 @@ def q_surface_figure(surfaces: dict, out_dir: Path) -> None:
     ax.set_xlabel("cost of two years poor", fontsize=11, labelpad=6)
     ax.set_ylabel("lowest rating", fontsize=11, labelpad=6)
     ax.set_zlabel("Q (replacements)", fontsize=11, labelpad=6)
-    ax.set_box_aspect(None, zoom=0.85)
+    aml_style.box3d(ax)
     ax.text2D(0.02, 0.92, "blue: do nothing", color=BLUE, transform=ax.transAxes, fontsize=11)
     ax.text2D(0.02, 0.85, "orange: replace", color=ORANGE, transform=ax.transAxes, fontsize=11)
     aml_style.save(fig, out_dir, "q_surfaces")

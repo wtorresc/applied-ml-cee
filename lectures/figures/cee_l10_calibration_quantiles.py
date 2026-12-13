@@ -892,7 +892,7 @@ def sheets_figure(df: pd.DataFrame, fit: SplitFit, out_dir: Path) -> dict[str, o
     ax.plot([], [], color=aml_style.PALETTE[0], lw=8, label="quantile regression: tilted")
     ax.legend(loc="center left", fontsize=10.5, bbox_to_anchor=(1.02, 0.5))  # beside the box
     aml_style.style3d(ax, elev=22, azim=-125)
-    ax.set_box_aspect(None, zoom=0.85)  # smaller box: the moved labels stay inside the crop
+    aml_style.box3d(ax)
     aml_style.save(fig, out_dir, "sheets")
     return {"qr_margin_range": [round(float(m_qr.min()), 1), round(float(m_qr.max()), 1)]}
 

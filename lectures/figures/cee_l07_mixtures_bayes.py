@@ -1155,7 +1155,7 @@ def hills_figure(d: pd.DataFrame, g: GaussianMixture, out_dir: Path) -> dict[str
     ax.set(xticks=[0, 20, 40], yticks=[0, 1000, 2000], zticks=[-8, -6, -4])
     ax.set_title("log density: two hills", loc="left", fontsize=13)
     aml_style.style3d(ax, elev=40, azim=-120)  # chosen from six: both hills in view
-    ax.set_box_aspect(None, zoom=0.85)  # smaller box: the moved labels stay inside the crop
+    aml_style.box3d(ax)
     ax2 = fig.add_subplot(1, 2, 2)
     for lab, color, size in ((0, aml_style.MUTED, 3), (1, aml_style.PALETTE[1], 5)):
         m = s["congested"].to_numpy() == lab

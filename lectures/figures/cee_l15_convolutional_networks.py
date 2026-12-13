@@ -312,7 +312,7 @@ def ridge_figure(out_dir: Path) -> dict[str, object]:
         out[name] = {"share_above_10": round(share, 3)}
         ax.set_title(f"{name.capitalize()}: {100 * share:.0f}% of pixels above {HAND_CUT:.0f}",
                      fontsize=13, pad=14)  # fmt: skip
-        ax.set_box_aspect((1, 1, 0.45), zoom=1.0)  # 1.15 cut the right box at the image edge
+        aml_style.box3d(ax, (1, 1, 0.45), zoom=1.0)  # 1.15 cut the right box at the image edge
     # One label for both panels, beside the left one's ticks: matplotlib put each panel's z label
     # on the far side of its box, where the left one ran into the right panel.
     fig.text(0.06, 0.62, "response", rotation=90, ha="center", va="center", fontsize=12)

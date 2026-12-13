@@ -823,7 +823,7 @@ def spectrogram3d_figure(
     ax.set_xlabel("seconds", fontsize=11, labelpad=4)
     ax.set_ylabel("Hz", fontsize=11, labelpad=4)
     ax.set_zlabel("dB", fontsize=11, labelpad=2)
-    ax.set_box_aspect((2.2, 1.4, 0.7), zoom=1.05)
+    aml_style.box3d(ax, (2.2, 1.4, 0.7), zoom=1.05)
     aml_style.save(fig, out_dir, "spectrogram3d")
 
 

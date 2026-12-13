@@ -1126,7 +1126,7 @@ def edt_figure(test: Split, i: int, box: tuple[int, int, int], out_dir: Path) ->
     Y, X = np.mgrid[0:n, 0:n]
     aml_style.surface3d(ax1, X, Y, d, cmap="viridis")
     aml_style.style3d(ax1, elev=38, azim=-60)
-    ax1.set_box_aspect(None, zoom=1.25)
+    aml_style.box3d(ax1, zoom=1.25)
     ax1.set_zlabel("d (px)")
     ax1.set_title("distance to the edge, d", fontsize=12, pad=18)  # above the zoomed box
     # The rule sits in the figure, so the slide holds the picture alone, at full width.

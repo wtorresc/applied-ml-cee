@@ -1741,7 +1741,7 @@ def trough_figure(df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
         ax.tick_params(labelsize=9)
         ax.set_title(title, loc="left", fontsize=13)
         aml_style.style3d(ax, elev=30, azim=-35)
-        ax.set_box_aspect(None, zoom=0.85)  # smaller box: the labels stay inside the crop
+        aml_style.box3d(ax)
     fig.subplots_adjust(left=0, right=1, bottom=0.03, top=0.92, wspace=0.05)
     aml_style.save(fig, out_dir, "trough")
     return out

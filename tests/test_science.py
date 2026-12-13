@@ -12,7 +12,9 @@ import cee_l20_time_series as series
 import cee_l28_ai_infrastructure as energy
 import numpy as np
 import pandas as pd
+from matplotlib.figure import Figure
 
+import aml_style
 import camels
 import common
 import probes
@@ -197,3 +199,17 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(point["missed"], 1)
         self.assertEqual(point["caught_pct"], 50.0)
         self.assertEqual(point["flagged_pct"], 66.7)
+
+
+class PlotTest(unittest.TestCase):
+    """Check the 3D box shared by lecture diagrams."""
+
+    def test_fractional_zoom(self) -> None:
+        """Leave room for labels without changing the relative lengths of the axes."""
+        ax = Figure().add_subplot(projection="3d")
+        aml_style.style3d(ax)
+        original = ax.get_box_aspect().copy()
+        aml_style.box3d(ax)
+        np.testing.assert_allclose(ax.get_box_aspect(), 0.85 * original)
+        with self.assertRaises(ValueError):
+            aml_style.box3d(ax, zoom=float("nan"))

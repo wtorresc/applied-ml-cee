@@ -2155,7 +2155,7 @@ def unit_maps(net: Networks, lines: dict, data: Data, out_dir: Path) -> dict[str
         ax.set_xlabel("PRV-1", labelpad=-8, fontsize=11)
         ax.set_ylabel("PRV-2", labelpad=-8, fontsize=11)
         aml_style.style3d(ax, elev=26, azim=-130)
-        ax.set_box_aspect((1, 1, 0.75), zoom=1.05)
+        aml_style.box3d(ax, (1, 1, 0.75), zoom=1.05)
         ax.set_title(title, pad=-2)
     fig.subplots_adjust(left=0, right=1, bottom=0.02, top=0.92, wspace=0.12)
     aml_style.save(fig, out_dir, "unit_maps")
@@ -2452,7 +2452,7 @@ def sheet_figure(fits: Fits, data: Data, out_dir: Path) -> dict[str, object]:
                             vmin=zlim[0], vmax=zlim[1], alpha=0.95)  # fmt: skip
         ax.set(xlim=(LO, HI), ylim=(LO, HI), zlim=zlim, xticks=[], yticks=[], zticks=[])
         aml_style.style3d(ax, elev=24, azim=-135)
-        ax.set_box_aspect((1, 1, 0.7), zoom=0.95)  # at 1.15 neighbouring boxes overlapped
+        aml_style.box3d(ax, (1, 1, 0.7), zoom=0.95)  # at 1.15 neighbouring boxes overlapped
         ax.set_title(f"step {step:,}\nerror {rms[step]:.2f} m", fontsize=13, pad=-4)
     fig.subplots_adjust(left=0, right=1, bottom=0, top=0.9, wspace=0)
     aml_style.save(fig, out_dir, "sheet")

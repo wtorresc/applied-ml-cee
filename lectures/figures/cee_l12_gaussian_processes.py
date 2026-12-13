@@ -1663,7 +1663,7 @@ def posterior3d_figure(town: LTown, found: Found, out_dir: Path) -> dict[str, ob
         ax.set_ylabel("PRV-2 (m)", labelpad=8, fontsize=12)
         ax.set_title(f"{n} runs: median sd {np.median(sd):.1f} m³/h", loc="left", fontsize=13)
         aml_style.style3d(ax, elev=24, azim=-58)
-        ax.set_box_aspect(None, zoom=0.85)  # smaller box: the moved labels stay inside the crop
+        aml_style.box3d(ax)
     fig.text(0.5, -0.04, f"leakage (m³/h): GP mean, coloured by its sd (dark: sure; yellow: "
              f"{SD_SCALE:g} m³/h or more); runs as orange pins",
              ha="center", fontsize=11.5, color=aml_style.MUTED)  # fmt: skip
@@ -1707,7 +1707,7 @@ def acquisition_figure(town: LTown, found: Found, out_dir: Path) -> dict[str, ob
     ax.set(xticks=[30, 45, 60], yticks=[30, 45, 60])
     ax.set_title(f"next run: ({nxt[0]:.1f}, {nxt[1]:.1f}) m", loc="left", fontsize=13)
     aml_style.style3d(ax, elev=30, azim=-60)
-    ax.set_box_aspect(None, zoom=0.85)  # smaller box: the moved labels stay inside the crop
+    aml_style.box3d(ax)
     ax.tick_params(axis="z", pad=5)  # tick numbers clear of their tick marks
     aml_style.save(fig, out_dir, "acquisition")
     best5 = best_feasible([town.run(*x) for x in init])

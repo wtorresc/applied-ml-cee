@@ -20,7 +20,7 @@ from cycler import cycler
 from matplotlib import font_manager
 from matplotlib.colors import LightSource, Normalize
 from matplotlib.patheffects import withStroke
-from mpl_toolkits.mplot3d import Axes3D
+from mpl_toolkits.mplot3d import Axes3D, axis3d
 from PIL import Image
 
 PALETTE: list[str] = ["#0072B2", "#D55E00", "#009E73", "#CC79A7"]
@@ -117,12 +117,24 @@ def style3d(ax: Axes3D, *, elev: float = 28.0, azim: float = -125.0) -> None:
         azim: Viewing azimuth, degrees.
     """
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+        if not isinstance(axis, axis3d.Axis):
+            raise TypeError("expected a 3D axis with a grid pane")
         axis.set_pane_color((0.965, 0.965, 0.965, 1.0))
         axis.pane.set_edgecolor("#D0D0D0")
     with mpl.rc_context({"grid.color": "#DDDDDD", "grid.linewidth": 0.6}):
         ax.grid(True)
     ax.tick_params(labelsize=10, pad=1)
     ax.view_init(elev=elev, azim=azim)
+
+
+def box3d(
+    ax: Axes3D, aspect: tuple[float, float, float] | None = None, *, zoom: float = 0.85
+) -> None:
+    """Size a 3D plot, leaving room for labels at the standard slide crop."""
+    if not np.isfinite(zoom) or zoom <= 0:
+        raise ValueError("zoom must be finite and positive")
+    # Matplotlib documents a float but Pyright infers int from the default zoom=1.
+    ax.set_box_aspect(aspect, zoom=zoom)  # pyright: ignore[reportArgumentType]
 
 
 def surface3d(

@@ -1532,7 +1532,7 @@ def sheet_figure(tr: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     ax.set(xticks=[5, 7, 9], yticks=[0, 50, 100], zticks=[0, 0.2, 0.4])
     ax.set_title("P(poor in 4 years)", loc="left", fontsize=13)
     aml_style.style3d(ax, elev=22, azim=-25)  # rating runs across: the S shows; age barely tilts
-    ax.set_box_aspect(None, zoom=0.85)  # smaller box: the rating label fits inside the figure
+    aml_style.box3d(ax)
     ax2 = fig.add_subplot(1, 2, 2)
     rng = np.random.default_rng((SEED, 6))
     show = rng.choice(len(tr), SHEET_SHOWN, replace=False)

@@ -1605,7 +1605,7 @@ def ravine_figure(pairs: dict[str, Pair], out_dir: Path) -> dict[str, object]:
                    edgecolor=aml_style.INK, zorder=7)  # fmt: skip
         # Shrunk so w1's label stays inside the axes box, which the tight crop keeps; the long,
         # narrow decades box needs more.
-        ax.set_box_aspect((b[1] - b[0], b[3] - b[2], 1.0), zoom=RAVINE_ZOOM[name])
+        aml_style.box3d(ax, (b[1] - b[0], b[3] - b[2], 1.0), zoom=RAVINE_ZOOM[name])
         ax.set_xlabel("$w_0$", labelpad=12)  # clear of the -1 tick label
         ax.set_ylabel("$w_1$", labelpad=6)
         ax.set(xticks=[-2, -1, 0], yticks=RAVINE_W1_TICKS[name])
@@ -1651,7 +1651,7 @@ def steps_figure(pair: Pair, w_star: np.ndarray, out_dir: Path) -> dict[str, obj
     _surface_with_paths(ax3, pair, box, paths)
     ax3.scatter(*w_star, F_star, marker="*", s=160, color="white", edgecolor=aml_style.INK,
                 zorder=7)  # fmt: skip
-    ax3.set_box_aspect(None, zoom=1.15)
+    aml_style.box3d(ax3, zoom=1.15)
     aml_style.style3d(ax3, elev=42, azim=-120)
     ax2.set(yscale="log", xlabel="SGD step (256 decks each)", ylabel="loss above the optimum")
     ax2.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=11)
