@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torchvision
-from derive_sdnet2018 import DERIVED, MEAN, SIZE, STD, TILES_CSV, Tiles, write_cache
+from derive_sdnet2018 import DERIVED, MEAN, SIZE, STD, TILES_CSV, Tiles, feature_matrix, write_cache
 from torch.utils.data import DataLoader
 from torchvision.models import ViT_B_16_Weights, vit_b_16
 
@@ -36,18 +36,16 @@ def features(paths: list[str]) -> np.ndarray:
     """ViT-B/16 class-token features for each tile, shape (len(paths), 768)."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = vit_b_16(weights=WEIGHTS)
-    model.heads = torch.nn.Identity()  # keep the 768-d class token, drop ImageNet's classifier
+    model.set_submodule("heads", torch.nn.Identity(), strict=True)
     model = model.eval().to(device)
     loader = DataLoader(Tiles(paths), batch_size=256, num_workers=12, shuffle=False)
     out = []
     with torch.inference_mode():
         for i, x in enumerate(loader):
-            out.append(model(x.to(device)).float().cpu().numpy())
+            out.append(model(x.to(device)).cpu().numpy())
             if i % 40 == 0:
                 print(f"  {i * 256:,} / {len(paths):,}", flush=True)
-    feats = np.concatenate(out)
-    assert feats.shape == (len(paths), 768), feats.shape
-    return feats.astype(np.float32)
+    return feature_matrix(out, len(paths), 768)
 
 
 def main() -> None:

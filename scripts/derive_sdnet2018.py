@@ -117,6 +117,8 @@ class Tiles(Dataset):
     def __getitem__(self, i: int) -> torch.Tensor:
         """The i-th tile, ready for ResNet-18."""
         img = decode_jpeg(read_file(str(RAW / self.paths[i])), mode=ImageReadMode.RGB)
+        if not isinstance(img, torch.Tensor):
+            raise TypeError("expected a single decoded tile")
         return preprocess(img)
 
 
@@ -131,7 +133,22 @@ def preprocess(img: torch.Tensor) -> torch.Tensor:
     """
     x = tvf.to_dtype(img, torch.float32, scale=True)
     x = tvf.resize(x, [SIZE, SIZE], antialias=True)
-    return tvf.normalize(x, MEAN, STD)
+    return tvf.normalize(x, list(MEAN), list(STD))
+
+
+def feature_matrix(batches: list[np.ndarray], rows: int, width: int) -> np.ndarray:
+    """Stack embedding batches in tile order without promoting or narrowing their dtype."""
+    if not batches or rows <= 0 or width <= 0:
+        raise ValueError("the tile index and feature vectors must be nonempty")
+    for batch in batches:
+        if batch.ndim != 2 or batch.shape[1] != width or batch.dtype != np.float32:
+            raise ValueError(
+                f"expected {width} float32 features per tile, got {batch.shape} {batch.dtype}"
+            )
+    features = np.concatenate(batches)
+    if len(features) != rows:
+        raise ValueError(f"expected {rows} tile embeddings, got {len(features)}")
+    return features
 
 
 def features(paths: list[str], threads: int) -> np.ndarray:
@@ -146,8 +163,8 @@ def features(paths: list[str], threads: int) -> np.ndarray:
     """
     torch.set_num_threads(threads)
     model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1)
-    model.fc = torch.nn.Identity()  # keep the 512 pooled features, drop ImageNet's classifier
-    model = model.eval().to(memory_format=torch.channels_last)  # ~1.8x faster on this CPU
+    model.set_submodule("fc", torch.nn.Identity(), strict=True)
+    torch.nn.utils.convert_conv2d_weight_memory_format(model.eval(), torch.channels_last)
     loader = DataLoader(Tiles(paths), batch_size=128, num_workers=6, shuffle=False)
     out = []
     with torch.inference_mode():
@@ -155,9 +172,7 @@ def features(paths: list[str], threads: int) -> np.ndarray:
             out.append(model(x.to(memory_format=torch.channels_last)).numpy())
             if i % 50 == 0:
                 print(f"  {i * 128:,} / {len(paths):,}", flush=True)
-    feats = np.concatenate(out)
-    assert feats.shape == (len(paths), 512), feats.shape
-    return feats.astype(np.float32)
+    return feature_matrix(out, len(paths), 512)
 
 
 def write_cache(
@@ -174,7 +189,7 @@ def write_cache(
     Raises:
         ValueError: If the matrix is invalid or the index changed during inference.
     """
-    if features.ndim != 2 or len(features) != len(index):
+    if features.ndim != 2 or not features.size or len(features) != len(index):
         raise ValueError(f"{path}: expected one feature vector per tile")
     if features.dtype != np.float32 or not np.isfinite(features).all():
         raise ValueError(f"{path}: expected finite float32 features")
@@ -201,7 +216,7 @@ def write_cache(
 
 def main() -> None:
     """Write the tile index and the feature cache."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0])
     parser.add_argument("--threads", type=int, default=14)
     threads = parser.parse_args().threads
     random.seed(0)

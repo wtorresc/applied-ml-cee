@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import torch
 import transformers
-from derive_sdnet2018 import DERIVED, RAW, TILES_CSV, write_cache
+from derive_sdnet2018 import DERIVED, RAW, TILES_CSV, feature_matrix, write_cache
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
@@ -62,21 +62,22 @@ class Tiles(Dataset):
 def features(paths: list[str]) -> np.ndarray:
     """CLIP image embeddings for each tile, shape (len(paths), 768)."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = transformers.CLIPModel.from_pretrained(MODEL, revision=REVISION).eval().to(device)
+    model = transformers.CLIPModel.from_pretrained(MODEL, revision=REVISION)
+    model.eval()
+    if device.type == "cuda":
+        model.cuda()
     processor = transformers.CLIPImageProcessor.from_pretrained(MODEL, revision=REVISION)
     loader = DataLoader(Tiles(paths, processor), batch_size=128, num_workers=12, shuffle=False)
     out = []
     with torch.inference_mode():
         for i, x in enumerate(loader):
-            emb = model.get_image_features(
-                pixel_values=x.to(device)
-            ).pooler_output  # projected (n, 768)
-            out.append(emb.float().cpu().numpy())
+            output = model.get_image_features(pixel_values=x.to(device))
+            if isinstance(output, tuple) or output.pooler_output is None:
+                raise ValueError("CLIP did not return projected tile embeddings")
+            out.append(output.pooler_output.cpu().numpy())
             if i % 80 == 0:
                 print(f"  {i * 128:,} / {len(paths):,}", flush=True)
-    feats = np.concatenate(out)
-    assert feats.shape == (len(paths), 768), feats.shape
-    return feats.astype(np.float32)
+    return feature_matrix(out, len(paths), 768)
 
 
 def main() -> None:

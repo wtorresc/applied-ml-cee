@@ -110,6 +110,22 @@ class FeatureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sdnet.photo_split(tiles.assign(surface="other"), rng)
 
+    def test_embedding_batches(self) -> None:
+        """Catch narrowing and changed row counts before writing model outputs."""
+        x = np.array([[1.0, 2.0]], dtype=np.float32)
+        stack = derive_sdnet2018.feature_matrix
+        np.testing.assert_array_equal(stack([x, -x], 2, 2), np.vstack([x, -x]))
+        for batches in ([], [x], [x, x.astype(np.float64)], [x, x.T]):
+            with self.subTest(batches=batches), self.assertRaises(ValueError):
+                stack(batches, 2, 2)
+
+    def test_mosaic_coordinates(self) -> None:
+        """Reject invalid tile positions before opening the image."""
+        tiles = pd.DataFrame({"photo": ["a"], "dup": [0], "row": [0], "col": [0]})
+        for col in (-1, sdnet.COLS, 0.5):
+            with self.subTest(col=col), self.assertRaisesRegex(ValueError, "coordinates"):
+                sdnet.mosaic(tiles.assign(col=col), "a", 8)
+
     def test_feature_cache(self) -> None:
         """Exercise the actual writer and reader together with a tiny index."""
         with tempfile.TemporaryDirectory() as tmp:

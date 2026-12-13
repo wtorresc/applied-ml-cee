@@ -183,11 +183,17 @@ def mosaic(df: pd.DataFrame, photo: str, px: int) -> tuple[np.ndarray, pd.DataFr
         The image (rows * px, 18 * px, 3) and the tiles placed, with their index rows.
     """
     g = df[df["photo"] == photo].sort_values("dup").drop_duplicates(["row", "col"])
+    if g.empty or px <= 0:
+        raise ValueError("a mosaic needs tiles and a positive tile size")
+    coordinates = g[["row", "col"]].to_numpy()
+    if coordinates.dtype.kind not in "iu" or (coordinates < 0).any() or (g["col"] >= COLS).any():
+        raise ValueError("expected nonnegative integer coordinates within the photo")
     rows = int(g["row"].max()) + 1
     img = np.full((rows * px, COLS * px, 3), 255, dtype=np.uint8)
-    for r in g.itertuples():
-        tile = Image.open(RAW / r.path).convert("RGB").resize((px, px), Image.Resampling.BOX)
-        img[r.row * px : (r.row + 1) * px, r.col * px : (r.col + 1) * px] = np.asarray(tile)
+    for path, (row, col) in zip(g["path"], coordinates.tolist(), strict=True):
+        with Image.open(RAW / path) as source:
+            tile = source.convert("RGB").resize((px, px), Image.Resampling.BOX)
+        img[row * px : (row + 1) * px, col * px : (col + 1) * px] = np.asarray(tile)
     return img, g
 
 
@@ -208,5 +214,5 @@ def preprocess(img: np.ndarray) -> torch.Tensor:
 def backbone() -> torch.nn.Module:
     """ImageNet ResNet-18 without its classifier: 512 pooled features per image (eval mode)."""
     model = resnet18(weights=WEIGHTS)
-    model.fc = torch.nn.Identity()
+    model.set_submodule("fc", torch.nn.Identity(), strict=True)
     return model.eval()
