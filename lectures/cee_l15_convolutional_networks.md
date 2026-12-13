@@ -11,7 +11,7 @@ On your own, no notes, two minutes:
 
 1. Lecture 14's network took 2 inputs. A colour tile of 224 × 224 pixels has 150,528. How
    many weights does a first layer of 64 units need?
-2. Lecture 8's forest scored R² +0.16 on random folds and 0.00 with whole sites held out. Why?
+2. Lecture 8's untuned forest scored R² +0.16 on random folds and −0.005 on new sites. Why?
 3. Lecture 6: missing a crack costs 20 times a needless review. Where does the threshold on
    p go?
 
@@ -22,7 +22,7 @@ Give the answers before moving on.
 1. 150,528 x 64 = 9,633,792 weights, plus 64 biases: 9,633,856. Every unit looks at every
    pixel, and a crack in the corner and the same crack in the centre need different weights.
 2. Rows from one site share its climate, traffic, and construction; with sites in the training
-   folds, the forest recognized the site rather than learning the deterioration. Today's tiles
+   folds, the forest can use site-specific patterns. Today's tiles
    come from 230 photographs, the same question one level down.
 3. Flag when p (cost of a miss) > (1 - p) (cost of a review): p > 1/21, about 0.048. Today the
    inspector states the target as a share of cracks to catch instead, and the threshold follows.
@@ -569,7 +569,7 @@ the break-it tests.
 ::: notes
 Answer: accuracy first: with 15% of tiles cracked, flagging nothing scores 85%; ask for recall
 and the share of tiles to review at a threshold fixed before the test. Then the split: a random
-20% of tiles puts every test photo in training; ask for whole photos, or whole structures, held
+20% of tiles can put siblings from a test photo in training. Ask for whole photos or structures held
 out, and results per surface and camera. Collect the answers; they seed the next warm-up.
 :::
 

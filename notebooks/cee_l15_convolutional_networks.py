@@ -181,7 +181,7 @@ def _(mo):
 
     1. Lecture 14's network took 2 inputs. A colour tile of 224 × 224 pixels has 150,528. How
        many weights does a first layer of 64 units need?
-    2. Lecture 8's forest scored R² +0.16 on random folds and 0.00 with whole sites held out.
+    2. Lecture 8's untuned forest scored R² +0.16 on random folds and −0.005 on new sites.
        Why?
     3. Lecture 6: missing a crack costs 20 times a needless review. Where does the threshold on
        $p$ go?
@@ -200,7 +200,7 @@ def _(mo):
                 1. $150{,}528 \times 64 + 64 = 9{,}633{,}856$ (checked in §3). Every unit looks at
                    every pixel, so a crack in a corner and in the centre need different weights.
                 2. Rows from one site share its climate, traffic, and construction: with the
-                   site in the training folds, the forest recognized it. Today's tiles come from
+                   site in the training folds, the forest can use site-specific patterns. Today's tiles come from
                    230 photographs, the same question one level down (§5).
                 3. Flag when $20p > 1 - p$: $p > 1/21 \approx 0.048$. Today the inspector sets the
                    share of cracks to catch instead, and the threshold follows (§6).
