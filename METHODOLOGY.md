@@ -34,12 +34,12 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
 | 1 | Who picked the best of the input subsets? | Use the validation winner on untouched designs. Picking the lowest test error demonstrates selection bias. |
-| 2 | Is the new case a new test, mix or design? | Related ages and formulations can straddle a row split. Report design-held-out errors for a new design. |
-| 3 | Will the next bridge share an identity, county or inspection year with training? | The split determines the question. Remove fields recorded during the inspection if the prediction must precede it. |
+| 2 | Is the new case a new test, mix or design? | Related ages and formulations can straddle a row split. Report design-held-out errors for a new design. The fixed margin was matched on the same outcomes. Select it on separate designs before evaluating a decision rule. |
+| 3 | Will the next bridge share an identity, county or inspection year with training? | Hold each record out once and fit the scaler within its training fold. Keep all inspections of a bridge together when testing transfer to new bridges. Exclude inspection-time fields for predictions made earlier. |
 | 4 | Are the building shapes transferable across sites and years? | The evaluation changes both site and year. Separate the two shifts before assigning the error to either. |
 | 5 | Where were scaling and the ridge penalty learned? | Fit the scaler on each inner training fold. Repeated held-out 28-day errors describe prediction risk across mixes. |
 | 6 | Does the screen help at the owner's inspection capacity? | Compare with rating rules at the same flagged share. The threshold minimizing realized test cost is a retrospective benchmark. |
-| 7 | Do inferred regimes transfer to a different detector? | Glisan and Stark/Washington differ. Agreement with mixture labels alone cannot validate the physical onset of congestion. |
+| 7 | Do inferred regimes transfer to a different detector? | Distinguish applying the Glisan model unchanged from fitting on unlabeled Stark/Washington observations. Agreement with speed labels in the fitting period cannot establish physical onset or performance on future traffic. |
 | 8 | Does tuning transfer to another site or state? | Keep tuning inside each outer split. Keep the tuned and untuned forests distinct. Separate feature attribution from the within-site thickness comparison. |
 
 ### Uncertainty and decisions

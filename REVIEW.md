@@ -11,6 +11,43 @@ across all 28 lectures.
 
 ## Findings that affect interpretation
 
+### Lectures 2 and 3 · Check the neighbours and the held-out rows
+
+The [concrete example](notebooks/cee_l02_nearest_neighbors.py) now subtracts coordinates
+before squaring in double precision. The expanded formula could wrap for integer inputs
+or lose the distance between nearby points with a large common offset. A stable sort
+retains training order for exactly equal distances. Of 284 tests, eight had a tie at the
+fifth neighbour within tolerance. All 276 other predictions matched scikit-learn.
+Two of the eight tied predictions differed in this run, up from one. Row 326 has
+training ages of 14 and 56 days around 28 on the log scale. For row 910 the encoder
+maps different coarse and fine aggregate proportions to the same total.
+
+The fixed 4.62 MPa margin was chosen to match the spread rule on the same pooled
+predictions used to compare them. The observed difference in strong-mix rejection
+was 2.2 percentage points. Resampling whole designs and matching the margin again
+gave a central 95% range of −5.2 to +8.9 points over 400 draws. This describes variation
+at fixed fits. It leaves out retraining and cannot establish equivalence of the rules.
+
+The [bridge validation loop](lectures/figures/cee_l03_generalization.py) now checks
+that each record is held out exactly once and excluded from that fold's training data.
+Checking for missing predictions alone allowed repeated holdouts to overwrite earlier
+predictions. The published results for all 55,155 training records were unchanged.
+
+### Lecture 7 · Check convergence before interpreting mixture components
+
+The [EM implementation](lectures/figures/cee_l07_mixtures_bayes.py) centers log
+densities before adding the log priors. It rejects empty components, zero variance
+and likelihood decreases beyond roundoff. Summing the responsibilities down
+contiguous columns and normalizing their totals changed the stopping point from
+18 to 17 updates at Glisan and from 105 to 109 at Stark/Washington. The occupancy
+crossings remained 13.7% and 15.6%. At Glisan, the largest parameter difference
+from scikit-learn was about 0.000002. Model selection uses unrounded BIC values.
+
+The Glisan threshold produced 805 errors at Stark/Washington. Fitting the local
+mixture to that period's unlabeled occupancies gave 462 errors on the same period.
+This comparison describes adaptation to a second detector. Use later observations
+to estimate the performance of a frozen local threshold.
+
 ### Lectures 10 and 12 · Define the quantity and the comparison budget
 
 The strength example distinguishes a conditional mean, a median and a lower conditional
@@ -177,7 +214,7 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  104 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  106 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
@@ -188,7 +225,13 @@ the board limit. A facility energy estimate would require additional measurement
 | 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
 | 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
 
-Lectures 3 and 5 matched with default thread settings. A single-thread Lecture 3 run
+Full reruns of Lectures 1, 3 and 5 matched their published numbers and figures with
+default thread settings. Both concrete comparisons in Lecture 17 also matched.
+For Lecture 2 only the neighbour verification changed. For Lecture 7 the update counts,
+unrounded likelihoods and trace densities changed. The classification results held.
+The revised slides for Lectures 2, 3 and 7 were rebuilt in PowerPoint and PDF.
+
+In an earlier check, a single-thread Lecture 3 run
 changed 47 values tied to neighbour ordering. The curves moved by up to 0.0007 and
 the selected values of k stayed the same. Record thread settings with future runs.
 
@@ -217,7 +260,9 @@ matched their previous files byte for byte.
 
 - All 28 marimo sources passed static checks. The course checker validated the Jupyter
   files and compared the cells with fresh exports. This check does not execute every
-  notebook. Lecture 12 and the reduced Lecture 17 notebook completed on CPU.
+  notebook. Lectures 2, 3 and 7 completed on CPU both as marimo scripts and by executing
+  the exported Jupyter code cells sequentially. Lecture 12 and the reduced Lecture 17
+  notebook also completed on CPU.
   Selected Lecture 15 Jupyter cells reproduced the corrected sibling comparison,
   convolution checks, activation maps and resolution results.
   The shared metric cells for Lectures 15, 17 and 18 were also checked against the
@@ -229,7 +274,7 @@ matched their previous files byte for byte.
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
   or independently certify an external estimate.
-- The 90 regression tests passed in a clean export. The earlier clean build preserved the
+- All 109 regression tests passed in a clean Git archive. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -240,11 +285,11 @@ matched their previous files byte for byte.
 
 ### Static typing
 
-Pyright 1.1.414 reported **527 diagnostics across 20 lecture figure scripts** in a
+Pyright 1.1.414 reported **393 diagnostics across 17 lecture figure scripts** in a
 pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
-figure modules and the scripts for Lectures 6, 11, 15, 17, 18, 19, 26 and 28 were clear.
-The previous pass reported 760 diagnostics. The 233 resolved diagnostics were in
-Lectures 15, 17, 18 and 19. Many related to the types of results passed to plots.
+figure modules and the scripts for Lectures 2, 3, 6, 7, 11, 15, 17, 18, 19, 26 and 28
+were clear. The previous pass reported 527 diagnostics. This round resolved 48 in
+Lecture 2, 40 in Lecture 3 and 46 in Lecture 7.
 A diagnostic count alone cannot measure how many runtime bugs were fixed.
 
 The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
@@ -252,7 +297,6 @@ The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
 [3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html),
 which has a regression test. No diagnostic category is disabled in the project.
 
-The largest remaining groups are Lectures 2 (48), 7 (46) and 3 (40). Check the
-assumptions behind each array shape and optional result before changing the types.
-Compare the resulting plots and predictions with the published runs, including
-the thread-sensitive neighbour order in Lecture 3.
+The largest remaining groups are Lectures 14 (38), 21 (36), 4 (33) and 5 (33).
+Check the assumptions behind each array shape and optional result and compare
+the resulting plots and predictions with the published runs.
