@@ -569,6 +569,15 @@ def _(
                 best = (ap, c, m)
         return Probe(scaler, best[2], best[1], float(best[0]))
 
+    def _check_predictions(p, y):
+        """Reject misaligned or invalid data before thresholding or scoring."""
+        if p.ndim != 1 or p.shape != y.shape:
+            raise ValueError("expected one probability per label")
+        if p.dtype.kind not in "iuf" or not (np.isfinite(p) & (p >= 0) & (p <= 1)).all():
+            raise ValueError("expected finite probabilities in [0, 1]")
+        if y.dtype.kind not in "biuf" or not np.isin(y, [0, 1]).all() or not (y == 1).any():
+            raise ValueError("expected binary labels with at least one positive")
+
     def threshold_for(p, y, recall=RECALL):
         """The highest threshold that flags at least ``recall`` of the cracked tiles (p >= t).
 
@@ -576,14 +585,27 @@ def _(
         """
         from fractions import Fraction
 
+        _check_predictions(p, y)
+        if (
+            not np.isscalar(recall)
+            or np.asarray(recall).dtype.kind not in "iuf"
+            or not 0 < recall <= 1
+        ):
+            raise ValueError("recall must be in (0, 1]")
         pos = np.sort(p[y == 1])
-        if not len(pos) or not 0 < recall <= 1:
-            raise ValueError("need positive labels and recall in (0, 1]")
         required = math.ceil(Fraction(str(recall)) * len(pos))
         return float(pos[-required])
 
     def scores(p, y, t):
-        """Ranking and decision metrics of probabilities ``p`` for labels ``y`` at threshold ``t``."""
+        """Compute recall and review share at ``t``, and accuracy at the fixed 0.5 baseline.
+
+        ROC AUC and average precision use the probabilities before thresholding.
+        """
+        _check_predictions(p, y)
+        if not (y == 0).any():
+            raise ValueError("ROC AUC requires both classes")
+        if not np.isscalar(t) or np.asarray(t).dtype.kind not in "iuf" or not np.isfinite(t):
+            raise ValueError("threshold must be one finite real number")
         flag = p >= t
         return {"auc": float(roc_auc_score(y, p)), "ap": float(average_precision_score(y, p)),
                 "recall": float(flag[y == 1].mean()), "review": float(flag.mean()),

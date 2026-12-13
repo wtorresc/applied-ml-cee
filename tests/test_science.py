@@ -108,6 +108,20 @@ class MetricTest(unittest.TestCase):
         self.assertEqual(probes.threshold_for(p, y, 0.070000000001), p[-8])
         self.assertEqual(probes.threshold_for(np.array([0.4, 0.4, 0.8]), y[:3], 0.5), 0.4)
 
+    def test_probe_operating_point(self) -> None:
+        """The selected threshold controls review and recall while accuracy uses 0.5."""
+        p, y = np.array([0.1, 0.3, 0.4, 0.8]), np.array([0, 0, 1, 1])
+        result = probes.scores(p, y, 0.4)
+        self.assertEqual(result["acc"], 0.75)
+        self.assertEqual(result["recall"], 1.0)
+        self.assertEqual(result["review"], 0.5)
+        for invalid in (p[:, None], p.astype(complex), np.array([0, 1, 2, 3])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                probes.scores(invalid, y, 0.4)
+        for invalid in (np.array([0.4]), np.nan, True, 1j):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                probes.scores(p, y, invalid)
+
     def test_invalid_probe_inputs(self) -> None:
         """Reject overlapping splits and invalid target populations."""
         mask = np.array([True, False])

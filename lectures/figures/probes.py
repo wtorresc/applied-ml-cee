@@ -81,10 +81,15 @@ def _check_predictions(p: np.ndarray, y: np.ndarray) -> None:
     """Reject misaligned or invalid data before thresholding or scoring."""
     if p.ndim != 1 or p.shape != y.shape:
         raise ValueError("expected one probability per label")
-    if not (np.isfinite(p) & (p >= 0) & (p <= 1)).all():
+    if p.dtype.kind not in "iuf" or not (np.isfinite(p) & (p >= 0) & (p <= 1)).all():
         raise ValueError("expected finite probabilities in [0, 1]")
-    if not np.isin(y, [0, 1]).all() or not (y == 1).any():
+    if y.dtype.kind not in "biuf" or not np.isin(y, [0, 1]).all() or not (y == 1).any():
         raise ValueError("expected binary labels with at least one positive")
+
+
+def _is_real_scalar(value: object) -> bool:
+    """Only integer and real floating-point scalars can define an operating point."""
+    return np.isscalar(value) and np.asarray(value).dtype.kind in "iuf"
 
 
 def threshold_for(p: np.ndarray, y: np.ndarray, recall: float = RECALL) -> float:
@@ -102,7 +107,7 @@ def threshold_for(p: np.ndarray, y: np.ndarray, recall: float = RECALL) -> float
         ValueError: For invalid inputs or when there are no positive cases.
     """
     _check_predictions(p, y)
-    if not 0 < recall <= 1:
+    if not _is_real_scalar(recall) or not 0 < recall <= 1:
         raise ValueError("recall must be in (0, 1]")
     positives = np.sort(p[y == 1])
     # A decimal target such as 0.07 times 100 must flag seven, not eight.
@@ -111,12 +116,15 @@ def threshold_for(p: np.ndarray, y: np.ndarray, recall: float = RECALL) -> float
 
 
 def scores(p: np.ndarray, y: np.ndarray, t: float) -> dict[str, float]:
-    """Ranking and decision metrics of probabilities ``p`` for labels ``y`` at threshold ``t``."""
+    """Compute recall and review share at ``t``, and accuracy at the fixed 0.5 baseline.
+
+    ROC AUC and average precision use the probabilities before thresholding.
+    """
     _check_predictions(p, y)
     if not (y == 0).any():
         raise ValueError("ROC AUC requires both classes")
-    if not np.isfinite(t):
-        raise ValueError("threshold must be finite")
+    if not _is_real_scalar(t) or not np.isfinite(t):
+        raise ValueError("threshold must be one finite real number")
     flag = p >= t
     return {
         "auc": float(roc_auc_score(y, p)),
