@@ -191,6 +191,10 @@ def _(CAL, FEATURES, FIT, FLOOR_M3S, H, MEAN_DAYS, Path, np, pd):
             One row per issue day: the ``FEATURES`` and the target ``y``.
         """
         # Restore missing days so a seven-row shift is exactly one week.
+        if not isinstance(flow.index, pd.DatetimeIndex) or flow.index.hasnans:
+            raise ValueError("a complete date index is required")
+        if not flow.index.is_monotonic_increasing or not flow.index.is_unique:
+            raise ValueError("discharge dates must be unique and sorted")
         flow = flow.asfreq("D")
         _lq = np.log(flow.clip(lower=floor_m3s))
         _doy = flow.index.dayofyear

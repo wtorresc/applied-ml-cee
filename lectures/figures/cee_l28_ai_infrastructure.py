@@ -687,17 +687,25 @@ def heatmap_figure(hours: dict, out_dir: Path) -> None:
         hours: ``hourly``'s frames.
         out_dir: The figure directory.
     """
+    if len(hours) != 2:
+        raise ValueError("the heat map requires two balancing areas")
     fig, axes = plt.subplots(1, 2, figsize=aml_style.FULL, sharey=True)
     vmin = min((x["co2_lb"] / x["netgen"]).min() for x in hours.values())
     vmax = max((x["co2_lb"] / x["netgen"]).max() for x in hours.values())
     for ax, (ba, x) in zip(axes, hours.items(), strict=True):
         aef = x["co2_lb"] / x["netgen"]
         grid = aef.groupby([x["local"].dt.month.values, x["local"].dt.hour.values]).mean().unstack()
-        im = ax.imshow(grid.to_numpy(), aspect="auto", cmap="YlOrBr", vmin=vmin, vmax=vmax,
-                       extent=(-0.5, 23.5, 12.5, 0.5))  # fmt: skip
+        ax.imshow(
+            grid.to_numpy(),
+            aspect="auto",
+            cmap="YlOrBr",
+            vmin=vmin,
+            vmax=vmax,
+            extent=(-0.5, 23.5, 12.5, 0.5),
+        )
         ax.set(title=REGIONS[ba], xlabel="local hour (hour ending)", xticks=[0, 6, 12, 18, 23])
     axes[0].set(ylabel="month", yticks=[1, 4, 7, 10, 12])
-    fig.colorbar(im, ax=axes, label="lb CO2 per MWh", shrink=0.9)
+    fig.colorbar(axes[0].images[0], ax=axes, label="lb CO2 per MWh", shrink=0.9)
     aml_style.save(fig, out_dir, "heatmap")
 
 

@@ -86,6 +86,14 @@ def load() -> pd.Series:
     return d.reindex(pd.date_range(d.index.min(), d.index.max(), freq="D"))
 
 
+def dates(rows: pd.DataFrame | pd.Series) -> pd.DatetimeIndex:
+    """Return the calendar index without interpreting row numbers as timestamps."""
+    index = rows.index
+    if not isinstance(index, pd.DatetimeIndex) or index.hasnans:
+        raise ValueError("a complete date index is required")
+    return index
+
+
 def design(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> pd.DataFrame:
     """Inputs known today and the target, log flow ``H`` days ahead; rows with gaps dropped.
 
@@ -97,9 +105,13 @@ def design(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> pd.DataFrame:
         One row per issue day: the ``FEATURES`` and the target ``y``.
     """
     # A shift counts rows. Restore missing dates before computing lags or labels.
+    observed = dates(q)
+    if not observed.is_monotonic_increasing or not observed.is_unique:
+        raise ValueError("discharge dates must be unique and sorted")
     q = q.asfreq("D")
-    lq = np.log(q.clip(lower=floor_m3s))
-    doy = q.index.dayofyear
+    calendar = dates(q)
+    lq = pd.Series(np.log(q.clip(lower=floor_m3s).to_numpy()), index=calendar)
+    doy = calendar.dayofyear
     X = pd.DataFrame(
         {
             "lag0": lq,
@@ -115,8 +127,8 @@ def design(q: pd.Series, floor_m3s: float = FLOOR_M3S) -> pd.DataFrame:
     X["y"] = lq.shift(-H)
     # Freeze the fit and the calibration before issuing the next period's
     # first forecast. Its issue date must follow every label used upstream.
-    target_year = (X.index + pd.Timedelta(days=H)).year
-    crosses = X.index.year.isin([FIT[1], CAL[1]]) & (target_year > X.index.year)
+    target_year = (calendar + pd.Timedelta(days=H)).year
+    crosses = calendar.year.isin([FIT[1], CAL[1]]) & (target_year > calendar.year)
     return X.loc[~crosses].dropna()
 
 
@@ -127,7 +139,8 @@ def design_matrix(d: pd.DataFrame) -> np.ndarray:
 
 def period(d: pd.DataFrame, years: tuple[int, int]) -> pd.DataFrame:
     """Select by issue year after design removes labels across split boundaries."""
-    return d[(d.index.year >= years[0]) & (d.index.year <= years[1])]
+    year = dates(d).year
+    return d.loc[(year >= years[0]) & (year <= years[1])]
 
 
 def decade(index: pd.DatetimeIndex) -> np.ndarray:
@@ -224,15 +237,19 @@ def summary(q: pd.Series, f: Forecast) -> dict[str, object]:
         and the guarantee's upper bound.
     """
     fit, cal = period(f.d, FIT), period(f.d, CAL)
-    missing_years = q.index[q.isna()].year
+    calendar = dates(q)
+    valid = calendar[q.notna().to_numpy()]
+    if valid.empty:
+        raise ValueError("the gauge record has no observations")
+    missing_years = calendar[q.isna().to_numpy()].year
     n_cal = len(cal)
     return {
-        "first": str(q.first_valid_index().date()),
-        "last": str(q.last_valid_index().date()),
+        "first": str(valid[0].date()),
+        "last": str(valid[-1].date()),
         "days": int(q.notna().sum()),
         "missing": int(q.isna().sum()),
-        "missing_first_year": int(missing_years.min()),
-        "missing_last_year": int(missing_years.max()),
+        "missing_first_year": int(missing_years.min()) if len(missing_years) else None,
+        "missing_last_year": int(missing_years.max()) if len(missing_years) else None,
         "max_m3s": rnd(q.max(), 1),
         "zero_days": int((q <= 0).sum()),
         "days_below_floor": int((q < FLOOR_M3S).sum()),
@@ -268,7 +285,7 @@ def halvings(r: np.ndarray, groups: np.ndarray, rng: np.random.Generator) -> np.
     return np.asarray(covs)
 
 
-def random_split_check(f: Forecast) -> tuple[dict[str, object], np.ndarray]:
+def random_split_check(f: Forecast) -> tuple[dict[str, float], np.ndarray]:
     """Within 1970-1979: calibrate on half the weeks, test on the other half, 200 times.
 
     Compare with random splits by day. Neither resampling scheme establishes
@@ -349,12 +366,12 @@ def by_decade(f: Forecast) -> tuple[dict[str, object], pd.Series, pd.Series]:
     """
     r_all = f.scores(f.d)
     cov_fixed = pd.Series(r_all <= f.qhat, index=f.d.index)
-    aci = adaptive(r_all, f.d.index, f.s_cal)
-    dec_fixed = cov_fixed.groupby(decade(cov_fixed.index)).mean()
-    dec_aci = aci.groupby(decade(aci.index)).mean()
+    aci = adaptive(r_all, dates(f.d), f.s_cal)
+    dec_fixed = cov_fixed.groupby(decade(dates(cov_fixed))).mean()
+    dec_aci = aci.groupby(decade(dates(aci))).mean()
     test = period(cov_fixed.to_frame("c"), TEST)["c"]
     aci_test = period(aci.to_frame("c"), TEST)["c"]
-    rows = pd.Series(decade(f.d.index)).value_counts()
+    rows = pd.Series(decade(dates(f.d))).value_counts()
     earlier = [dec_fixed[k] for k in OUT_OF_FIT if k < FIT[0]]
     later = [dec_fixed[k] for k in OUT_OF_FIT if k > CAL[1]]
     numbers = {
@@ -368,7 +385,7 @@ def by_decade(f: Forecast) -> tuple[dict[str, object], pd.Series, pd.Series]:
         "earlier_max_pct": pct(max(earlier)),
         "later_min_pct": pct(min(later)),
         "later_max_pct": pct(max(later)),
-        "partial_rows": {str(k): int(rows[k]) for k in partial_decades(f.d.index)},
+        "partial_rows": {str(k): int(rows[k]) for k in partial_decades(dates(f.d))},
     }
     return numbers, cov_fixed, aci
 
@@ -378,13 +395,13 @@ def decades_figure(cov_fixed: pd.Series, aci: pd.Series, out_dir: Path) -> None:
 
     Decades the record covers only in part (the 1900s and 2020s) get open markers.
     """
-    partial = partial_decades(cov_fixed.index)
+    partial = partial_decades(dates(cov_fixed))
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     for cov, marker, ls, color, label in (
         (cov_fixed, "o", "-", aml_style.PALETTE[0], "fixed interval, calibrated 1970s"),
         (aci, "s", "--", aml_style.PALETTE[1], "adaptive conformal, from 1980"),
     ):
-        dec = 100 * cov.groupby(decade(cov.index)).mean()
+        dec = 100 * cov.groupby(decade(dates(cov))).mean()
         ax.plot(dec.index, dec.to_numpy(), marker=marker, ls=ls, color=color, label=label)
         part = dec[dec.index.isin(partial)]
         ax.plot(part.index, part.to_numpy(), marker, color=color, mfc="white", mew=1.6, ms=8)
@@ -419,7 +436,7 @@ def decade_scores(f: Forecast) -> dict[str, object]:
         RuntimeError: If the 1970s' own 90% score is not the forecast's cutoff.
     """
     r = f.scores(f.d)
-    dec = decade(f.d.index)
+    dec = decade(dates(f.d))
     q90 = {int(k): conformal_quantile(r[dec == k]) for k in np.unique(dec)}
     recal = {
         c: float(np.mean(r[np.isin(dec, OUT_OF_FIT) & (dec != c)] <= q90[c])) for c in OUT_OF_FIT
@@ -508,9 +525,9 @@ def conditional(
     hits = aci[t.index].to_numpy()
     out["aci_rising_pct"] = pct(hits[groups["rising"]].mean())
     out["aci_not_rising_pct"] = pct(hits[~groups["rising"]].mean())
-    months = pd.Series(r <= f.qhat, index=t.index).groupby(t.index.month).mean()
+    months = pd.Series(r <= f.qhat, index=t.index).groupby(dates(t).month).mean()
     out["month_min_pct"] = pct(months.min(), 0)
-    out["month_min"] = int(months.idxmin())
+    out["month_min"] = int(months.index.to_numpy()[months.argmin()])
     out["month_max_pct"] = pct(months.max(), 0)
     out["mondrian"], by_month = mondrian(f, t, r, groups["rising"])
     return out, months, by_month, stats
@@ -531,13 +548,14 @@ def mondrian(
         The numbers, and the coverage in each month.
     """
     cal = period(f.d, CAL)
-    q_m = {m: conformal_quantile(f.s_cal[cal.index.month == m]) for m in range(1, 13)}
-    cov_m = pd.Series(r <= np.array([q_m[m] for m in t.index.month]), index=t.index)
-    by_m = cov_m.groupby(t.index.month).mean()
+    cal_month, test_month = dates(cal).month, dates(t).month
+    q_m = {m: conformal_quantile(f.s_cal[cal_month == m]) for m in range(1, 13)}
+    cov_m = pd.Series(r <= np.array([q_m[m] for m in test_month]), index=t.index)
+    by_m = cov_m.groupby(test_month).mean()
     numbers = {
         "overall_pct": pct(cov_m.mean()),
         "month_min_pct": pct(by_m.min(), 0),
-        "month_min": int(by_m.idxmin()),
+        "month_min": int(by_m.index.to_numpy()[by_m.argmin()]),
         "month_max_pct": pct(by_m.max(), 0),
         "rising_pct": pct(cov_m.to_numpy()[rise].mean()),
     }
@@ -785,7 +803,7 @@ def title_art_figure(f: Forecast, out_dir: Path) -> None:
     The river is the Sangamon's log flow through 2013; the band is the 90% interval around the
     forecast, as wide as the 1970s calibration made it.
     """
-    t = f.d[f.d.index.year == ART_YEAR]
+    t = f.d[dates(f.d).year == ART_YEAR]
     pred = design_matrix(t) @ f.w
     y = t["y"].to_numpy()
     c = title_art.Canvas(seed=11)
@@ -821,10 +839,9 @@ def record_figure(q: pd.Series, out_dir: Path) -> None:
     for (a, b), name, color in ((FIT, "fit", aml_style.PALETTE[0]),
                                 (CAL, "calibrate", aml_style.PALETTE[2]),
                                 (TEST, "test", aml_style.PALETTE[1])):  # fmt: skip
-        ax.axvspan(pd.Timestamp(f"{a}-01-01"), pd.Timestamp(f"{b}-12-31"), color=color,
-                   alpha=0.18, lw=0)  # fmt: skip
-        ax.text(pd.Timestamp(f"{a}-06-01"), 900, name, fontsize=12, color=color,
-                fontweight="bold")  # fmt: skip
+        start, end, label = mdates.datestr2num([f"{a}-01-01", f"{b}-12-31", f"{a}-06-01"])
+        ax.axvspan(start, end, color=color, alpha=0.18, lw=0)
+        ax.text(label, 900, name, fontsize=12, color=color, fontweight="bold")
     ax.set(yscale="log", ylabel="daily flow (m³/s)", ylim=(FLOOR_M3S, 2500))
     ax.xaxis.set_major_locator(mdates.YearLocator(20))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
@@ -840,7 +857,13 @@ def scores_figure(f: Forecast, out_dir: Path) -> None:
     s = f.s_cal
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     bins = np.linspace(0, np.quantile(s, 0.995), 50)
-    ax.hist(s[s <= f.qhat], bins=bins, color=aml_style.PALETTE[0], alpha=0.85, label="90% below")
+    ax.hist(
+        s[s <= f.qhat],
+        bins=bins.tolist(),
+        color=aml_style.PALETTE[0],
+        alpha=0.85,
+        label="90% below",
+    )
     ax.hist(s[s > f.qhat], bins=bins, color=aml_style.PALETTE[1], alpha=0.9, hatch="//",
             ec="white", label="10% above")  # fmt: skip
     ax.axvline(f.qhat, color=aml_style.INK, lw=1.8)
@@ -857,7 +880,7 @@ def halves_figure(covs: np.ndarray, out_dir: Path) -> None:
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     # Cover the whole sample, including unusually poor or good splits.
     bins = np.arange(np.floor(100 * covs.min()), np.ceil(100 * covs.max()) + 0.5, 0.5)
-    ax.hist(100 * covs, bins=bins, color=aml_style.PALETTE[0], alpha=0.85)
+    ax.hist(100 * covs, bins=bins.tolist(), color=aml_style.PALETTE[0], alpha=0.85)
     ax.axvline(100 * covs.mean(), color=aml_style.INK, lw=2)
     ax.axvline(90, color=aml_style.PALETTE[1], lw=1.6, ls="--")
     ax.text(100 * covs.mean() + 0.15, ax.get_ylim()[1] * 0.92, f"mean {100 * covs.mean():.1f}%",
@@ -869,7 +892,7 @@ def halves_figure(covs: np.ndarray, out_dir: Path) -> None:
 def yearly(f: Forecast) -> pd.Series:
     """Coverage of the 1970s interval in each year of 2000-2025."""
     t = period(f.d, TEST)
-    return pd.Series(f.scores(t) <= f.qhat, index=t.index).groupby(t.index.year).mean()
+    return pd.Series(f.scores(t) <= f.qhat, index=t.index).groupby(dates(t).year).mean()
 
 
 def one_year(f: Forecast, by_year: pd.Series) -> dict[str, object]:
@@ -887,7 +910,7 @@ def one_year(f: Forecast, by_year: pd.Series) -> dict[str, object]:
         range in the 1970s and over all nine decades.
     """
     r = f.scores(f.d)
-    yr = np.asarray(f.d.index.year)
+    yr = np.asarray(dates(f.d).year)
     loyo: dict[int, list[float]] = {}
     for dec0 in OUT_OF_FIT:
         for y0 in range(dec0, dec0 + 10):
@@ -897,7 +920,7 @@ def one_year(f: Forecast, by_year: pd.Series) -> dict[str, object]:
                 cov = float(np.mean(r[out] <= conformal_quantile(r[inside])))
                 loyo.setdefault(dec0, []).append(cov)
     pooled = [c for covs in loyo.values() for c in covs]
-    worst = int(by_year.idxmin())
+    worst = int(by_year.index.to_numpy()[by_year.argmin()])
     return {
         "worst_year": worst,
         "worst_pct": pct(by_year.min(), 0),
@@ -915,7 +938,7 @@ def one_year(f: Forecast, by_year: pd.Series) -> dict[str, object]:
 def years_figure(by_year: pd.Series, out_dir: Path) -> None:
     """Coverage of the 1970s interval, year by year, 2000-2025."""
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
-    worst = int(by_year.idxmin())
+    worst = int(by_year.index.to_numpy()[by_year.argmin()])
     colors = [aml_style.PALETTE[1] if y == worst else aml_style.PALETTE[0] for y in by_year.index]
     ax.bar(by_year.index, 100 * by_year.to_numpy(), color=colors)
     ax.axhline(90, color=aml_style.INK, lw=1.4, ls="--")
@@ -960,7 +983,8 @@ def rolling(cov_fixed: pd.Series, aci: pd.Series) -> tuple[dict[str, object], pd
         }
     )
     full = roll.dropna()
-    before, after = full[full.index.year < TEST[0]], full[full.index.year >= TEST[0]]
+    year = dates(full).year
+    before, after = full.loc[year < TEST[0]], full.loc[year >= TEST[0]]
     return {
         "years": ROLL_YEARS,
         "first_day": str(full.index[0].date()),
@@ -968,8 +992,8 @@ def rolling(cov_fixed: pd.Series, aci: pd.Series) -> tuple[dict[str, object], pd
         "fixed_max_pct": rnd(full["fixed"].max(), 1),
         "aci_min_pct": rnd(full["aci"].min(), 1),
         "aci_max_pct": rnd(full["aci"].max(), 1),
-        "fixed_dip_before_2000": int(before["fixed"].idxmin().year),
-        "fixed_dip_since_2000": int(after["fixed"].idxmin().year),
+        "fixed_dip_before_2000": int(dates(before).year[before["fixed"].argmin()]),
+        "fixed_dip_since_2000": int(dates(after).year[after["fixed"].argmin()]),
     }, roll
 
 

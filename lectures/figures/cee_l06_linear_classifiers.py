@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
-from typing import Final
+from typing import Final, NotRequired, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -113,7 +113,7 @@ def encode(d: pd.DataFrame, scaler: StandardScaler) -> np.ndarray:
     Returns:
         The standardized inputs ``z``, shape ``(len(d), len(INPUTS))``, float64.
     """
-    Z = scaler.transform(d[INPUTS].to_numpy(np.float64))
+    Z = np.asarray(scaler.transform(d[INPUTS].to_numpy(np.float64)))
     assert Z.shape == (len(d), len(INPUTS)), Z.shape
     return Z
 
@@ -177,7 +177,14 @@ def predict_proba(w: np.ndarray, Z: np.ndarray) -> np.ndarray:
     return expit(w[0] + Z @ w[1:])
 
 
-def fit_unpenalized(X: np.ndarray, y: np.ndarray, **kw: object) -> LogisticRegression:
+def fit_unpenalized(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    solver: str = "newton-cholesky",
+    tol: float = 1e-4,
+    max_iter: int = 100,
+) -> LogisticRegression:
     """scikit-learn's unpenalized logistic regression (``C=np.inf``), Newton-Cholesky by default.
 
     scikit-learn 1.8 deprecates ``penalty=None`` in favor of ``C=np.inf``, then warns that
@@ -187,17 +194,19 @@ def fit_unpenalized(X: np.ndarray, y: np.ndarray, **kw: object) -> LogisticRegre
     Args:
         X: Inputs, shape ``(n, d)``.
         y: Labels in {0, 1}, shape ``(n,)``.
-        **kw: Other ``LogisticRegression`` options (``solver``, ``tol``, ``max_iter``).
+        solver: Optimization method for the reference fit.
+        tol: Convergence tolerance.
+        max_iter: Maximum solver iterations.
 
     Returns:
         The fitted model.
     """
-    kw = {"solver": "newton-cholesky"} | kw
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", message="Setting penalty=None will ignore", category=UserWarning
         )
-        return LogisticRegression(C=np.inf, **kw).fit(X, y)  # type: ignore[arg-type]
+        model = LogisticRegression(C=np.inf, solver=solver, tol=tol, max_iter=max_iter)
+        return model.fit(X, y)
 
 
 def _thresholds(a: np.ndarray) -> np.ndarray:
@@ -355,7 +364,7 @@ def log_odds_figure(tr: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     ax.plot(rating, logit, "o", color=aml_style.PALETTE[0], markersize=9, label="training data")
     ax.plot(
         grid,
-        lr.intercept_[0] + lr.coef_[0, 0] * grid,
+        np.asarray(lr.intercept_).item() + lr.coef_[0, 0] * grid,
         "--",
         color=aml_style.PALETTE[1],
         label="straight line in log-odds",
@@ -445,7 +454,53 @@ def verify(Z: np.ndarray, y: np.ndarray, Zv: np.ndarray, yv: np.ndarray) -> dict
     }
 
 
-def thresholds(p: np.ndarray, y: np.ndarray, rating: np.ndarray) -> dict[str, object]:
+class OperatingPoint(TypedDict):
+    """Fractions flagged and caught at one operating point, in percent."""
+
+    flagged_pct: float
+    caught_pct: float
+
+
+class RatingRule(OperatingPoint):
+    """Coverage for the rating-5 rule and the model at the same budget."""
+
+    caught: int
+    model_caught_pct_same_share: float
+
+
+class CostPoint(OperatingPoint):
+    """Performance at the cost-based threshold and retrospective alternatives."""
+
+    threshold: float
+    caught: int
+    missed: int
+    cost: float
+    best_threshold_hindsight: float
+    within_002_of_best: list[float]
+    best_cost_hindsight: float
+    cost_flag_none: float
+    cost_flag_all: float
+    cost_rule: float
+    cost_at_half: float
+
+
+class Thresholds(TypedDict):
+    """Held-out performance of the model and fixed decision rules."""
+
+    accuracy_flag_none: float
+    accuracy_at_half: float
+    flagged_at_half: int
+    caught_at_half: int
+    max_p: float
+    turned_poor: int
+    bridges: int
+    per_ratio: dict[str, CostPoint]
+    rule: RatingRule
+    rule_5_6: OperatingPoint
+    model_minus_rule: NotRequired[dict[str, object]]
+
+
+def thresholds(p: np.ndarray, y: np.ndarray, rating: np.ndarray) -> Thresholds:
     """Accuracy, the 0.5 threshold, the cost thresholds, and the rules, on the test period.
 
     Args:
@@ -458,16 +513,9 @@ def thresholds(p: np.ndarray, y: np.ndarray, rating: np.ndarray) -> dict[str, ob
         flags, catches, and costs, the best threshold in hindsight, and the baselines' costs;
         the rule "flag every 5" and the rule "flag every 5 or 6".
     """
-    out: dict[str, object] = {
-        "accuracy_flag_none": pct(1 - y.mean(), 2),
-        "accuracy_at_half": pct(((p > 0.5) == y).mean(), 2),
-        "flagged_at_half": int((p > 0.5).sum()),
-        "caught_at_half": int(((p > 0.5) & (y == 1)).sum()),
-        "max_p": rnd(p.max(), 3),
-        "turned_poor": int(y.sum()),
-        "bridges": int(len(y)),
-    }
-    per_r = {}
+    if not len(y) or not np.any(y == 1):
+        raise ValueError("recall requires at least one bridge that turned poor")
+    per_r: dict[str, CostPoint] = {}
     for r in RATIOS:
         t = 1 / (1 + r)
         flag = p > t
@@ -491,20 +539,30 @@ def thresholds(p: np.ndarray, y: np.ndarray, rating: np.ndarray) -> dict[str, ob
             "cost_rule": rnd(expected_cost(rating == 5, y, r), 3),
             "cost_at_half": rnd(expected_cost(p > 0.5, y, r), 3),
         }
-    out["per_ratio"] = per_r
     rule = rating == 5
-    out["rule"] = {
+    rating_rule: RatingRule = {
         "flagged_pct": pct(rule.mean()),
         "caught": int((rule & (y == 1)).sum()),
         "caught_pct": pct((rule & (y == 1)).sum() / y.sum()),
         "model_caught_pct_same_share": pct(caught_at_share(p, y, rule.mean())),
     }
     rule56 = rating <= 6
-    out["rule_5_6"] = {
+    both_ratings: OperatingPoint = {
         "flagged_pct": pct(rule56.mean()),
         "caught_pct": pct((rule56 & (y == 1)).sum() / y.sum()),
     }
-    return out
+    return {
+        "accuracy_flag_none": pct(1 - y.mean(), 2),
+        "accuracy_at_half": pct(((p > 0.5) == y).mean(), 2),
+        "flagged_at_half": int((p > 0.5).sum()),
+        "caught_at_half": int(((p > 0.5) & (y == 1)).sum()),
+        "max_p": rnd(p.max(), 3),
+        "turned_poor": int(y.sum()),
+        "bridges": int(len(y)),
+        "per_ratio": per_r,
+        "rule": rating_rule,
+        "rule_5_6": both_ratings,
+    }
 
 
 def county_draws(num: np.ndarray, den: np.ndarray, county: np.ndarray, stream: int) -> np.ndarray:
@@ -905,9 +963,7 @@ def svm(
     }
 
 
-def dial_figure(
-    p: np.ndarray, y: np.ndarray, th: dict[str, object], out_dir: Path
-) -> dict[str, float]:
+def dial_figure(p: np.ndarray, y: np.ndarray, th: Thresholds, out_dir: Path) -> dict[str, float]:
     """Share caught against share flagged: the model's whole curve, the rule's two points.
 
     Args:
@@ -927,7 +983,7 @@ def dial_figure(
     all_caught = share[int(np.argmax(caught >= 1))]
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     ax.plot(100 * share, 100 * caught, "-", color=aml_style.PALETTE[0], label="model")
-    per_r = th["per_ratio"]  # type: ignore[index]
+    per_r = th["per_ratio"]
     for i, r in enumerate(RATIOS):
         c = per_r[str(r)]
         ax.plot(
@@ -946,7 +1002,7 @@ def dial_figure(
             fontsize=12,
             color=aml_style.PALETTE[1],
         )
-    rule, rule56 = th["rule"], th["rule_5_6"]  # type: ignore[index]
+    rule, rule56 = th["rule"], th["rule_5_6"]
     ax.plot(
         [rule["flagged_pct"], rule56["flagged_pct"]],
         [rule["caught_pct"], rule56["caught_pct"]],
@@ -977,7 +1033,22 @@ def dial_figure(
     return {"caught_at_90_flagged_pct": pct(at_90), "flagged_to_catch_all_pct": pct(all_caught)}
 
 
-def by_owner(test: pd.DataFrame, p: np.ndarray) -> dict[str, object]:
+class OwnerResult(TypedDict):
+    """Reported owner statistics and the unrounded recall used in the chart."""
+
+    bridges: int
+    inventory_pct: float
+    turned_poor: int
+    poor_pct: float
+    mean_p_pct: float
+    rated_5_pct: float
+    flagged_pct: float
+    caught_pct: float
+    missed: int
+    _caught: float
+
+
+def by_owner(test: pd.DataFrame, p: np.ndarray) -> dict[str, OwnerResult]:
     """Share caught at the r = R threshold, by owner (Item 22); other owner codes in one row.
 
     Lecture 27's notebook reads ``by_owner[<owner>]["caught_pct"]``: keep that key.
@@ -996,9 +1067,10 @@ def by_owner(test: pd.DataFrame, p: np.ndarray) -> dict[str, object]:
     owner = test["owner"].to_numpy()
     masks = {name: owner == code for code, name in OWNERS.items()}
     masks["other owners"] = ~np.isin(owner, list(OWNERS))
-    out = {}
+    out: dict[str, OwnerResult] = {}
     for name, m in masks.items():
-        assert y[m].sum() > 0, name  # the caught share divides by it
+        if not np.any(y[m] == 1):
+            raise ValueError(f"cannot report recall for {name} without positive cases")
         caught = (flag[m] & (y[m] == 1)).sum() / y[m].sum()
         out[name] = {
             "bridges": int(m.sum()),
@@ -1154,8 +1226,8 @@ def trace(test: pd.DataFrame, Zt: np.ndarray, w: np.ndarray, tr: pd.DataFrame) -
         return x
 
     scaler2 = StandardScaler().fit(recode(tr))
-    w2, _ = fit_logistic(scaler2.transform(recode(tr)), tr["poor_next"].to_numpy())
-    Zt2 = scaler2.transform(recode(test))
+    w2, _ = fit_logistic(np.asarray(scaler2.transform(recode(tr))), tr["poor_next"].to_numpy())
+    Zt2 = np.asarray(scaler2.transform(recode(test)))
     p_gap = float(np.max(np.abs(predict_proba(w2, Zt2) - predict_proba(w, Zt))))
     assert p_gap < 1e-9, p_gap  # the same model, coded differently
     old, terms = w[1:] * Zt[i], w2[1:] * Zt2[i]
@@ -1231,12 +1303,13 @@ def post_hoc(
     p_platt = platt.predict_proba(logit(p)[:, None])[:, 1]
     x_va = va[INPUTS].to_numpy(np.float64)
     scaler_va = StandardScaler().fit(x_va)
+    z_va = np.asarray(scaler_va.transform(x_va))
     try:  # quasi-separation: see fit_logistic's Raises
-        fit_logistic(scaler_va.transform(x_va), yv)
+        fit_logistic(z_va, yv)
         listing_converges = True
     except RuntimeError:
         listing_converges = False
-    refit = fit_unpenalized(scaler_va.transform(x_va), yv, tol=1e-12, max_iter=200)
+    refit = fit_unpenalized(z_va, yv, tol=1e-12, max_iter=200)
     p_refit = refit.predict_proba(scaler_va.transform(te[INPUTS].to_numpy(np.float64)))[:, 1]
     later = transitions(df, LATER_START)
     yl, pl = later["poor_next"].to_numpy(), predict_proba(w, encode(later, scaler))
@@ -1326,22 +1399,30 @@ def write_tex(tr: dict[str, object], summary: dict[str, object], out_dir: Path) 
     }
     train = summary["train"]
     assert isinstance(train, dict)
-    macros = {
+
+    def bridge_value(key: str, spec: str = "") -> str:
+        """Format an integer field from the worked bridge without coercing strings."""
+        value = tr[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"expected an integer bridge field for {key}")
+        return tex_num(value, spec)
+
+    macros: dict[str, str] = {
         "NTrain": tex_num(train["bridges"], ","),
         "NInputs": tex_num(len(INPUTS)),
-        "BBuilt": tex_num(tr["built"]),
+        "BBuilt": bridge_value("built"),
         "NRest": tex_num(len(INPUTS) - 3),
-        "BADT": tex_num(tr["adt"], ","),
-        "BDeck": tex_num(tr["deck"]),
-        "BSuper": tex_num(tr["superstructure"]),
-        "BSub": tex_num(tr["substructure"]),
-        "BRating": tex_num(tr["rating"]),
-        "BLater": tex_num(tr["rating_2024"]),
+        "BADT": bridge_value("adt", ","),
+        "BDeck": bridge_value("deck"),
+        "BSuper": bridge_value("superstructure"),
+        "BSub": bridge_value("substructure"),
+        "BRating": bridge_value("rating"),
+        "BLater": bridge_value("rating_2024"),
         "WZero": tex_num(raw["intercept"], ".2f"),
     }
     for k, (n, z, t) in zip("ABC", top, strict=True):
         macros |= {
-            f"TName{k}": names.get(n, n),
+            f"TName{k}": names.get(n, str(n)),
             f"TZ{k}": tex_num(z, "+.2f"),
             f"TTerm{k}": tex_num(t, "+.2f"),
         }
@@ -1467,7 +1548,7 @@ def sheet_figure(tr: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     ax2.set_title("age barely tilts the line", loc="left", fontsize=13)
     fig.subplots_adjust(wspace=0.25)
     aml_style.save(fig, out_dir, "sheet")
-    b0, b_r, b_a = lr.intercept_[0], lr.coef_[0, 0], lr.coef_[0, 1]
+    b0, b_r, b_a = np.asarray(lr.intercept_).item(), lr.coef_[0, 0], lr.coef_[0, 1]
     ages = {"age0": 0, f"age{SHEET_AGE_MAX}": SHEET_AGE_MAX}
     return {
         "weights": [rnd(b0, 3), rnd(b_r, 3), rnd(b_a, 3)],
@@ -1521,7 +1602,7 @@ def newton_figure(tr: pd.DataFrame, out_dir: Path) -> dict[str, object]:
             lw=2.2, ms=6, zorder=5)  # fmt: skip
     ax.set_xlabel("intercept", labelpad=6, fontsize=12)
     ax.set_ylabel("slope (per sd)", labelpad=6, fontsize=12)
-    ax.set_zticks([0.2, 0.6, 1.0])
+    ax.set(zticks=[0.2, 0.6, 1.0])
     ax.set_title("cross-entropy: one bowl, no closed form", loc="left", fontsize=13)
     aml_style.style3d(ax, elev=32, azim=-50)
     ax2 = fig.add_subplot(1, 2, 2)
@@ -1607,8 +1688,12 @@ def p_hist_figure(p: np.ndarray, y: np.ndarray, out_dir: Path) -> None:
     """
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     bins = np.linspace(0, 0.55, 45)
-    ax.hist(p[y == 0], bins=bins, color=aml_style.MUTED, alpha=0.6, label="stayed above poor")
-    ax.hist(p[y == 1], bins=bins, color=aml_style.PALETTE[1], alpha=0.9, label="turned poor")
+    ax.hist(
+        p[y == 0], bins=bins.tolist(), color=aml_style.MUTED, alpha=0.6, label="stayed above poor"
+    )
+    ax.hist(
+        p[y == 1], bins=bins.tolist(), color=aml_style.PALETTE[1], alpha=0.9, label="turned poor"
+    )
     for t, name in ((0.5, "0.5"), (1 / (1 + R), "1/21")):
         ax.axvline(t, color=aml_style.INK, lw=1.6, ls="--" if t == 0.5 else "-")
         ax.text(t + 0.006, ax.get_ylim()[1] * 0.85, name, fontsize=13)
@@ -1639,7 +1724,7 @@ def cutpoints_figure(ordinal_out: dict[str, object], out_dir: Path) -> None:
     aml_style.save(fig, out_dir, "cutpoints")
 
 
-def owner_figure(owner: dict[str, object], out_dir: Path) -> None:
+def owner_figure(owner: dict[str, OwnerResult], out_dir: Path) -> None:
     """Share of the bridges that turned poor that the r = R threshold caught, by owner.
 
     Args:
@@ -1647,8 +1732,8 @@ def owner_figure(owner: dict[str, object], out_dir: Path) -> None:
         out_dir: The figure directory.
     """
     names = list(owner)
-    caught = [100 * owner[n]["_caught"] for n in names]  # type: ignore[index]
-    missed = [owner[n]["missed"] for n in names]  # type: ignore[index]
+    caught = [100 * owner[n]["_caught"] for n in names]
+    missed = [owner[n]["missed"] for n in names]
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     bars = ax.barh(names, caught, color=aml_style.PALETTE[0])
     text = [f"{c:.0f}% caught, {m} missed" for c, m in zip(caught, missed, strict=True)]
@@ -1681,6 +1766,8 @@ def main() -> None:
     bracket_figure(val_costs, out_dir)
     tr_ = trace(te, Zt, w, tr)
     other = (tr["material"] == "other").to_numpy()
+    ordinal_results = ordinal(Z, tr, Zt, te, p_bin=p, out_dir=out_dir)
+    owner_results = by_owner(te, p)
     numbers: dict[str, object] = {
         "data": summary,
         "dropped_test": dropped(df, w, scaler),
@@ -1703,11 +1790,11 @@ def main() -> None:
         "cost_curve": cost_curve,
         "validation_costs": val_costs,
         "floor_test": twin_floor(te, p),
-        "ordinal": ordinal(Z, tr, Zt, te, p_bin=p, out_dir=out_dir),
+        "ordinal": ordinal_results,
         "calibration": calibration(p_val, yv, p, yt, out_dir),
         "post_hoc": post_hoc(df, sets, w, scaler, p=p, p_val=p_val),
         "svm": svm(Z, y, Zv, yv, Zt=Zt, yt=yt, p_bin=p),
-        "by_owner": by_owner(te, p),
+        "by_owner": owner_results,
         "owner_gap": owner_gap(te, Zt, w, p),
         "attempt": attempt(te, p),
         "trace": tr_,
@@ -1722,8 +1809,8 @@ def main() -> None:
     cost_lines_figure(out_dir)
     losses_figure(out_dir)
     p_hist_figure(p, yt, out_dir)
-    cutpoints_figure(numbers["ordinal"], out_dir)
-    owner_figure(numbers["by_owner"], out_dir)
+    cutpoints_figure(ordinal_results, out_dir)
+    owner_figure(owner_results, out_dir)
     aml_style.thumbnails(out_dir, ("sheet", "cost_lines", "p_hist", "calibration"))
     write_numbers(numbers, out_dir)
     print(write_tex(tr_, summary, out_dir))

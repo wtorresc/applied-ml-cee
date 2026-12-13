@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import cee_l06_linear_classifiers as classifier
 import cee_l11_conformal_shift as river
 import cee_l20_time_series as series
 import cee_l28_ai_infrastructure as energy
@@ -19,6 +20,17 @@ import probes
 
 class ForecastTest(unittest.TestCase):
     """Forecasts may only use labels available before issue time."""
+
+    def test_invalid_calendar(self) -> None:
+        """Reject missing, reversed and duplicated labels before restoring daily spacing."""
+        for index in (
+            pd.RangeIndex(2),
+            pd.to_datetime(["2001-01-01", None]),
+            pd.to_datetime(["2001-01-02", "2001-01-01"]),
+            pd.to_datetime(["2001-01-01", "2001-01-01"]),
+        ):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                river.design(pd.Series([2.0, 3.0], index=index))
 
     def test_split_boundaries(self) -> None:
         """Missing rows must not change the gap measured in calendar days."""
@@ -166,3 +178,22 @@ class WindowTest(unittest.TestCase):
         for k in (True, 2.5, 0):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 series.setting_of({"model": "forest", "target": "change", "k": k})
+
+
+class ClassifierTest(unittest.TestCase):
+    """Check the denominator and cost assumptions in the screening example."""
+
+    def test_no_positives(self) -> None:
+        """A sample without any new poor ratings has undefined recall."""
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            classifier.thresholds(np.array([0.1, 0.2]), np.zeros(2), np.array([5, 6]))
+
+    def test_cost_threshold(self) -> None:
+        """The lecture uses a strict inequality and counts only newly poor bridges."""
+        p = np.array([1 / 21, 0.06, 0.09])
+        rates = classifier.thresholds(p, np.array([1, 1, 0]), np.array([5, 6, 7]))
+        point = rates["per_ratio"]["20"]
+        self.assertEqual(point["caught"], 1)
+        self.assertEqual(point["missed"], 1)
+        self.assertEqual(point["caught_pct"], 50.0)
+        self.assertEqual(point["flagged_pct"], 66.7)

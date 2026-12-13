@@ -18,6 +18,7 @@ import time
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
+from typing import SupportsFloat
 
 import numpy as np
 
@@ -140,7 +141,7 @@ def rmse(a: np.ndarray, b: np.ndarray) -> float:
 # Rounding and outputs
 
 
-def rnd(v: float, nd: int) -> float:
+def rnd(v: SupportsFloat, nd: int) -> float:
     """Round a number for ``numbers.json`` once, where it is produced.
 
     Args:
@@ -153,7 +154,7 @@ def rnd(v: float, nd: int) -> float:
     return round(float(v), nd) + 0.0
 
 
-def pct(v: float, nd: int = 1) -> float:
+def pct(v: SupportsFloat, nd: int = 1) -> float:
     """A share as a percentage, rounded.
 
     Args:
