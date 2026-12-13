@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 import bridges
+import buildings
 import sdnet
 
 
@@ -211,3 +212,22 @@ class DerivationTest(unittest.TestCase):
         self.assertAlmostEqual(derive_ltpp.rate(visits)["iri_rate"], 0.5)
         for invalid in (visits.iloc[:2], visits.assign(age=[3, 0, 2])):
             self.assertTrue(np.isnan(derive_ltpp.rate(invalid)["iri_rate"]))
+
+
+class BuildingTest(unittest.TestCase):
+    """Check the day mask and the completeness rule for electricity profiles."""
+
+    def test_day_selection(self) -> None:
+        """An array of integers selects positions and can repeat a day."""
+        hourly = np.ones((1, 2, 24))
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            buildings.typical_weekday(hourly, np.array([1, 1]))
+
+    def test_bad_hour_excludes_the_whole_day(self) -> None:
+        """Neither gaps nor infinite readings can contribute to the hourly average."""
+        hourly = np.ones((1, 3, 24))
+        hourly[0, 0, 5] = np.inf
+        hourly[0, 1, 6] = np.nan
+        profile, counts = buildings.typical_weekday(hourly, np.ones(3, dtype=bool))
+        np.testing.assert_array_equal(counts, [1])
+        np.testing.assert_array_equal(profile, np.ones((1, 24)))

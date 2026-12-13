@@ -77,8 +77,10 @@ def typical_weekday(kwh: np.ndarray, keep: np.ndarray) -> tuple[np.ndarray, np.n
     Returns:
         Profiles ``(B, 24)`` (zeros where no day qualifies) and the number of days used ``(B,)``.
     """
+    if keep.dtype != np.bool_ or keep.shape != (kwh.shape[1],):
+        raise ValueError("expected one boolean per metered day")
     sub = kwh[:, keep, :].astype(np.float64)  # the file stores float32: sum in float64
-    ok = ~np.isnan(sub).any(axis=2)  # complete days, (B, D_keep)
+    ok = np.all(np.isfinite(sub), axis=2)  # complete days, (B, D_keep)
     n = ok.sum(axis=1)
     prof = np.where(ok[..., None], sub, 0.0).sum(axis=1) / np.maximum(n, 1)[:, None]
     assert prof.shape == (len(kwh), 24), prof.shape
@@ -111,7 +113,7 @@ def build_portfolio(
         n17 >= MIN_COMPLETE * (weekday & (year == 2017)).sum()
     )
     positive = (P16.min(axis=1) > 0) & (P17.min(axis=1) > 0)
-    complete = ~np.isnan(kwh).any(axis=2)
+    complete = np.all(np.isfinite(kwh), axis=2)
     flat_day = np.ptp(np.where(complete[..., None], kwh, 0.0), axis=2) == 0  # one value all day
     flat_share = (flat_day & complete).sum(axis=1) / np.maximum(complete.sum(axis=1), 1)
     hourly = flat_share < 0.5

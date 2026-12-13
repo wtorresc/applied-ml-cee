@@ -239,8 +239,10 @@ def _(MIN_COMPLETE, Path, dataclass, mo, np, pd):
         Returns:
             Profiles ``(B, 24)`` and the number of days averaged ``(B,)``.
         """
+        if keep.dtype != np.bool_ or keep.shape != (kwh.shape[1],):
+            raise ValueError("expected one boolean per metered day")
         sub = kwh[:, keep, :].astype(np.float64)  # the file stores float32: sum in float64
-        ok = ~np.isnan(sub).any(axis=2)
+        ok = np.all(np.isfinite(sub), axis=2)
         n = ok.sum(axis=1)
         prof = np.where(ok[..., None], sub, 0.0).sum(axis=1) / np.maximum(n, 1)[:, None]
         assert prof.shape == (len(kwh), 24), prof.shape
@@ -263,7 +265,7 @@ def _(MIN_COMPLETE, Path, dataclass, mo, np, pd):
             n17 >= MIN_COMPLETE * (weekday & (year == 2017)).sum()
         )
         positive = (P16.min(axis=1) > 0) & (P17.min(axis=1) > 0)
-        complete = ~np.isnan(kwh).any(axis=2)
+        complete = np.all(np.isfinite(kwh), axis=2)
         flat_day = np.ptp(np.where(complete[..., None], kwh, 0.0), axis=2) == 0
         flat_share = (flat_day & complete).sum(axis=1) / np.maximum(complete.sum(axis=1), 1)
         hourly = flat_share < 0.5
@@ -327,7 +329,7 @@ def _(mo):
 @app.cell
 def _(kwh, names, np, pd, pf):
     # Every perfectly flat day of every building in the file, against the eligible buildings.
-    _complete = ~np.isnan(kwh).any(axis=2)
+    _complete = np.all(np.isfinite(kwh), axis=2)
     _flat = np.ptp(np.where(_complete[..., None], kwh, 0.0), axis=2) == 0
     _share = (_flat & _complete).sum(axis=1) / np.maximum(_complete.sum(axis=1), 1)
     _daily = pd.Series(names[_share >= 0.5]).str.split("_").str[0].value_counts()
