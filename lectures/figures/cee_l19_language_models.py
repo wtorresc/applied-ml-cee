@@ -276,14 +276,19 @@ QUESTIONS = (
 # ---------------------------------------------------------------- the models
 
 
+def _prepare_model(model: torch.nn.Module) -> None:
+    """Move all parameters to the experiment device and disable training-time dropout."""
+    model.to(DEVICE)
+    model.eval()
+
+
 def _causal_model(model: object) -> transformers.PreTrainedModel:
     """Check a loaded decoder before moving its weights to the experiment device."""
     if not isinstance(model, transformers.PreTrainedModel) or not isinstance(
         model, transformers.GenerationMixin
     ):
         raise TypeError("expected a pretrained model capable of text generation")
-    model.to(device=DEVICE)
-    model.eval()
+    _prepare_model(model)
     return model
 
 
@@ -837,19 +842,53 @@ def alone_logprobs(
     return np.array(out)
 
 
+class Trial(TypedDict):
+    """Event classification on the same held-out reports for one labelled draw."""
+
+    accuracy: float
+    balanced: float
+
+
+class PromptTrial(Trial):
+    """The outcome of one prompt, including counts before and after restricting to digits."""
+
+    digit_on_top: float
+    predicted: dict[str, int]
+    confusion: list[list[int]]
+    prompt_tokens: int
+    seconds: float
+
+
+type PromptDraws = dict[str, list[PromptTrial]]
+
+
+class FullProbe(Trial):
+    """The full-pool baseline, including the exact number of training reports."""
+
+    reports: int
+
+
+@dataclass(frozen=True)
+class ProbeResults:
+    """The matched draws and the separate probe fitted to the full training pool."""
+
+    draws: dict[str, list[Trial]]
+    full: FullProbe
+
+
 def event_coding(
     tok: transformers.PreTrainedTokenizerBase,
     model: transformers.PreTrainedModel,
     pool: pd.DataFrame,
     test: pd.DataFrame,
-) -> dict[str, object]:
+) -> tuple[PromptDraws, dict[str, object]]:
     """Qwen codes the test reports with 0, 1, 3, 10, or 30 examples per type in the prompt."""
     labels = np.array(list(EVENTS))
     y = test["type"].to_numpy()
-    out: dict[str, object] = {}
+    draws: PromptDraws = {}
     checks = []
     for k in SHOTS:
-        runs = []
+        runs: list[PromptTrial] = []
         for seed in SHOT_SEEDS if k else (0,):
             t0 = time.perf_counter()
             ex = pool.iloc[draw(pool, k, seed)] if k else pool.iloc[[]]
@@ -880,7 +919,8 @@ def event_coding(
                 f"({runs[-1]['seconds']:.0f} s)",
                 flush=True,
             )
-        out[str(k)] = runs
+        draws[str(k)] = runs
+    out: dict[str, object] = {}
     out["cache_check"] = {
         "max_abs_diff": max(c["max_abs_diff"] for c in checks),
         "same_answers": all(c["same_answers"] for c in checks),
@@ -895,7 +935,7 @@ def event_coding(
         tok(event_prompt(tok, every, test["text"][0]), add_special_tokens=False)["input_ids"]
     )
     out["context_tokens"] = context_length(model)
-    return out
+    return draws, out
 
 
 def list_order(
@@ -946,7 +986,7 @@ def embed(
 
 def probe_coding(
     pool_emb: np.ndarray, test_emb: np.ndarray, pool: pd.DataFrame, test: pd.DataFrame
-) -> dict[str, object]:
+) -> ProbeResults:
     """A logistic probe on BGE embeddings with k labelled reports per type, and with all.
 
     Draws use the same seeds as the prompts, so k = 1, 3, 10, and 30 see the very same
@@ -955,7 +995,7 @@ def probe_coding(
     """
     y = test["type"].to_numpy()
 
-    def fit(rows: np.ndarray) -> dict[str, float]:
+    def fit(rows: np.ndarray) -> Trial:
         clf = LogisticRegression(
             C=1.0, l1_ratio=0.0, solver="lbfgs", class_weight="balanced", max_iter=5000
         )
@@ -965,11 +1005,9 @@ def probe_coding(
             "balanced": float(balanced_accuracy_score(y, pred)),
         }
 
-    out: dict[str, object] = {
-        str(k): [fit(draw(pool, k, s)) for s in SHOT_SEEDS] for k in PROBE_SHOTS
-    }
-    out["all"] = fit(np.arange(len(pool))) | {"reports": len(pool)}
-    return out
+    draws = {str(k): [fit(draw(pool, k, s)) for s in SHOT_SEEDS] for k in PROBE_SHOTS}
+    full = fit(np.arange(len(pool)))
+    return ProbeResults(draws, FullProbe(**full, reports=len(pool)))
 
 
 def spread(values: list[float]) -> dict[str, float]:
@@ -977,22 +1015,24 @@ def spread(values: list[float]) -> dict[str, float]:
     return {"median": float(np.median(values)), "min": min(values), "max": max(values)}
 
 
-def coding_summary(icl: dict[str, object], probe: dict[str, object]) -> dict[str, object]:
+def coding_summary(icl: PromptDraws, probe: ProbeResults) -> dict[str, object]:
     """Each setting's spread over draws, and the probe against the prompt draw by draw.
 
     ``paired`` holds, for each k both methods ran, the probe's balanced accuracy minus the
     prompt's on the same drawn examples, one value per draw.
     """
     out = {}
-    for name, res, ks in (("prompt", icl, SHOTS), ("probe", probe, PROBE_SHOTS)):
+    for name, res, ks in (("prompt", icl, SHOTS), ("probe", probe.draws, PROBE_SHOTS)):
         for k in ks:
             out[f"{name}_{k}"] = {
-                m: spread([r[m] for r in res[str(k)]]) for m in ("balanced", "accuracy")
+                "balanced": spread([r["balanced"] for r in res[str(k)]]),
+                "accuracy": spread([r["accuracy"] for r in res[str(k)]]),
             }
     both = [k for k in SHOTS if k in PROBE_SHOTS]
     out["paired"] = {
         str(k): [
-            b["balanced"] - a["balanced"] for a, b in zip(icl[str(k)], probe[str(k)], strict=True)
+            b["balanced"] - a["balanced"]
+            for a, b in zip(icl[str(k)], probe.draws[str(k)], strict=True)
         ]
         for k in both
     }
@@ -1250,6 +1290,34 @@ def outcome(q: Question, text: str, gold: list[str], decline: re.Pattern[str] = 
     return "correct" if set(SECTION_ID.findall(text)) & set(gold) else "number only"
 
 
+class QuestionResult(TypedDict):
+    """One retrieval result paired with answers from memory and with excerpts."""
+
+    question: str
+    answerable: bool
+    gold: list[str]
+    retrieved: list[str]
+    chunks: list[int]
+    scores: list[float]
+    hit: bool
+    gold_rank: int | None
+    evidence_ranks: list[int]
+    closed: str
+    closed_outcome: str
+    closed_cited: list[str]
+    closed_quotes_rule: bool
+    closed_added: list[str]
+    closed_tokens: int
+    closed_stopped: bool
+    rag: str
+    rag_outcome: str
+    rag_cited: list[str]
+    rag_quotes_rule: bool
+    rag_added: list[str]
+    rag_tokens: int
+    rag_stopped: bool
+
+
 def question_answering(
     tok: transformers.PreTrainedTokenizerBase,
     model: transformers.PreTrainedModel,
@@ -1258,7 +1326,7 @@ def question_answering(
     texts: list[str],
     starts: np.ndarray,
     scores: np.ndarray,
-) -> list[dict[str, object]]:
+) -> list[QuestionResult]:
     """Each question answered from memory and from the top five excerpts (BGE).
 
     Retrieval is recorded by section (``hit``, ``gold_rank``: an excerpt of a section that
@@ -1274,7 +1342,7 @@ def question_answering(
         context = "\n\n".join(texts[j] for j in top)
         closed = answer(tok, model, q.text)
         rag = answer(tok, model, f"Excerpts from the MUTCD:\n\n{context}\n\nQuestion: {q.text}")
-        row: dict[str, object] = {
+        row: QuestionResult = {
             "question": q.text,
             "answerable": q.evidence is not None,
             "gold": gold,
@@ -1286,15 +1354,21 @@ def question_answering(
             "evidence_ranks": [
                 r + 1 for r, j in enumerate(top) if q.evidence and q.evidence in texts[j]
             ],
+            "closed": closed["text"],
+            "closed_outcome": outcome(q, closed["text"], gold),
+            "closed_cited": SECTION_ID.findall(closed["text"]),
+            "closed_quotes_rule": quotes_rule(q, closed["text"]),
+            "closed_added": added_numbers(closed["text"], q.text),
+            "closed_tokens": closed["tokens"],
+            "closed_stopped": closed["stopped"],
+            "rag": rag["text"],
+            "rag_outcome": outcome(q, rag["text"], gold),
+            "rag_cited": SECTION_ID.findall(rag["text"]),
+            "rag_quotes_rule": quotes_rule(q, rag["text"]),
+            "rag_added": added_numbers(rag["text"], q.text),
+            "rag_tokens": rag["tokens"],
+            "rag_stopped": rag["stopped"],
         }
-        for mode, a in (("closed", closed), ("rag", rag)):
-            row[mode] = a["text"]
-            row[f"{mode}_outcome"] = outcome(q, a["text"], gold)
-            row[f"{mode}_cited"] = SECTION_ID.findall(a["text"])
-            row[f"{mode}_quotes_rule"] = quotes_rule(q, a["text"])
-            row[f"{mode}_added"] = added_numbers(a["text"], q.text)
-            row[f"{mode}_tokens"] = a["tokens"]
-            row[f"{mode}_stopped"] = a["stopped"]
         out.append(row)
         print(f"  [{len(out)}] {row['closed_outcome']} / {row['rag_outcome']}", flush=True)
     return out
@@ -1307,7 +1381,7 @@ KINDS = {
 
 
 def tally(
-    qa: list[dict[str, object]], decline: re.Pattern[str] = DECLINE
+    qa: list[QuestionResult], decline: re.Pattern[str] = DECLINE
 ) -> dict[str, dict[str, int]]:
     """Counts of each outcome, from memory and with excerpts, answerable or not.
 
@@ -1326,9 +1400,15 @@ def tally(
     by_text = {q.text: q for q in QUESTIONS}
     out = {}
     for mode in ("closed", "rag"):
-        scored = [outcome(by_text[r["question"]], r[mode], r["gold"], decline) for r in qa]
-        if decline is DECLINE:
-            assert scored == [r[f"{mode}_outcome"] for r in qa], mode
+        scored = []
+        for row in qa:
+            question = by_text[row["question"]]
+            text = row["closed"] if mode == "closed" else row["rag"]
+            recorded = row["closed_outcome"] if mode == "closed" else row["rag_outcome"]
+            score = outcome(question, text, row["gold"], decline)
+            if decline is DECLINE and score != recorded:
+                raise ValueError(f"{mode} score does not match the recorded outcome")
+            scored.append(score)
         for kind, kinds in KINDS.items():
             rows = [
                 (o, r)
@@ -1338,10 +1418,14 @@ def tally(
             out[f"{mode}_{kind}"] = {k: sum(o == k for o, _ in rows) for k in kinds}
             out[f"{mode}_{kind}_extra"] = {
                 "declined_with_numbers": sum(
-                    o == "declined" and bool(r[f"{mode}_added"]) for o, r in rows
+                    o == "declined"
+                    and bool(r["closed_added"] if mode == "closed" else r["rag_added"])
+                    for o, r in rows
                 ),
                 "number_only_quotes_rule": sum(
-                    o == "number only" and r[f"{mode}_quotes_rule"] for o, r in rows
+                    o == "number only"
+                    and (r["closed_quotes_rule"] if mode == "closed" else r["rag_quotes_rule"])
+                    for o, r in rows
                 ),
             }
     return out
@@ -1458,11 +1542,11 @@ def bits_figure(
     aml_style.save(fig, out_dir, "bits")
 
 
-def coding_figure(icl: dict[str, object], probe: dict[str, object], out_dir: Path) -> None:
+def coding_figure(icl: PromptDraws, probe: ProbeResults, out_dir: Path) -> None:
     """Balanced accuracy against labelled examples per type: prompts and probes."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     ks = list(PROBE_SHOTS)
-    vals = [[r["balanced"] for r in probe[str(k)]] for k in ks]
+    vals = [[r["balanced"] for r in probe.draws[str(k)]] for k in ks]
     ax.fill_between(
         ks, [min(v) for v in vals], [max(v) for v in vals], color=aml_style.PALETTE[0], alpha=0.15
     )
@@ -1476,12 +1560,12 @@ def coding_figure(icl: dict[str, object], probe: dict[str, object], out_dir: Pat
     )
     ax.plot(
         [400],
-        [probe["all"]["balanced"]],
+        [probe.full["balanced"]],
         marker="s",
         ms=9,
         ls="",
         color=aml_style.NAVY,
-        label=f"probe, all {probe['all']['reports']:,} training reports",
+        label=f"probe, all {probe.full['reports']:,} training reports",
     )
     xs = [max(k, 0.5) for k in SHOTS]
     v = [[r["balanced"] for r in icl[str(k)]] for k in SHOTS]
@@ -1515,7 +1599,7 @@ def coding_figure(icl: dict[str, object], probe: dict[str, object], out_dir: Pat
     aml_style.save(fig, out_dir, "coding")
 
 
-def zero_shot_figure(icl: dict[str, object], test: pd.DataFrame, out_dir: Path) -> None:
+def zero_shot_figure(icl: PromptDraws, test: pd.DataFrame, out_dir: Path) -> None:
     """How the test reports' types are spread, and how the prompts' answers are spread."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     x = np.arange(len(EVENTS))
@@ -1740,17 +1824,22 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
     bits_figure(ft, unigram, losses["qwen_base"], ratio, out_dir)
 
 
-def embeddings(
-    df: pd.DataFrame, numbers: dict[str, object]
-) -> tuple[
-    pd.DataFrame, pd.DataFrame, dict[str, tuple[str, str]], list[str], np.ndarray, np.ndarray
-]:
-    """BGE: the probes on the construction reports, and retrieval over the MUTCD.
+@dataclass(frozen=True)
+class EmbeddingStudy:
+    """Report splits, probe results and manual retrieval inputs for the Qwen experiments."""
 
-    Returns:
-        The coding pool and test reports, the manual's sections, its excerpts and their
-        sections' first indices, and the 22 questions' cosines with every excerpt.
-    """
+    pool: pd.DataFrame
+    test: pd.DataFrame
+    probe: ProbeResults
+    retrieval: Retrieval
+    sections: dict[str, tuple[str, str]]
+    texts: list[str]
+    starts: np.ndarray
+    scores: np.ndarray
+
+
+def embeddings(df: pd.DataFrame, numbers: dict[str, object]) -> EmbeddingStudy:
+    """Fit the probes and score the manual excerpts with BGE."""
     pool, test = construction(df)
     built = df[df["naics"].str.startswith("23")]
     numbers["coding_data"] = {
@@ -1763,18 +1852,20 @@ def embeddings(
         "median_words": float(test["text"].str.count(r"\S+").median()),
     }
     b_tok = transformers.AutoTokenizer.from_pretrained(BGE, revision=BGE_REVISION)
-    bge = transformers.AutoModel.from_pretrained(BGE, revision=BGE_REVISION).to(DEVICE).eval()
-    numbers["probe"] = probe_coding(
+    bge = transformers.AutoModel.from_pretrained(BGE, revision=BGE_REVISION)
+    _prepare_model(bge)
+    probe = probe_coding(
         embed(b_tok, bge, pool["text"].tolist()),
         embed(b_tok, bge, test["text"].tolist()),
         pool,
         test,
     )
+    numbers["probe"] = {**probe.draws, "all": probe.full}
     secs = mutcd_sections()
     texts, starts = chunks(secs)
     refs = cross_refs(secs)
     doc_emb = embed(b_tok, bge, texts)
-    numbers["retrieval"] = retrieval(
+    numbers["retrieval"] = recall = retrieval(
         secs,
         texts,
         starts,
@@ -1794,7 +1885,7 @@ def embeddings(
     numbers["bge_parameters"] = parameters(bge)
     del bge
     torch.cuda.empty_cache()
-    return pool, test, secs, texts, starts, q_scores
+    return EmbeddingStudy(pool, test, probe, recall, secs, texts, starts, q_scores)
 
 
 def main() -> None:
@@ -1811,24 +1902,27 @@ def main() -> None:
     df = osha()
     language_modelling(df, numbers, out_dir)
     print(f"next-token prediction in {time.perf_counter() - t0:.0f} s", flush=True)
-    pool, test, secs, texts, starts, q_scores = embeddings(df, numbers)
+    study = embeddings(df, numbers)
     print(f"embeddings in {time.perf_counter() - t0:.0f} s", flush=True)
 
     q_tok, q32 = qwen(QWEN, QWEN_REVISION)
-    numbers["coding"] = icl = event_coding(q_tok, q32, pool, test)
-    numbers["list_order"] = order = list_order(q_tok, q32, test)
+    icl, metadata = event_coding(q_tok, q32, study.pool, study.test)
+    numbers["coding"] = {**icl, **metadata}
+    numbers["list_order"] = order = list_order(q_tok, q32, study.test)
     assert order["".join(EVENTS)] == icl["0"][0]["predicted"]  # the slides' order: same prompts
     print(f"event coding in {time.perf_counter() - t0:.0f} s", flush=True)
     numbers["qa"] = qa = question_answering(
-        q_tok, q32, secs, texts=texts, starts=starts, scores=q_scores
+        q_tok, q32, study.sections, texts=study.texts, starts=study.starts, scores=study.scores
     )
     del q32
     torch.cuda.empty_cache()
     numbers["tally"] = t = tally(qa)
     numbers["tally_pilot_declines"] = tally(qa, DECLINE_PILOT)  # both counts on the slides
     answerable = [r for r in qa if r["answerable"]]
-    numbers["qa_hits"] = sum(r["hit"] for r in answerable)
-    numbers["qa_hit_rate"] = numbers["qa_hits"] / len(answerable)
+    if not answerable:
+        raise ValueError("the retrieval evaluation needs at least one answerable question")
+    numbers["qa_hits"] = hits = sum(r["hit"] for r in answerable)
+    numbers["qa_hit_rate"] = hit_rate = hits / len(answerable)
     # Retrieval by sentence: the rule's own words among the five excerpts, for every answerable
     # question and for the answers with excerpts that fell short of correct
     numbers["qa_evidence_hits"] = sum(bool(r["evidence_ranks"]) for r in answerable)
@@ -1842,10 +1936,10 @@ def main() -> None:
     numbers["doc_start"] = DOC_START
     print(f"question answering in {time.perf_counter() - t0:.0f} s", flush=True)
 
-    numbers["coding_summary"] = coding_summary(icl, numbers["probe"])
-    coding_figure(icl, numbers["probe"], out_dir)
-    zero_shot_figure(icl, test, out_dir)
-    recall_figure(numbers["retrieval"], numbers["qa_hit_rate"], len(answerable), out_dir)
+    numbers["coding_summary"] = coding_summary(icl, study.probe)
+    coding_figure(icl, study.probe, out_dir)
+    zero_shot_figure(icl, study.test, out_dir)
+    recall_figure(study.retrieval, hit_rate, len(answerable), out_dir)
     scorecard_figure(t, out_dir)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_2", "bits", "coding", "scorecard"))
