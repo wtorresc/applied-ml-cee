@@ -155,6 +155,49 @@ class LedgerTest(unittest.TestCase):
 class WindowTest(unittest.TestCase):
     """Check the dates used to build training inputs and test labels."""
 
+    def test_alert_comparison_uses_the_same_observed_days(self) -> None:
+        """Missing observations are excluded for every model at the same time."""
+        days = np.arange(6)
+        flow = np.array([1.0, 2.0, 3.0, 0.0, np.nan, 4.0])
+        r = series.River(flow, flow, days, days[:2], days[2:3], days[3:])
+        result = series.alerts(r, {"model": np.array([1.0, np.nan, 3.0])}, 86.4)
+        self.assertEqual(result["days"], 2)
+        self.assertEqual(result["by"]["model"], {"hits": 1, "misses": 0, "false": 0})
+        self.assertAlmostEqual(result["threshold"], result["threshold_m3s"])
+
+    def test_missing_forecast_is_not_a_negative_alert(self) -> None:
+        """A missing prediction on a scored day must not improve false alarm counts."""
+        days = np.arange(5)
+        flow = np.array([1.0, 2.0, 3.0, 0.0, 4.0])
+        r = series.River(flow, flow, days, days[:2], days[2:3], days[3:])
+        for f in ([np.nan, 4], [0, np.inf], [4]):
+            with self.subTest(f=f), self.assertRaisesRegex(ValueError, "finite forecast"):
+                series.alerts(r, {"model": np.array(f)}, 1.0)
+        flow[:2] = np.nan
+        with self.assertRaisesRegex(ValueError, "training flows"):
+            series.alerts(r, {"model": flow[3:]}, 1.0)
+
+    def test_issue_day_index_arithmetic(self) -> None:
+        """Avoid unsigned wraparound when a small integer array holds issue days."""
+        days = series.issue_days(np.array([255], dtype=np.uint8), 3, 300)
+        np.testing.assert_array_equal(days + 1, [256])
+        for k in (True, np.bool_(True), 2.5):
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                series.issue_days(days, k, 300)
+        with self.assertRaises(TypeError):
+            series.issue_days(np.array([10.5]), 3, 300)
+
+    def test_next_day_target_survives_small_integer_storage(self) -> None:
+        """Fit tomorrow = today + 1 across the largest unsigned byte."""
+        days = np.arange(300)
+        values = days.astype(float)
+        r = series.River(values, values, days, days[:257], days[257:270], days[270:])
+        fit = np.array([253, 254, 255], dtype=np.uint8)
+        pred = series.windowed_forecast(r, "linear", 1, fit, np.array([270]))
+        np.testing.assert_allclose(pred, [271.0])
+        np.testing.assert_array_equal(series.issued(np.array([0], dtype=np.uint8)), [-1])
+        self.assertEqual(series.flow_overlap(np.array([256]), fit, 1), 1)
+
     def test_water_year_boundary(self) -> None:
         """A valid calendar grouping can still expose held-out targets."""
         dates = np.arange("2000-09-28", "2000-10-04", dtype="datetime64[D]")

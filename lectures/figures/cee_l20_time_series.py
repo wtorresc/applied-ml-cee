@@ -38,7 +38,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -53,7 +53,7 @@ from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression, Ridge, RidgeCV
 from sklearn.neighbors import KNeighborsRegressor
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from torch import nn
@@ -64,7 +64,7 @@ import title_art
 from common import DATA_DIR, parse_out_dir, require, seed_all, write_run_numbers
 
 if TYPE_CHECKING:
-    from chronos import BaseChronosPipeline
+    from chronos import Chronos2Pipeline
 
 SEED = 20
 KW51 = DATA_DIR / "raw" / "kw51"
@@ -119,6 +119,23 @@ def river(cam: camels.Camels, gauge: str = camels.HOME) -> River:
     )
 
 
+def day_indices(days: np.ndarray) -> np.ndarray:
+    """Widen integer indices before adding a day or subtracting a lag."""
+    if days.ndim != 1 or not np.issubdtype(days.dtype, np.integer):
+        raise TypeError("days must be a one-dimensional integer array")
+    return days.astype(np.intp, casting="same_value", copy=False)
+
+
+def issue_days(days: np.ndarray, k: int, size: int) -> np.ndarray:
+    """Require a full history and a next-day outcome for each forecast."""
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or k < 1:
+        raise ValueError("window length must be a positive integer")
+    days = day_indices(days)
+    if np.any(days < int(k) - 1) or np.any(days >= size - 1):
+        raise ValueError("each window requires a full history and a next-day target")
+    return days
+
+
 def window(
     r: River, days: np.ndarray, k: int, *, tomorrow_rain: bool = False, flow: bool = True
 ) -> np.ndarray:
@@ -127,8 +144,7 @@ def window(
     Columns: rain t, t-1, ..., t-k+1, then flow t, ..., t-k+1 (left out when ``flow`` is
     False), then rain t+1 if asked. The target of row t is the flow of day t+1.
     """
-    if k < 1 or np.any(days < k - 1) or np.any(days >= len(r.flow) - 1):
-        raise ValueError("each window requires a full history and a next-day target")
+    days = issue_days(days, k, len(r.flow))
     lags = np.arange(k)
     cols = [r.rain[days[:, None] - lags]]
     if flow:
@@ -140,7 +156,7 @@ def window(
     return x
 
 
-def model_for(name: str, seed: int = SEED) -> object:
+def model_for(name: str, seed: int = SEED) -> LinearRegression | Pipeline | RandomForestRegressor:
     """A windowed regression by name: linear, k-NN (standardized), or random forest."""
     if name == "linear":
         return LinearRegression()
@@ -185,6 +201,9 @@ def windowed_forecast(
     Returns:
         Forecasts of flow t+1, one per score day (NaN where the window has a gap).
     """
+    if target not in ("level", "change"):
+        raise ValueError(f"unknown forecast target {target!r}")
+    fit_days = day_indices(fit_days)
     if not flow and target != "level":
         raise ValueError("a forecast of the change adds today's flow back: it needs the flow")
     xf, xs = (
@@ -193,11 +212,14 @@ def windowed_forecast(
     )
     yf = r.flow[fit_days + 1] - (r.flow[fit_days] if target == "change" else 0.0)
     ok = np.isfinite(xf).all(axis=1) & np.isfinite(yf)
+    if not ok.any():
+        raise ValueError("no complete training windows")
     model = model_for(name, seed)
     model.fit(xf[ok], yf[ok])
     good = np.isfinite(xs).all(axis=1)
     out = np.full(len(score_days), np.nan)
-    out[good] = model.predict(xs[good])
+    if good.any():
+        out[good] = model.predict(xs[good])
     if target == "change":
         out += r.flow[score_days]
     return out
@@ -209,7 +231,7 @@ def issued(days: np.ndarray) -> np.ndarray:
     Every score and every fit is over target days inside a period, so a windowed model's last
     training row never has a validation or test day as its target.
     """
-    return days - 1
+    return day_indices(days) - 1
 
 
 @dataclass(frozen=True)
@@ -251,7 +273,22 @@ def chosen_forecast(
     )
 
 
-def windows_sweep(r: River) -> dict[str, object]:
+class WindowSweep(TypedDict):
+    """Validation scores by model, target and window, followed by held-out scores."""
+
+    windows: list[int]
+    val_nse: dict[str, dict[str, list[float]]]
+    val_persistence: float
+    forest_by_seed: dict[str, list[list[float]]]
+    forest_seeds: list[int]
+    forest_seed_spread: float
+    runner_up: dict[str, object]
+    chosen: dict[str, object]
+    test: dict[str, float]
+    linear_level_equals_change: bool
+
+
+def windows_sweep(r: River) -> WindowSweep:
     """Validation NSE of each model, target, and window; the chosen setting scored on test.
 
     A forest's score moves by about 0.01 with its random state, as much as the gaps between
@@ -293,11 +330,16 @@ def windows_sweep(r: River) -> dict[str, object]:
         ),
         reverse=True,
     )[1]
-    runner_up = {"model": runner[1], "target": runner[2], "k": runner[3], "val_nse": runner[0]}
+    runner_up: dict[str, object] = {
+        "model": runner[1],
+        "target": runner[2],
+        "k": runner[3],
+        "val_nse": runner[0],
+    }
     if not 0 < ik < len(WINDOWS) - 1:
         raise ValueError(f"the chosen window {WINDOWS[ik]} is at the edge of WINDOWS; widen it")
     setting = Setting(name, target, WINDOWS[ik])
-    chosen = asdict(setting) | {"val_nse": val_nse[name][target][ik]}
+    chosen: dict[str, object] = asdict(setting) | {"val_nse": val_nse[name][target][ik]}
     fit19 = issued(np.concatenate([r.train, r.val]))
     test = {"persistence": camels.nse(r.flow[r.test], r.flow[at_test])}
     for years, fit in ((19, fit19), (15, fit_tr)):
@@ -324,7 +366,7 @@ def windows_sweep(r: River) -> dict[str, object]:
     }
 
 
-def windows_figure(sweep: dict[str, object], out_dir: Path) -> None:
+def windows_figure(sweep: WindowSweep, out_dir: Path) -> None:
     """Validation NSE against window length: linear, k-NN, forest; level and change targets."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     labels = {"linear": "linear", "knn": f"{KNN_K}-NN", "forest": "random forest"}
@@ -363,7 +405,20 @@ def storm_days(r: River, day: str) -> np.ndarray:
     return np.arange(t, t + STORM_DAYS)
 
 
-def storms(r: River, uh: dict[str, object]) -> dict[str, object]:
+class Hydrograph(TypedDict):
+    """A fitted rainfall filter with its complete simulation in mm/day."""
+
+    alpha: float
+    val_nse: float
+    test_nse: float
+    weights: np.ndarray
+    intercept: float
+    peak_lag: int
+    runoff_per_mm: float
+    sim: np.ndarray
+
+
+def storms(r: River, uh: Hydrograph) -> dict[str, object]:
     """The attempt: two two-day storms, their rain, the flow before, and the peak after.
 
     Also the unit hydrograph's peak for each (``uh`` from ``unit_hydrograph``): a filter on rain
@@ -414,15 +469,15 @@ def scales_figure(r: River, out_dir: Path) -> dict[str, float]:
     aml_style.save(fig, out_dir, "scales")
     month = pd.Series(q, index=pd.DatetimeIndex(d)).groupby(lambda x: x.month).mean()
     return {
-        "wettest_month": int(month.idxmax()),
-        "driest_month": int(month.idxmin()),
+        "wettest_month": int(month.index[month.argmax()]),
+        "driest_month": int(month.index[month.argmin()]),
         "month_ratio": float(month.max() / month.min()),
         "largest_rise_2013": float(np.nanmax(change)),
         "years": int(keep.sum() // 365),
     }
 
 
-def unit_hydrograph(r: River) -> dict[str, object]:
+def unit_hydrograph(r: River) -> Hydrograph:
     """Flow today from the last ``UH_LAGS`` days of rain alone: one 1-D filter, fitted by ridge.
 
     The weights by lag are the unit hydrograph (Sherman, 1932): the flow a millimetre of rain
@@ -441,7 +496,7 @@ def unit_hydrograph(r: River) -> dict[str, object]:
     for alpha in UH_ALPHAS:
         m = Ridge(alpha=alpha).fit(xt[ok], yt[ok])
         val[alpha] = camels.nse(r.flow[r.val], m.predict(rows(r.val)[0]))
-    alpha = max(val, key=val.get)
+    alpha = max(val, key=val.__getitem__)
     if alpha in (UH_ALPHAS[0], UH_ALPHAS[-1]):
         raise ValueError(f"ridge penalty {alpha} is at the edge of UH_ALPHAS; widen the grid")
     fit = np.concatenate([r.train, r.val])
@@ -462,7 +517,7 @@ def unit_hydrograph(r: River) -> dict[str, object]:
     }
 
 
-def unit_hydrograph_figure(r: River, uh: dict[str, object], out_dir: Path) -> None:
+def unit_hydrograph_figure(r: River, uh: Hydrograph, out_dir: Path) -> None:
     """The filter's weights by lag (``uh_weights``) and a test year it simulates (``uh_year``)."""
     fig, a = plt.subplots(figsize=aml_style.SIDE)
     w = uh["weights"]
@@ -509,11 +564,23 @@ def monthly(r: River) -> pd.Series:
     """Monthly mean flow (mm/day), October 1989 to September 2014; a month with gaps is NaN."""
     s = pd.Series(r.flow, index=pd.DatetimeIndex(r.dates))["1989-10-01":"2014-09-30"]
     m = s.resample("MS").mean()
-    m[s.isna().resample("MS").sum() > 3] = np.nan
+    m[s.isna().astype(int).resample("MS").sum() > 3] = np.nan
     return m
 
 
-def sarima(r: River) -> dict[str, object]:
+class MonthlyForecast(TypedDict):
+    """Log-flow forecasts on the monthly index and the two-sided forecast band."""
+
+    params: dict[str, float]
+    rmse_log: dict[str, float]
+    band90_coverage: float
+    series: pd.Series
+    forecast: pd.Series
+    band: pd.DataFrame
+    one_ahead: pd.Series
+
+
+def sarima(r: River) -> MonthlyForecast:
     """SARIMA on log monthly flow: fit WY1990-2008, forecast WY2009-2014 (72 months at once).
 
     Also the one-month-ahead forecasts with the same parameters, and two baselines: the training
@@ -522,6 +589,8 @@ def sarima(r: River) -> dict[str, object]:
     m = np.log(monthly(r) + LOG_EPS)
     fit, test = m[:"2008-09-30"], m["2008-10-01":]
     res = SARIMAX(fit, order=SARIMA_ORDER, seasonal_order=SARIMA_SEASONAL).fit(disp=False)
+    if isinstance(res, (tuple, np.ndarray)):
+        raise TypeError("SARIMA returned parameters without a fitted model")
     fc = res.get_forecast(len(test))
     band = fc.conf_int(alpha=0.10)
     one = res.apply(m).get_prediction(start=len(fit)).predicted_mean
@@ -549,7 +618,7 @@ def sarima(r: River) -> dict[str, object]:
     }
 
 
-def sarima_figure(s: dict[str, object], out_dir: Path) -> None:
+def sarima_figure(s: MonthlyForecast, out_dir: Path) -> None:
     """Log monthly flow, SARIMA's 72-month forecast with its 90% band, and its 1-month forecasts."""
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     m = s["series"]["2007-10-01":]
@@ -837,7 +906,33 @@ def hinge(temp: np.ndarray) -> np.ndarray:
     return np.stack([np.ones_like(temp), temp, np.minimum(temp, 0.0)], axis=1)
 
 
-def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> dict[str, object]:
+class FrequencyAlarm(TypedDict):
+    """Bridge frequency diagnostics, including the temperature adjustment."""
+
+    mode_hz_autumn: float
+    frozen_days: int
+    frozen_shift_pct: float
+    retrofit_shift_pct: float
+    retrofit_shift_hz: float
+    frost_peak_hz: float
+    frost_peak_month: str
+    post_median_hz: float
+    resid_post_median_hz: float
+    resid_pre_median_hz: float
+    hinge: list[float]
+    ref_days: int
+    post_days: int
+    band_hz: dict[str, float]
+    naive: dict[str, int]
+    corrected: dict[str, int]
+    autumn: dict[str, float]
+    series: pd.Series
+    temp: pd.Series
+    resid: pd.Series
+    limits: tuple[float, float, float]
+
+
+def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> FrequencyAlarm:
     """A frequency alarm before and after removing temperature, judged against the retrofit.
 
     Both alarms take the same reference rows: the pre-retrofit days with a temperature reading,
@@ -918,7 +1013,7 @@ def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> dict[str, o
     }
 
 
-def alarm_figure(al: dict[str, object], out_dir: Path) -> None:
+def alarm_figure(al: FrequencyAlarm, out_dir: Path) -> None:
     """Mode 13 by day with the naive alarm band; against temperature; the corrected residual.
 
     Top: daily medians with the naive band (the pre-retrofit days' mean +- 3 SD); bottom left:
@@ -1533,8 +1628,8 @@ def flow_overlap(fit_days: np.ndarray, test_days: np.ndarray, k: int) -> int:
     Both arrays contain issue dates. The target is the next day. Count dates,
     even when the same flow appears in several training windows.
     """
-    history = fit_days[:, None] - np.arange(k)
-    return int(np.intersect1d(test_days + 1, history).size)
+    history = day_indices(fit_days)[:, None] - np.arange(k)
+    return int(np.intersect1d(day_indices(test_days) + 1, history).size)
 
 
 def random_split(r: River, chosen: Setting) -> dict[str, object]:
@@ -1620,7 +1715,7 @@ def rain_response(
 RESPONSE_DAYS = {"wet": "2013-04-11", "dry": "2012-08-27"}  # the LSTM's response, two days
 
 
-def response_figure(uh: dict[str, object], resp: dict[str, np.ndarray], out_dir: Path) -> None:
+def response_figure(uh: Hydrograph, resp: dict[str, np.ndarray], out_dir: Path) -> None:
     """The fixed filter's weights against the LSTM's response on a wet and a dry day.
 
     ``resp`` maps each day of ``RESPONSE_DAYS`` to its response; the labels come from there.
@@ -1658,7 +1753,7 @@ def response_figure(uh: dict[str, object], resp: dict[str, np.ndarray], out_dir:
 
 def hydrograph_figure(
     r: River,
-    uh: dict[str, object],
+    uh: Hydrograph,
     sims: dict[str, np.ndarray],
     nses: dict[str, float],
     out_dir: Path,
@@ -1696,18 +1791,21 @@ CLUSTERS = 5
 PROBE_ALPHAS = tuple(10.0**k for k in range(-2, 6))
 
 
-def chronos() -> BaseChronosPipeline:
+def chronos() -> Chronos2Pipeline:
     """Chronos-2 from the Hugging Face Hub at a fixed revision (cached after the first run)."""
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-    from chronos import BaseChronosPipeline  # noqa: PLC0415 (only the pretrained model needs it)
+    from chronos import BaseChronosPipeline, Chronos2Pipeline  # noqa: PLC0415 (only the pretrained model needs it)
 
-    return BaseChronosPipeline.from_pretrained(
+    pipeline = BaseChronosPipeline.from_pretrained(
         CHRONOS, revision=CHRONOS_REVISION, device_map=str(device())
     )
+    if not isinstance(pipeline, Chronos2Pipeline):
+        raise TypeError("the time-series exercise requires a Chronos-2 pipeline")
+    return pipeline
 
 
 def chronos_forecast(
-    pipe: BaseChronosPipeline,
+    pipe: Chronos2Pipeline,
     r: River,
     days: np.ndarray,
     context: int,
@@ -1722,7 +1820,7 @@ def chronos_forecast(
         Quantile forecasts of flow t+1, shape (len(days), len(levels)).
     """
     inputs = []
-    for t in days:
+    for t in issue_days(days, context, len(r.flow)):
         item: dict[str, object] = {"target": r.flow[t - context + 1 : t + 1].astype(np.float32)}
         if rain:
             item["past_covariates"] = {"rain": r.rain[t - context + 1 : t + 1].astype(np.float32)}
@@ -1734,7 +1832,15 @@ def chronos_forecast(
     return np.stack([qi[0, 0].float().cpu().numpy() for qi in q])
 
 
-def chronos_scores(pipe: BaseChronosPipeline, r: River) -> dict[str, object]:
+class ChronosScores(TypedDict):
+    """Validation scores by context length and test scores by information available."""
+
+    context: int
+    val_nse: dict[int, float]
+    test: dict[str, float]
+
+
+def chronos_scores(pipe: Chronos2Pipeline, r: River) -> ChronosScores:
     """Zero-shot NSE: context chosen on validation; test with past rain, then tomorrow's too.
 
     Raises:
@@ -1744,10 +1850,10 @@ def chronos_scores(pipe: BaseChronosPipeline, r: River) -> dict[str, object]:
         c: camels.nse(r.flow[r.val], chronos_forecast(pipe, r, issued(r.val), c, rain=True)[:, 0])
         for c in CONTEXTS
     }
-    best = max(val, key=val.get)
+    best = max(val, key=val.__getitem__)
     if best in (CONTEXTS[0], CONTEXTS[-1]):
         raise ValueError(f"the chosen context {best} is at the edge of CONTEXTS; widen it")
-    out = {"context": best, "val_nse": val, "test": {}}
+    out: ChronosScores = {"context": best, "val_nse": val, "test": {}}
     for name, kw in (
         ("flow", {"rain": False}),
         ("rain", {"rain": True}),
@@ -1760,7 +1866,7 @@ def chronos_scores(pipe: BaseChronosPipeline, r: River) -> dict[str, object]:
 
 
 def chronos_event_figure(
-    pipe: BaseChronosPipeline, r: River, context: int, forest: np.ndarray, out_dir: Path
+    pipe: Chronos2Pipeline, r: River, context: int, forest: np.ndarray, out_dir: Path
 ) -> dict[str, float]:
     """The April 2013 flood, forecast a day ahead: Chronos-2's 10-90% band and median."""
     z = np.flatnonzero(
@@ -1797,7 +1903,7 @@ def chronos_event_figure(
     return {"band_covers": float(inside.mean()), "days": len(z)}
 
 
-def embeddings(pipe: BaseChronosPipeline, cam: camels.Camels) -> np.ndarray:
+def embeddings(pipe: Chronos2Pipeline, cam: camels.Camels) -> np.ndarray:
     """Each basin's flow, embedded by Chronos-2: the mean of its patch tokens (basins x 768)."""
     end = int(np.flatnonzero(cam.dates == np.datetime64("2004-09-30"))[0])
     series = [
@@ -2047,16 +2153,33 @@ def data_size_figure(
     aml_style.save(fig, out_dir, "data_size")
 
 
-def alerts(r: River, forecasts: dict[str, np.ndarray], area_km2: float) -> dict[str, object]:
+class FloodAlerts(TypedDict):
+    """Counts on a common set of observed days at one training threshold."""
+
+    threshold: float
+    threshold_m3s: float
+    events: int
+    days: int
+    by: dict[str, dict[str, int]]
+
+
+def alerts(r: River, forecasts: dict[str, np.ndarray], area_km2: float) -> FloodAlerts:
     """Day-ahead alerts above the training years' 99th-percentile flow, on the test years.
 
     ``forecasts`` hold one forecast per test day (the target day), each made the day before.
     """
-    thr = float(np.nanquantile(r.flow[r.train], FLOOD_Q))
+    train = r.flow[r.train]
+    if not np.isfinite(train).any() or np.isinf(train).any():
+        raise ValueError("the flood threshold needs valid training flows")
+    if not np.isfinite(area_km2) or area_km2 <= 0:
+        raise ValueError("basin area must be positive and finite")
+    thr = float(np.nanquantile(train, FLOOD_Q))
     obs = r.flow[r.test]
     seen = np.isfinite(obs)
+    if not seen.any() or np.isinf(obs).any():
+        raise ValueError("flood evaluation needs valid observed flows")
     event = seen & (obs > thr)
-    out = {
+    out: FloodAlerts = {
         "threshold": thr,
         "threshold_m3s": thr * area_km2 / 86.4,  # mm/day over km2 -> m3/s
         "events": int(event.sum()),
@@ -2064,7 +2187,8 @@ def alerts(r: River, forecasts: dict[str, np.ndarray], area_km2: float) -> dict[
         "by": {},
     }
     for name, f in forecasts.items():
-        assert f.shape == obs.shape, (name, f.shape)
+        if f.shape != obs.shape or not np.isfinite(f[seen]).all():
+            raise ValueError(f"{name} needs one finite forecast per observed test day")
         alert = seen & (f > thr)
         out["by"][name] = {
             "hits": int((alert & event).sum()),
@@ -2074,7 +2198,7 @@ def alerts(r: River, forecasts: dict[str, np.ndarray], area_km2: float) -> dict[
     return out
 
 
-def decide_figure(al: dict[str, object], out_dir: Path) -> None:
+def decide_figure(al: FloodAlerts, out_dir: Path) -> None:
     """Hits and false alarms of each forecaster at the flood threshold."""
     names = list(al["by"])
     hits = [al["by"][n]["hits"] for n in names]
@@ -2101,7 +2225,7 @@ def decide_figure(al: dict[str, object], out_dir: Path) -> None:
     aml_style.save(fig, out_dir, "decide")
 
 
-def title_art_figure(r: River, uh: dict[str, object], modes: np.ndarray, out_dir: Path) -> None:
+def title_art_figure(r: River, uh: Hydrograph, modes: np.ndarray, out_dir: Path) -> None:
     """The title art: the April 2013 flood, the filter's weights, the bridge's frequencies.
 
     The flood is a line of light over the unit hydrograph's stepped weights; a dark sun is ringed
@@ -2147,7 +2271,7 @@ def title_art_figure(r: River, uh: dict[str, object], modes: np.ndarray, out_dir
     )
 
 
-def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], dict[str, object]]:
+def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], Hydrograph]:
     """The windows, the filter, SARIMA, the random-day split: numbers, and the filter."""
     numbers: dict[str, object] = {"scales": scales_figure(r, out_dir)}
     numbers["picture"] = window_build(r, out_dir)
@@ -2155,8 +2279,8 @@ def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], dict[str, o
     windows_figure(sweep, out_dir)
     uh = unit_hydrograph(r)
     unit_hydrograph_figure(r, uh, out_dir)
-    numbers["uh"] = {k: v for k, v in uh.items() if k not in ("sim", "weights")}
-    numbers["uh"]["weights"] = uh["weights"].tolist()
+    summary = {k: v for k, v in uh.items() if k not in ("sim", "weights")}
+    numbers["uh"] = summary | {"weights": uh["weights"].tolist()}
     s = sarima(r)
     sarima_figure(s, out_dir)
     numbers["sarima"] = {k: s[k] for k in ("params", "rmse_log", "band90_coverage")}
@@ -2168,7 +2292,7 @@ def bridge_stage(r: River, out_dir: Path) -> dict[str, object]:
     """KW51: the records, Fourier series, spectrum, spectrogram, and the frequency alarm."""
     p = passage()
     times, freqs, temp = tracked()
-    numbers = {"series": series_figure(r, p, times, freqs, out_dir)}
+    numbers: dict[str, object] = {"series": series_figure(r, p, times, freqs, out_dir)}
     numbers["fourier"] = fourier_figure(p, out_dir)
     numbers["spectrum"] = spectrum_figure(p, times, freqs, out_dir)
     numbers["spectrogram"] = spectrogram_figure(p, out_dir)
@@ -2180,13 +2304,15 @@ def bridge_stage(r: River, out_dir: Path) -> dict[str, object]:
 
 
 def simulate_stage(
-    cam: camels.Camels, r: River, uh: dict[str, object], out_dir: Path
+    cam: camels.Camels, r: River, uh: Hydrograph, out_dir: Path
 ) -> dict[str, object]:
     """The 1-D CNN and the LSTM from weather alone: scores, check, hydrograph, rain response."""
     sim = basins(cam, [camels.HOME], SIMULATE)
     lstm_t, cnn_t = (tune([sim], kind, NET_SEEDS, cam) for kind in ("lstm", "cnn"))
-    numbers = {"lstm_sim": summary(lstm_t), "cnn_sim": summary(cnn_t)}
+    numbers: dict[str, object] = {"lstm_sim": summary(lstm_t), "cnn_sim": summary(cnn_t)}
     lstm, cnn = median_run(lstm_t.runs), median_run(cnn_t.runs)
+    if not isinstance(lstm.model, LSTMNet) or not isinstance(cnn.model, CNN1d):
+        raise TypeError("the simulation comparison needs a fitted LSTM and CNN")
     numbers["verify"] = verify_lstm(lstm.model, sim, int(cam.period("test")[400]))
     numbers["cnn_weights"] = int(sum(q.numel() for q in cnn.model.parameters()))
     convs = [m for m in cnn.model.net if isinstance(m, nn.Conv1d)]
@@ -2234,12 +2360,12 @@ def chronos_stage(
     ds: dict[str, object],
     chosen: Setting,
     out_dir: Path,
-) -> tuple[dict[str, object], BaseChronosPipeline, int]:
+) -> tuple[dict[str, object], Chronos2Pipeline, int]:
     """Chronos-2 zero-shot: scores, the April 2013 flood, data size, the embedding map."""
     pipe = chronos()
     cs = chronos_scores(pipe, r)
-    cs["weights"] = int(sum(q.numel() for q in pipe.model.parameters()))
-    numbers: dict[str, object] = {"chronos": cs}
+    weights = sum(q.numel() for q in pipe.model.parameters())
+    numbers: dict[str, object] = {"chronos": {**cs, "weights": weights}}
     z = np.flatnonzero(
         (r.dates >= np.datetime64("2013-03-25")) & (r.dates <= np.datetime64("2013-05-10"))
     )
@@ -2256,7 +2382,7 @@ def decide_stage(
     fc: dict[Task, Tuned],
     chosen: Setting,
     *,
-    pipe: BaseChronosPipeline,
+    pipe: Chronos2Pipeline,
     context: int,
     out_dir: Path,
 ) -> dict[str, object]:
@@ -2286,9 +2412,11 @@ def decide_stage(
     al = alerts(r, forecasts, float(cam.attrs["area_gages2"][cam.basin(camels.HOME)]))
     decide_figure(al, out_dir)
     i = storm_days(r, STORMS[1]) - te[0]  # forecasts[i] are for the storm's days
-    al["storm_b_peaks"] = {k: float(np.nanmax(forecasts[k][i])) for k in ("forest", "LSTM")}
-    al["forest_years"] = int(round(len(fit) / 365.25))
-    return al
+    return {
+        **al,
+        "storm_b_peaks": {k: float(np.nanmax(forecasts[k][i])) for k in ("forest", "LSTM")},
+        "forest_years": int(round(len(fit) / 365.25)),
+    }
 
 
 def main() -> None:

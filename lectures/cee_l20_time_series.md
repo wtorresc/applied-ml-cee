@@ -510,15 +510,15 @@ signatures a hydrologist would compute: 0.40) and aridity with 0.53 (0.07).
 ![Horizontal bars for seven forecasters on the six test years: floods caught out of the flood days, and false alarms. Persistence, the forest, the LSTM, and Chronos-2, from past flow and rain; then the forest, the LSTM, and Chronos-2 given tomorrow's rain as well, which catch more floods.](cee_l20_time_series/decide.png)
 
 ::: notes
-Test water years 2009–2014: 10 days above 12.0 mm/day. Floods caught / false alarms:
-persistence 4 / 6; forest 4 / 1; LSTM 5 / 0; Chronos-2 2 / 1. Given tomorrow's rain: forest
-7 / 1; LSTM 7 / 4; Chronos-2 4 / 1. The forest and the LSTMs trained on the same 15 years; the
-LSTMs are their median seeds' runs; tomorrow's rain is one more input to each, rain only. A
-storm's rain reaches this river the same day (the filter's weight on today's rain, 0.105, is
-next to its peak, 0.109), and every forecaster given tomorrow's rain catches more floods: the
-alert needs the weather forecast. In service that rain is a forecast, not the
-observation used here, so these counts are an upper bound. 10 flood days is a small sample:
-a difference of one or two is noise.
+In water years 2009–2014, 10 days exceeded 12.0 mm/day. Read each pair as hits / false alarms.
+Persistence recorded 4 / 6, the forest 4 / 1, the LSTM 5 / 0 and Chronos-2 2 / 1. With observed
+next-day rain the forest recorded 7 / 1, the LSTM 7 / 4 and Chronos-2 4 / 1. Both supervised
+methods trained on 15 years. The LSTM runs shown were selected by median test NSE, so this
+comparison is retrospective. The filter puts weight 0.105 on today's rain, close to its
+peak of 0.109. Using observed rain illustrates the value of that information. To estimate
+operational performance, use archived forecasts available at issue time and preselect runs.
+The 10 flood days may cluster within storms. Compare paired errors by storm over more
+years before concluding that a difference of one or two days establishes an advantage.
 :::
 
 ## Who answers for a missed flood?
@@ -551,13 +551,13 @@ Vote alone. Discuss with a neighbor for two minutes. Vote again.
 
 ::: notes
 Peer instruction: individual vote, discussion, revote, then the explanation; never skip it.
-B, with a check. Trained on the same 15 years (1990–2004) and given tomorrow's rain, the forest
-caught 7 flood days with 1 false alarm and the LSTM 7 with 4 (last slide): close, on 10 flood
-days, and the forest is cheaper to run, explain, and monitor (CS 441's table). D is the
-right start at a new gauge with one year of record. A catches only floods already under way
-(4 of 10 flood days) and raises the most false alarms (6). C becomes the
-answer at scale: many basins, many years, one model (Kratzert; Nearing). Either way: re-check
-the threshold after a drought, and log every alert against what happened.
+B is a candidate for a trial. Trained on the same 15 years (1990–2004) with observed next-day
+rain supplied at evaluation, the forest caught 7 flood days with 1 false alarm and the LSTM
+7 with 4. Replay both with archived rain forecasts before choosing. At a new gauge with one
+year of record, compare D with simple local baselines. A flagged 4 of 10 flood days and
+raised the most false alarms (6). A regional LSTM merits a separate comparison across
+basins (Kratzert and Nearing). Recheck the threshold after a drought
+and log all decisions.
 :::
 
 ## Where 1-D models live today

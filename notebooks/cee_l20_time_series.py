@@ -730,6 +730,10 @@ def _(mo):
 
 @app.cell
 def _(FLOOD_Q, ROUNDOFF, area_km2, check, flow, np, tr):
+    if not np.isfinite(flow[tr]).any() or np.isinf(flow[tr]).any():
+        raise ValueError("the flood threshold needs valid training flows")
+    if not np.isfinite(area_km2) or area_km2 <= 0:
+        raise ValueError("basin area must be positive and finite")
     threshold = float(np.nanquantile(flow[tr], FLOOD_Q))
     _m3s = threshold * area_km2 / 86.4  # mm/day over km² -> m³/s
     print(f"alert threshold: {threshold:.2f} mm/day over the basin, {_m3s:.1f} m³/s")
@@ -824,13 +828,28 @@ def _(
     np,
     rain,
 ):
+    def day_indices(days):
+        """Widen integer indices before adding a day or subtracting a lag."""
+        if days.ndim != 1 or not np.issubdtype(days.dtype, np.integer):
+            raise TypeError("days must be a one-dimensional integer array")
+        return days.astype(np.intp, casting="same_value", copy=False)
+
     def issued(days):
         """The days a day-ahead forecast is made on, for target days ``days``: one day before.
 
         Every fit and every score is over target days inside a period, so no training row has
         a validation or test day as its target.
         """
-        return days - 1
+        return day_indices(days) - 1
+
+    def issue_days(days, k, size):
+        """Require a full history and a next-day outcome for each forecast."""
+        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or k < 1:
+            raise ValueError("window length must be a positive integer")
+        days = day_indices(days)
+        if np.any(days < int(k) - 1) or np.any(days >= size - 1):
+            raise ValueError("each window requires a full history and a next-day target")
+        return days
 
     def window(days, k, *, tomorrow_rain=False, with_flow=True):
         """Rain and flow of the k days ending on each day t, one row per t.
@@ -838,8 +857,7 @@ def _(
         Columns: rain t, t-1, ..., t-k+1, then flow t, ..., t-k+1 (left out without
         with_flow), then rain t+1 if asked. The target of row t is the flow of day t+1.
         """
-        if k < 1 or np.any(days < k - 1) or np.any(days >= len(flow) - 1):
-            raise ValueError("each window requires a full history and a next-day target")
+        days = issue_days(days, k, len(flow))
         lags = np.arange(k)
         cols = [rain[days[:, None] - lags]]
         if with_flow:
@@ -890,17 +908,23 @@ def _(
         perfect weather forecast. Returns one forecast per score day, NaN where its window has
         a gap.
         """
+        if target not in ("level", "change"):
+            raise ValueError(f"unknown forecast target {target!r}")
+        fit_days = day_indices(fit_days)
         if not with_flow and target != "level":
             raise ValueError("a forecast of the change adds today's flow back: it needs the flow")
         xf = window(fit_days, k, tomorrow_rain=tomorrow_rain, with_flow=with_flow)
         xs = window(score_days, k, tomorrow_rain=tomorrow_rain, with_flow=with_flow)
         yf = flow[fit_days + 1] - (flow[fit_days] if target == "change" else 0.0)
         ok = np.isfinite(xf).all(axis=1) & np.isfinite(yf)
+        if not ok.any():
+            raise ValueError("no complete training windows")
         model = model_for(name, seed)
         model.fit(xf[ok], yf[ok])
         good = np.isfinite(xs).all(axis=1)
         out = np.full(len(score_days), np.nan)
-        out[good] = model.predict(xs[good])
+        if good.any():
+            out[good] = model.predict(xs[good])
         if target == "change":
             out += flow[score_days]
         return out
@@ -910,7 +934,7 @@ def _(
         name, target, k = chosen
         return windowed_forecast(name, k, fit_days, score_days, target=target, **kw)
 
-    return chosen_forecast, issued, window, windowed_forecast
+    return chosen_forecast, issue_days, issued, window, windowed_forecast
 
 
 @app.cell
@@ -2497,7 +2521,8 @@ def _(
         for _task, _d in fc_data.items()
     }
     lstm_forecast, lstm_rain = summary(fc_tuned[FORECAST]), summary(fc_tuned[FORECAST_RAIN])
-    # Day-ahead forecasts of the median runs for every test day (made the day before)
+    # The displayed run is the median by test NSE. This is a retrospective comparison.
+    # For deployment, choose the seed or ensemble before evaluating the test period.
     lstm_test, lstm_rain_test = (
         predict(median_run(fc_tuned[_task].runs).model, fc_data[_task], te)[0]
         for _task in (FORECAST, FORECAST_RAIN)
@@ -2577,7 +2602,9 @@ def _(mo):
 
 
 @app.cell
-def _(BaseChronosPipeline, CHRONOS, CHRONOS_REVISION, DEVICE, check, flow, np, rain, torch):
+def _(
+    BaseChronosPipeline, CHRONOS, CHRONOS_REVISION, DEVICE, check, flow, issue_days, np, rain, torch
+):
     pipe = BaseChronosPipeline.from_pretrained(
         CHRONOS, revision=CHRONOS_REVISION, device_map=str(DEVICE)
     )
@@ -2588,7 +2615,7 @@ def _(BaseChronosPipeline, CHRONOS, CHRONOS_REVISION, DEVICE, check, flow, np, r
         Returns quantile forecasts of flow t + 1 for each day t, shape (len(days), len(levels)).
         """
         inputs = []
-        for t in days:
+        for t in issue_days(days, context, len(flow)):
             item = {"target": flow[t - context + 1 : t + 1].astype(np.float32)}
             if with_rain:
                 item["past_covariates"] = {"rain": rain[t - context + 1 : t + 1].astype(np.float32)}
@@ -3200,10 +3227,13 @@ def _(
         _forecasts = {_k: _v for _k, _v in _forecasts.items() if not _k.startswith("Chronos")}
     _obs = flow[te]
     _seen = np.isfinite(_obs)
+    if not _seen.any() or np.isinf(_obs).any():
+        raise ValueError("flood evaluation needs valid observed flows")
     _event = _seen & (_obs > threshold)
     alerts = {}
     for _name, _f in _forecasts.items():
-        assert _f.shape == _obs.shape, (_name, _f.shape)
+        if _f.shape != _obs.shape or not np.isfinite(_f[_seen]).all():
+            raise ValueError(f"{_name} needs one finite forecast per observed test day")
         _alert = _seen & (_f > threshold)
         alerts[_name] = {
             "hits": int((_alert & _event).sum()),
@@ -3226,18 +3256,17 @@ def _(
     # slides' (the reduced setting's are undertrained)
     _compared = [_k for _k in alerts if CHECK_NETS or _k not in _nets]
     assert alerts["persistence"]["false"] == max(alerts[_k]["false"] for _k in _compared)
-    # Ten flood days: one binomial SD of a hit count near half of ten is 1.6 days, so a
-    # difference of one or two is noise
-    _sd = float(np.sqrt(int(_event.sum()) * 0.5 * 0.5))
-    assert 1 < _sd < 2
     _rows = "\n".join(
         f"| {_k} | {_v['hits']} | {_v['misses']} | {_v['false']} |" for _k, _v in alerts.items()
     )
     mo.md(
         "| Forecaster | Floods caught | Missed | False alarms |\n"
         "|:-----------|-----:|-----:|-----:|\n" + _rows + "\n\n"
-        f"{int(_event.sum())} flood days in {int(_seen.sum()):,}; one binomial standard "
-        f"deviation of a hit count is {_sd:.1f} days."
+        f"The {int(_event.sum())} flood days among {int(_seen.sum()):,} observed days may "
+        "cluster within storms. Compare paired errors by storm over more years. "
+        "The LSTM examples use the median run by test NSE, a retrospective choice. "
+        "For an operational trial, preselect the runs and use rain forecasts available "
+        "at issue time."
     )
     return (alerts,)
 
@@ -3301,14 +3330,13 @@ def _(alerts, mo):
     mo.accordion(
         {
             "Discussion": mo.md(rf"""
-        **B, with a check.** Trained on the same 15 years and given tomorrow's rain, the forest
-        caught {_f["hits"]} flood days with {_f["false"]} false alarm(s) and the LSTM
-        {_l["hits"]} with {_l["false"]}: close, on {_n} flood days, and the forest is cheaper to
-        run, explain, and monitor. D is the right start at a new gauge with one year of record
-        (§5.3). A catches only floods already under way ({_p["hits"]} of {_n}) and raises the
-        most false alarms ({_p["false"]}). C becomes the answer at scale: many basins, many
-        years, one model (Kratzert et al., 2019; Nearing et al., 2024). Either way: re-check the
-        threshold after a drought, and log every alert against what happened.
+        **B is a candidate for a trial.** With observed next-day rain, the forest caught
+        {_f["hits"]} of {_n} flood days with {_f["false"]} false alarm(s). The LSTM caught
+        {_l["hits"]} with {_l["false"]}. Replay both with archived rain forecasts before
+        choosing. At a new gauge, compare D with local baselines. A flagged {_p["hits"]}
+        flood days and raised {_p["false"]} false alarms. A regional LSTM merits a separate
+        comparison across basins (Kratzert et al., 2019 and Nearing et al., 2024). Recheck
+        the threshold after a drought and log every decision.
         """)
         }
     )
