@@ -3169,12 +3169,15 @@ def _(BALANCE_TOL, balance_max, loose, ltown, mo, np, same, sci, simulations):
     _d = loose.sim(*ltown.TODAY).node["demand"].astype(np.float64)
     _net = _d.sum(axis=1).abs()
     _supply = -_d[loose.town.wn.reservoir_name_list].sum(axis=1)
-    _at = _net.idxmax()
+    if not np.isfinite(_supply).all() or (_supply <= 0).any():
+        raise ValueError("relative imbalance requires positive finite reservoir supply")
+    _at = int(_net.argmax())
+    _peak = float(_net.iloc[_at])
     balance_file_accuracy = {
-        "max_m3s": float(_net[_at]),
-        "at_hour": float(_at) / 3600,
-        "share_of_supply_at_max": float(_net[_at] / _supply[_at]),
-        "check_fires": bool(float(_net[_at]) > BALANCE_TOL),
+        "max_m3s": _peak,
+        "at_hour": _at * ltown.STEP_S / 3600,
+        "share_of_supply_at_max": _peak / float(_supply.iloc[_at]),
+        "check_fires": _peak > BALANCE_TOL,
     }
     assert same(balance_file_accuracy, "balance_file_accuracy")
     assert same(balance_max, "balance_max") and same(simulations, "simulations")

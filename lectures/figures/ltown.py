@@ -301,7 +301,7 @@ class LTown:
                 leak=float(self._leak(res).mean()) * 3600,
                 pmin=float(low.min()),
                 node=node,
-                hour=float(p[node].idxmin()) / 3600,
+                hour=int(p[node].argmin()) * STEP_S / 3600,
                 open_steps=(int(open_1), int(open_2)),
                 pmin_c=float(res.node["pressure"][self.area_c].to_numpy().min()),
                 closed_steps=(int(closed_1), int(closed_2)),

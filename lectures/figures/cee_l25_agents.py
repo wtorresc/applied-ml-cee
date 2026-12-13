@@ -57,7 +57,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -1035,7 +1035,7 @@ def provenance(q: dict, ans: dict, calls: list[dict]) -> str | None:
     return None
 
 
-def failed(verdict: str | bool | None) -> bool:
+def failed(verdict: str | bool | None) -> TypeGuard[str]:
     """Whether a check's verdict is a failure (a reason), not a pass or "not evaluated".
 
     Args:
@@ -1191,12 +1191,15 @@ def file_accuracy_balance(loose: Tools) -> dict[str, float | bool]:
     d = loose.sim(*ltown.TODAY).node["demand"].astype(np.float64)
     net = d.sum(axis=1).abs()
     supply = -d[loose.town.wn.reservoir_name_list].sum(axis=1)
-    at = net.idxmax()
+    if not np.isfinite(supply).all() or (supply <= 0).any():
+        raise ValueError("relative imbalance requires positive finite reservoir supply")
+    at = int(net.argmax())
+    peak = float(net.iloc[at])
     return {
-        "max_m3s": float(net[at]),
-        "at_hour": float(at) / 3600,
-        "share_of_supply_at_max": float(net[at] / supply[at]),
-        "check_fires": bool(float(net[at]) > BALANCE_TOL),
+        "max_m3s": peak,
+        "at_hour": at * ltown.STEP_S / 3600,
+        "share_of_supply_at_max": peak / float(supply.iloc[at]),
+        "check_fires": peak > BALANCE_TOL,
     }
 
 
