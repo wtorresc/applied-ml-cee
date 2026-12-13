@@ -322,6 +322,21 @@ def _(P_SERVICE, Path, TODAY, contextlib, dataclass, np, nx, pd, tempfile, wntr)
             ]
             if failed:
                 raise RuntimeError(f"EPANET did not solve ({s1}, {s2}): {failed}")
+            node, link = res.node, res.link
+            duration = self.wn.options.time.duration
+            if node is None or link is None:
+                raise RuntimeError("EPANET omitted the node or link results")
+            expected = np.arange(0, duration + 1, STEP_S)
+            for group, fields in (
+                (node, ("pressure", "demand", "head")),
+                (link, ("status", "flowrate")),
+            ):
+                for name in fields:
+                    table = group.get(name)
+                    if table is None or table.empty or not np.array_equal(table.index, expected):
+                        raise RuntimeError(f"incomplete EPANET time series for {name}")
+                    if not np.isfinite(table.to_numpy()).all():
+                        raise RuntimeError(f"nonfinite EPANET values for {name}")
             return res
 
         def _leak(self, res) -> np.ndarray:

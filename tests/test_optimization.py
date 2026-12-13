@@ -6,6 +6,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import cee_l12_gaussian_processes as gp
+import pandas as pd
+
+import ltown
 
 
 class ScanTest(unittest.TestCase):
@@ -41,3 +44,37 @@ class ScanTest(unittest.TestCase):
             self.town.run.side_effect = lambda _a, _b: SimpleNamespace(leak=math.nan)
             with self.assertRaisesRegex(ValueError, "nonfinite"):
                 self.pool._best("lattice", [1, 2, 3], 1.0)
+
+
+class HydraulicsTest(unittest.TestCase):
+    """Verify time alignment before computing flow or pressure summaries."""
+
+    def setUp(self) -> None:
+        """Use one five-minute interval including both endpoints."""
+        self.table = pd.DataFrame({"n1": [10.0, 20.0]}, index=[0, ltown.STEP_S])
+        self.node = dict.fromkeys(("pressure", "head", "demand"), self.table)
+        self.link = dict.fromkeys(("status", "flowrate"), self.table)
+
+    def test_complete_report(self) -> None:
+        """Valid reports preserve the simulator's data and precision."""
+        result = ltown.checked_hydraulics(self.node, self.link, ltown.STEP_S)
+        self.assertIs(result.node["pressure"], self.table)
+
+    def test_missing_or_shifted_reports(self) -> None:
+        """A complete node table cannot compensate for a gap in link reports."""
+        with self.assertRaisesRegex(RuntimeError, "omitted"):
+            ltown.checked_hydraulics(self.node, None, ltown.STEP_S)
+        for table in (self.table.iloc[:1], self.table.set_axis([0, 301])):
+            with self.subTest(table=table), self.assertRaisesRegex(RuntimeError, "flowrate"):
+                ltown.checked_hydraulics(self.node, self.link | {"flowrate": table}, ltown.STEP_S)
+
+    def test_bad_pressure_does_not_disappear_in_minimum(self) -> None:
+        """Reject NaNs before pandas can skip them when finding the minimum."""
+        self.node["pressure"] = self.table.replace(10.0, math.nan)
+        with self.assertRaisesRegex(RuntimeError, "pressure"):
+            ltown.checked_hydraulics(self.node, self.link, ltown.STEP_S)
+
+    def test_nonfinite_key(self) -> None:
+        """Invalid settings never enter the cache."""
+        with self.assertRaisesRegex(ValueError, "finite"):
+            ltown.key(40, math.inf)

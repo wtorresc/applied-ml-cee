@@ -89,8 +89,35 @@ class Run:
     closed_steps: tuple[int, int]
 
 
+@dataclass(frozen=True)
+class Hydraulics:
+    """EPANET time series checked against the requested duration and report interval."""
+
+    node: dict[str, pd.DataFrame]
+    link: dict[str, pd.DataFrame]
+
+
+def checked_hydraulics(
+    node: dict[str, pd.DataFrame] | None, link: dict[str, pd.DataFrame] | None, duration: float
+) -> Hydraulics:
+    """Check every series consumed by the valve, graph and agent exercises."""
+    if node is None or link is None:
+        raise RuntimeError("EPANET omitted the node or link results")
+    expected = np.arange(0, duration + 1, STEP_S)
+    for group, fields in ((node, ("pressure", "demand", "head")), (link, ("status", "flowrate"))):
+        for name in fields:
+            table = group.get(name)
+            if table is None or table.empty or not np.array_equal(table.index, expected):
+                raise RuntimeError(f"incomplete EPANET time series for {name}")
+            if not np.isfinite(table.to_numpy()).all():
+                raise RuntimeError(f"nonfinite EPANET values for {name}")
+    return Hydraulics(node, link)
+
+
 def key(s1: float, s2: float) -> Pair:
     """The cache key of a pair of settings: each rounded to the micrometre."""
+    if not np.isfinite([s1, s2]).all():
+        raise ValueError("valve settings must be finite")
     return (round(float(s1), 6), round(float(s2), 6))
 
 
@@ -99,6 +126,13 @@ def mean_leak_2018() -> float:
     d = pd.read_csv(require(LEAKS_2018, "fetch_battledim.sh"), sep=";", decimal=",", index_col=0)
     assert d.shape == (105_120, 14), d.shape
     return float(d.sum(axis=1).mean())
+
+
+def _required[T](component: T | None, name: str) -> T:
+    """Fail at the lookup if the network lacks a required component."""
+    if component is None:
+        raise ValueError(f"missing L-Town component {name!r}")
+    return component
 
 
 def zones(wn: wntr.network.WaterNetworkModel) -> tuple[list[str], list[str], list[str]]:
@@ -114,7 +148,7 @@ def zones(wn: wntr.network.WaterNetworkModel) -> tuple[list[str], list[str], lis
     junctions = set(wn.junction_name_list)
     area_a, area_c, area_b = (sorted(set(p) & junctions) for p in parts[:3])
     assert (len(area_a), len(area_b), len(area_c)) == (657, 31, 92)
-    assert wn.get_link("PRV-3").end_node_name in area_b and "T1" in parts[1]
+    assert _required(wn.get_link("PRV-3"), "PRV-3").end_node_name in area_b and "T1" in parts[1]
     return area_a, area_b, area_c
 
 
@@ -124,7 +158,8 @@ def peak_day(wn: wntr.network.WaterNetworkModel) -> int:
     total = np.zeros(7 * steps)
     for _, j in wn.junctions():
         for d in j.demand_timeseries_list:
-            mult = np.asarray(wn.get_pattern(d.pattern_name).multipliers, dtype=np.float64)
+            pattern = _required(wn.get_pattern(d.pattern_name), d.pattern_name)
+            mult = np.asarray(pattern.multipliers, dtype=np.float64)
             total += d.base_value * np.resize(mult, total.size)  # a 1-step pattern is constant
     return int(total.reshape(7, steps).sum(axis=1).argmax())
 
@@ -132,7 +167,9 @@ def peak_day(wn: wntr.network.WaterNetworkModel) -> int:
 def _customers(wn: wntr.network.WaterNetworkModel, names: list[str]) -> list[str]:
     """Junctions with any positive demand."""
     return [
-        n for n in names if any(d.base_value > 0 for d in wn.get_node(n).demand_timeseries_list)
+        n
+        for n in names
+        if any(d.base_value > 0 for d in _required(wn.get_node(n), n).demand_timeseries_list)
     ]
 
 
@@ -175,6 +212,8 @@ class LTown:
         self._length = self._served_length()
         self.coef = np.zeros(len(self.area_a))
         self.target = mean_leak_2018() if self.leak_target is None else self.leak_target
+        if not np.isfinite(self.target) or self.target <= 0:
+            raise ValueError("leakage target must be positive and finite")
         self._calibrate()
 
     def _served_length(self) -> np.ndarray:
@@ -187,7 +226,7 @@ class LTown:
                     length[index[end]] += p.length / 2
         return length
 
-    def _simulate(self, s1: float, s2: float) -> wntr.sim.SimulationResults:
+    def _simulate(self, s1: float, s2: float) -> Hydraulics:
         """Run EPANET with the valve settings and the current emitter coefficients.
 
         Raises:
@@ -195,9 +234,10 @@ class LTown:
                 stops before the end of the day.
         """
         for name, s in zip(VALVES, (s1, s2), strict=True):
-            self.wn.get_link(name).initial_setting = float(s)
+            _required(self.wn.get_link(name), name).initial_setting = float(s)
         for name, c in zip(self.area_a, self.coef, strict=True):
-            self.wn.get_node(name).emitter_coefficient = float(c) if c > 0 else None
+            node = _required(self.wn.get_node(name), name)
+            node.emitter_coefficient = float(c) if c > 0 else None
         sim = wntr.sim.EpanetSimulator(self.wn)
         # One temporary directory per run, removed when it ends (also in pool workers, which exit
         # without running finalizers). EPANET also writes a scratch file (enXXXXXX) to the working
@@ -208,9 +248,9 @@ class LTown:
         failed = [w for w in sim.enData.errcodelist if any(s in w for s in SOLVER_WARNINGS)]
         if failed:
             raise RuntimeError(f"EPANET did not solve the hydraulics at ({s1}, {s2}): {failed}")
-        return res
+        return checked_hydraulics(res.node, res.link, self.wn.options.time.duration)
 
-    def _leak(self, res: wntr.sim.SimulationResults) -> np.ndarray:
+    def _leak(self, res: Hydraulics) -> np.ndarray:
         """Background leakage of Area A at each step, m^3/s."""
         p = res.node["pressure"][self.area_a].to_numpy().clip(min=0.0)
         return (p**self.n1 * self.coef).sum(axis=1)
@@ -230,17 +270,20 @@ class LTown:
         p = res.node["pressure"][self.area_a].to_numpy().clip(min=0.0)
         weight = self._length / self._length.sum()
         total = self.target / 3600 / float((p**self.n1 * weight).sum(axis=1).mean())
-        for _ in range(20):
+        for iteration in range(1, 21):
             self.coef = total * weight
             res = self._simulate(*TODAY)
             leak = float(self._leak(res).mean()) * 3600
+            if not np.isfinite(leak) or leak <= 0:
+                raise RuntimeError("calibration requires positive finite leakage")
             if abs(leak / self.target - 1) < 1e-6:
+                reported = (res.node["demand"][self.area_a].to_numpy() - demand).sum(axis=1).mean()
+                if abs(reported * 3600 - leak) >= 1e-3 * self.target:
+                    raise RuntimeError("emitter flow disagrees with simulated demand")
                 break
+            if iteration == 20:
+                raise RuntimeError(f"leakage calibration did not converge: {leak} vs {self.target}")
             total *= self.target / leak
-        else:
-            raise RuntimeError(f"leakage calibration did not converge: {leak} vs {self.target}")
-        reported = (res.node["demand"][self.area_a].to_numpy() - demand).sum(axis=1).mean()
-        assert abs(reported * 3600 - leak) < 1e-3 * self.target, (reported * 3600, leak)
         self.cache.clear()
 
     def run(self, s1: float, s2: float) -> Run:
@@ -252,14 +295,16 @@ class LTown:
             low = p.min()
             node = str(low.idxmin())
             status = res.link["status"][list(VALVES)].to_numpy()
+            open_1, open_2 = (status == 1).sum(axis=0)
+            closed_1, closed_2 = (status == 0).sum(axis=0)
             self.cache[k] = Run(
                 leak=float(self._leak(res).mean()) * 3600,
                 pmin=float(low.min()),
                 node=node,
                 hour=float(p[node].idxmin()) / 3600,
-                open_steps=tuple(int(v) for v in (status == 1).sum(axis=0)),
+                open_steps=(int(open_1), int(open_2)),
                 pmin_c=float(res.node["pressure"][self.area_c].to_numpy().min()),
-                closed_steps=tuple(int(v) for v in (status == 0).sum(axis=0)),
+                closed_steps=(int(closed_1), int(closed_2)),
             )
         return self.cache[k]
 
@@ -273,13 +318,13 @@ class LTown:
         area |= dict.fromkeys(self.area_c, "C")
         out = []
         for _, p in self.wn.pipes():
-            a, b = self.wn.get_node(p.start_node_name), self.wn.get_node(p.end_node_name)
+            a, b = p.start_node, p.end_node
             out.append((a.coordinates, b.coordinates, area.get(a.name) or area.get(b.name)))
         return out
 
     def outlet_xy(self, valve: str) -> tuple[float, float]:
         """Map coordinates of a valve's outlet (the junction it feeds)."""
-        return self.wn.get_node(self.wn.get_link(valve).end_node_name).coordinates
+        return _required(self.wn.get_link(valve), valve).end_node.coordinates
 
     @property
     def runs(self) -> int:

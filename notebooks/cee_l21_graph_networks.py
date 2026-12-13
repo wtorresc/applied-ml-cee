@@ -448,6 +448,21 @@ def _(DAY_S, N1, Path, RAW, SOLVER_WARNINGS, STEP_S, TODAY, contextlib, np, nx, 
             failed = [w for w in sim.enData.errcodelist if any(s in w for s in SOLVER_WARNINGS)]
             if failed:
                 raise RuntimeError(f"EPANET did not solve the hydraulics at ({s1}, {s2}): {failed}")
+            node, link = res.node, res.link
+            duration = self.wn.options.time.duration
+            if node is None or link is None:
+                raise RuntimeError("EPANET omitted the node or link results")
+            expected = np.arange(0, duration + 1, STEP_S)
+            for group, fields in (
+                (node, ("pressure", "demand", "head")),
+                (link, ("status", "flowrate")),
+            ):
+                for name in fields:
+                    table = group.get(name)
+                    if table is None or table.empty or not np.array_equal(table.index, expected):
+                        raise RuntimeError(f"incomplete EPANET time series for {name}")
+                    if not np.isfinite(table.to_numpy()).all():
+                        raise RuntimeError(f"nonfinite EPANET values for {name}")
             return res
 
         def leak(self, res) -> np.ndarray:

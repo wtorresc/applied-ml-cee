@@ -269,11 +269,11 @@ class Tools:
             accuracy: EPANET's hydraulic accuracy; None keeps the network file's own (0.01).
         """
         self.town = ltown.LTown(accuracy=accuracy)
-        self.sims: dict[tuple[float, float], wntr.sim.SimulationResults] = {}
+        self.sims: dict[tuple[float, float], ltown.Hydraulics] = {}
         self.balance: dict[tuple[float, float], float] = {}
         self.inject: str | None = None
 
-    def sim(self, prv1: float, prv2: float) -> wntr.sim.SimulationResults:
+    def sim(self, prv1: float, prv2: float) -> ltown.Hydraulics:
         """The day's simulation at the settings, cached; records its mass balance.
 
         Args:
@@ -281,7 +281,7 @@ class Tools:
             prv2: PRV-2's setting, m.
 
         Returns:
-            WNTR's results for the day, simulated at ``ltown.key`` of the settings.
+            Validated hydraulic results for the day, simulated at ``ltown.key`` of the settings.
         """
         key = ltown.key(check_setting("prv1", prv1), check_setting("prv2", prv2))
         if key not in self.sims:
@@ -293,7 +293,7 @@ class Tools:
             self.sims[key] = res
         return self.sims[key]
 
-    def row(self, res: wntr.sim.SimulationResults, kind: str, what: str, hour: int) -> pd.Series:
+    def row(self, res: ltown.Hydraulics, kind: str, what: str, hour: int) -> pd.Series:
         """Values of one kind at an hour of the day.
 
         Args:
