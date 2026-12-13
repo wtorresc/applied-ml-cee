@@ -163,6 +163,12 @@ after fetching the river data with `bash scripts/fetch_usgs.sh`, run
 `make -C lectures verify-cee_l11_conformal_shift`. This writes a separate run to
 `lectures/build/verify/` and compares it with the published results. Investigate changed
 values before updating slide text, the corresponding notebook and the published files.
+To repeat the eight experiments used in the energy ledger, run
+`make -C lectures verify-gpu` on a CUDA host with the course datasets and model checkpoints.
+It checks for a usable GPU, then runs Lectures 16–22 and 25 one at a time. A failure
+leaves a nonzero exit status after the remaining comparisons finish. Each run has a
+log in `lectures/build/verify/`. The published ledger still uses the original timings.
+
 See the [methodology and code review](REVIEW.md) for the checks performed and remaining issues.
 
 ## Credits

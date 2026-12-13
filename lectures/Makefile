@@ -7,6 +7,7 @@
 #                                   to it in PowerPoint)
 #   make claims                     every comparison, cause, and universal claim in every deck
 #   make numbers                    every deck number that no numbers.json value renders to
+#   make verify-gpu                 check all eight GPU runs in turn on a CUDA host
 #   make verify-cee_l21_graph_networks
 #                                   rerun one figure script into build/verify/ and diff its
 #                                   numbers.json against build/fig/'s (the stamp is not touched)
@@ -30,7 +31,7 @@ PANDOC := pandoc --slide-level=2 --reference-doc=$(TEMPLATE) \
 
 diagrams = $(patsubst figures/diagrams/%.tex,$(BUILD)/fig/%.png,$(wildcard figures/diagrams/$(1)/*.tex))
 
-.PHONY: all template clean claims numbers
+.PHONY: all template clean claims numbers verify-gpu
 .SECONDARY:
 .SECONDEXPANSION:
 # A recipe that fails must not leave a target that looks up to date.
@@ -117,9 +118,10 @@ $(BUILD)/fig/cee_l27_fairness/.stamp: $(NBI) figures/cee_l06_linear_classifiers.
   $(DATA)/raw/svi/SVI_2022_Illinois_county.csv
 # The ledger consumes recorded run times. A standalone L28 build can use the
 # published numbers without retraining models. Full builds wait for the producers.
-GPU_NUMBERS := $(foreach s,cee_l16_segmentation cee_l17_transformers cee_l18_vision_foundation \
+GPU_STEMS := cee_l16_segmentation cee_l17_transformers cee_l18_vision_foundation \
   cee_l19_language_models cee_l20_time_series cee_l21_graph_networks cee_l22_point_clouds \
-  cee_l25_agents,$(BUILD)/fig/$(s)/numbers.json)
+  cee_l25_agents
+GPU_NUMBERS := $(GPU_STEMS:%=$(BUILD)/fig/%/numbers.json)
 $(BUILD)/fig/cee_l28_ai_infrastructure/.stamp: \
   $(addprefix $(DATA)/derived/egrid2023/,BA23.csv ST23.csv PLNT23.csv) \
   $(addprefix $(DATA)/raw/grid/,EIA930_BALANCE_2024_Jan_Jun.csv EIA930_BALANCE_2024_Jul_Dec.csv) \
@@ -139,6 +141,12 @@ verify-%: figures/%.py
 	mkdir -p $(BUILD)/verify
 	$(PY) figures/$*.py --out $(BUILD)/verify/$* > $(BUILD)/verify/$*.log
 	$(PY) tools/diff_numbers.py $(BUILD)/fig/$*/numbers.json $(BUILD)/verify/$*/numbers.json
+
+# Run serially so that the jobs do not compete for the same GPU. Collect every
+# difference even when a previous lecture failed to reproduce.
+verify-gpu:
+	@$(PY) -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else "verify-gpu requires a CUDA device")'
+	$(MAKE) -j1 --keep-going $(addprefix verify-,$(GPU_STEMS))
 
 # Reading lists for the decks; neither runs a figure script.
 # claims: every sentence that compares, gives a cause, or says "every"/"only" (always exit 0).
