@@ -1,0 +1,49 @@
+name: Course checks
+
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install test and publication dependencies
+        run: |
+          # PyTorch distributes the CPU wheels as this pair on its own index.
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+          python -m pip install ruff==0.17.5
+          python - <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          features = tomllib.loads(Path("pixi.toml").read_text())["feature"]
+          pins = features["ml"]["dependencies"] | features["notebook"]["dependencies"]
+          packages = "numpy scipy pandas scikit-learn matplotlib pillow nbformat marimo".split()
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", *(pkg + pins[pkg] for pkg in packages)],
+              check=True,
+          )
+          PY
+          python -m pip check
+      - name: Lint and format
+        run: |
+          ruff check .
+          ruff format --check .
+          shellcheck scripts/*.sh
+      - name: Test methods and publication tools
+        run: python -m unittest discover -s tests -t .
+      - name: Check estimators, marimo sources and Jupyter exports
+        run: |
+          python lectures/tools/check_estimators.py lectures/figures/*.py
+          python scripts/check_course.py

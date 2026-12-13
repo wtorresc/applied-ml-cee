@@ -133,12 +133,18 @@ the installed packages. They need no downloads or model checkpoints.
 
 ```bash
 pixi run -e aml-env test
-pixi run -e aml-env python -m marimo check notebooks/*.py
-pixi run -e aml-env python lectures/tools/check_estimators.py lectures/figures/*.py notebooks/*.py
+pixi run -e aml-env python scripts/check_course.py
+pixi run -e aml-env python lectures/tools/check_estimators.py lectures/figures/*.py
 pixi exec --spec ruff ruff check .
 pixi exec --spec ruff ruff format --check .
 pixi exec --spec shellcheck shellcheck scripts/*.sh
 ```
+
+The [CI workflow](.github/workflows/course.yml) runs these checks on pushes and pull
+requests with a CPU test environment. It uses the [PyTorch CPU wheel pair](https://pytorch.org/get-started/previous-versions/#v2100)
+for import and fixture tests. Use the locked Pixi environment to reproduce results.
+The course check compares the lecture file sets, runs marimo and estimator checks on each
+notebook, and compares fresh exports with the published cells, ignoring generated cell IDs.
 
 Edit notebooks in `notebooks/` and run `pixi run -e aml-env export-ipynb` to refresh Jupyter.
 Keep the `fetch_*.sh` commands as the entry points for downloads. Their Python derivations

@@ -9,9 +9,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
+import check_course
 import check_estimators
 import diff_numbers
 import export_notebooks
+import nbformat
 
 import common
 import math_fallback
@@ -93,3 +95,22 @@ class BuildTest(unittest.TestCase):
                     self.assertFalse(export_notebooks.export_one(dest.with_suffix(".py"), dest))
                     self.assertEqual(dest.read_text(), "previous export")
                     self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+
+class CourseTest(unittest.TestCase):
+    """Distinguish conversion noise from changes to an exercise."""
+
+    def test_export_comparison(self) -> None:
+        """Ignore new cell IDs but compare content and reject Python syntax errors."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "lecture.ipynb"
+
+            def export(source: str) -> dict:
+                cell = nbformat.v4.new_code_cell(source)
+                nbformat.write(nbformat.v4.new_notebook(cells=[cell]), path)
+                return check_course.notebook_content(path)
+
+            self.assertEqual(export("x = 1"), export("x = 1"))
+            self.assertNotEqual(export("x = 1"), export("x = 2"))
+            with self.assertRaises(SyntaxError):
+                export("x =")
