@@ -705,9 +705,12 @@ def _(Image, Parallel, WORKERS, backbone, copy, delayed, df, feats, np, preproce
       torch):  # fmt: skip
     def tile_at(path, factor):
         """A tile shrunk to 256 / factor px (box filter), uint8."""
+        if isinstance(factor, bool) or not isinstance(factor, int) or factor <= 0 or 256 % factor:
+            raise ValueError("shrink factor must be a positive divisor of 256")
         img = read_tile(path)
         if factor > 1:
-            img = np.array(Image.fromarray(img).resize((256 // factor,) * 2, Image.Resampling.BOX))
+            side = 256 // factor
+            img = np.array(Image.fromarray(img).resize((side, side), Image.Resampling.BOX))
         return img
 
     def embed(model, paths, factor=1):
@@ -715,7 +718,7 @@ def _(Image, Parallel, WORKERS, backbone, copy, delayed, df, feats, np, preproce
 
         Tiles are decoded in worker processes; the network runs on batches of 128, on a
         channels-last copy of `model` (the caller's model is left as it was)."""
-        model = copy.deepcopy(model).to(memory_format=torch.channels_last)
+        model = copy.deepcopy(model).to(device="cpu", memory_format=torch.channels_last)
         out = []
         with torch.inference_mode():
             for i in range(0, len(paths), 2048):  # a multiple of 128: the same batches
@@ -725,16 +728,22 @@ def _(Image, Parallel, WORKERS, backbone, copy, delayed, df, feats, np, preproce
                 for j in range(0, len(imgs), 128):
                     x = torch.stack([preprocess(im) for im in imgs[j : j + 128]])
                     out.append(model(x.to(memory_format=torch.channels_last)).numpy())
-        f = np.concatenate(out).astype(np.float32)
-        assert f.shape == (len(paths), 512), f.shape
+        if not out or any(a.dtype != np.float32 or a.ndim != 2 or a.shape[1] != 512 for a in out):
+            raise ValueError("expected batches of 512 float32 features per tile")
+        f = np.concatenate(out)
+        if len(f) != len(paths) or not np.isfinite(f).all():
+            raise ValueError("expected one finite feature vector per tile")
         return f
 
     r18_feat = backbone()
     _rows = np.arange(0, len(df), len(df) // 64)[:64]
-    _gap = float(
-        np.abs(embed(r18_feat, df["path"].to_numpy()[_rows].tolist()) - feats[_rows]).max()
-    )
-    assert _gap < 1e-3, _gap
+    _plain = embed(r18_feat, df["path"].to_numpy()[_rows].tolist())
+    _expected = feats[_rows]
+    if _plain.shape != _expected.shape or _plain.dtype != _expected.dtype:
+        raise ValueError("feature shape or dtype differs from the cache")
+    _gap = float(np.abs(_plain - _expected).max())
+    if not np.isfinite(_gap) or _gap >= 1e-3:
+        raise ValueError(f"features differ from the cache by {_gap}")
     print(f"cache agrees within {_gap:.1e} on {len(_rows)} tiles")
     return embed, r18_feat
 

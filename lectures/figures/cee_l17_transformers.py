@@ -62,6 +62,8 @@ from sdnet import (
     SIZE,
     VIT_WEIGHTS,
     backbone,
+    cache_gap,
+    feature_rows,
     load,
     load_vit,
     photo_split,
@@ -440,7 +442,7 @@ class Shuffled(Dataset):
         return x if self.perm is None else shuffle_blocks(x, self.perm)
 
 
-def embed(model: nn.Module, paths: list[str], perm: np.ndarray | None) -> np.ndarray:
+def embed(model: nn.Module, paths: list[str], perm: np.ndarray | None, *, width: int) -> np.ndarray:
     """Features of ``paths`` under ``model``, blocks in the order ``perm`` (None: as taken)."""
     dev = device()
     model = model.eval().to(dev)
@@ -448,9 +450,7 @@ def embed(model: nn.Module, paths: list[str], perm: np.ndarray | None) -> np.nda
     loader = DataLoader(Shuffled(paths, perm), batch_size=256, num_workers=workers, shuffle=False)
     with torch.inference_mode():
         out = [model(x.to(dev)).cpu().numpy() for x in loader]
-    if not out or any(batch.dtype != np.float32 for batch in out):
-        raise ValueError("expected nonempty float32 feature batches")
-    return np.concatenate(out)
+    return feature_rows(out, len(paths), width)
 
 
 class ShuffleRun(TypedDict):
@@ -492,15 +492,12 @@ def shuffle_test(
     perms = [np.random.default_rng((SEED, i)).permutation(BLOCKS**2) for i in range(SHUFFLES)]
     paths = df["path"].tolist()
 
-    def evaluate(name: str, model: nn.Module, cached: np.ndarray) -> ShuffleRun:
+    def evaluate(model: nn.Module, cached: np.ndarray) -> ShuffleRun:
         t0 = time.perf_counter()
-        plain = embed(model, paths, None)
-        if plain.shape != cached.shape or plain.dtype != cached.dtype:
-            raise ValueError(f"{name}: feature shape or dtype differs from the cache")
-        gap = float(np.abs(plain - cached).max())
-        if not np.isfinite(gap) or gap > 1e-3:
-            raise ValueError(f"{name}: tiles as taken do not reproduce the cache")
-        shuffled = [embed(model, paths, p) for p in perms]
+        width = cached.shape[1]
+        plain = embed(model, paths, None, width=width)
+        gap = cache_gap(plain, cached)
+        shuffled = [embed(model, paths, p, width=width) for p in perms]
         seconds = time.perf_counter() - t0
         base = screen(plain, y, part, df).numbers["all"]
         runs = [screen(f, y, part, df).numbers["all"] for f in shuffled]
@@ -518,8 +515,8 @@ def shuffle_test(
         "block": BLOCK,
         "blocks": BLOCKS**2,
         "fixed_points": [int((p == np.arange(BLOCKS**2)).sum()) for p in perms],
-        "resnet18": evaluate("resnet18", backbone(), rfeat),
-        "vit_b_16": evaluate("vit_b_16", vit(), vfeat),
+        "resnet18": evaluate(backbone(), rfeat),
+        "vit_b_16": evaluate(vit(), vfeat),
     }
 
 

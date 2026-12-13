@@ -55,6 +55,31 @@ DARK_LINE: np.ndarray = np.array([[1.0, 1.0, 1.0], [1.0, -8.0, 1.0], [1.0, 1.0, 
 _ORIGINAL_INDEX_SHA256 = "edba8da1294eed84ddc6c624828913bae0ef0e3e88f86586070552dda787de92"
 
 
+def feature_rows(batches: list[np.ndarray], rows: int, width: int) -> np.ndarray:
+    """Stack one finite float32 feature vector per tile without implicit conversion."""
+    if rows <= 0 or width <= 0 or not batches:
+        raise ValueError("expected nonempty tile features")
+    for batch in batches:
+        if batch.dtype != np.float32 or batch.ndim != 2 or batch.shape[1] != width:
+            raise ValueError(f"expected {width} float32 features per tile")
+        if not np.isfinite(batch).all():
+            raise ValueError("non-finite tile features")
+    features = np.concatenate(batches)
+    if len(features) != rows:
+        raise ValueError(f"expected {rows} tile embeddings, got {len(features)}")
+    return features
+
+
+def cache_gap(features: np.ndarray, cached: np.ndarray) -> float:
+    """Check for aligned, matching features before measuring any perturbation."""
+    if features.shape != cached.shape or features.dtype != cached.dtype or not features.size:
+        raise ValueError("feature shape or dtype differs from the cache")
+    gap = float(np.abs(features - cached).max())
+    if not np.isfinite(gap) or gap >= 1e-3:
+        raise ValueError(f"features differ from the cache by {gap}")
+    return gap
+
+
 def load_cache(
     path: Path,
     expected: Mapping[str, object],

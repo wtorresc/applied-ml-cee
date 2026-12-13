@@ -1981,7 +1981,7 @@ def _(
             x = tile_tensor(self.paths[i])[0]  # (3, 224, 224)
             return x if self.perm is None else shuffle_blocks(x, self.perm)
 
-    def embed(model, paths, perm):
+    def embed(model, paths, perm, *, width):
         """Features of ``paths`` under ``model``, blocks in the order ``perm`` (None: as taken)."""
         model = model.eval().to(DEVICE)
         loader = DataLoader(
@@ -1989,9 +1989,12 @@ def _(
         )
         with torch.inference_mode():
             out = [model(_x.to(DEVICE)).cpu().numpy() for _x in loader]
-        if not out or any(batch.dtype != np.float32 for batch in out):
-            raise ValueError("expected nonempty float32 feature batches")
-        return np.concatenate(out)
+        if not out or any(a.dtype != np.float32 or a.ndim != 2 or a.shape[1] != width for a in out):
+            raise ValueError(f"expected batches of {width} float32 features per tile")
+        features = np.concatenate(out)
+        if len(features) != len(paths) or not np.isfinite(features).all():
+            raise ValueError("expected one finite feature vector per tile")
+        return features
 
     # The identity permutation reassembles a tile exactly; otherwise block k of the output is
     # block perm[k] of the input
@@ -2040,14 +2043,14 @@ def _(
     for _name, _make, _cached in (("resnet18", backbone, rfeat), ("vit_b_16", vit, vfeat)):
         _model = _make()
         _t0 = time.perf_counter()
-        _plain = embed(_model, _paths, None)
+        _plain = embed(_model, _paths, None, width=_cached.shape[1])
         _expected = _cached[_rows]
         if _plain.shape != _expected.shape or _plain.dtype != _expected.dtype:
             raise ValueError(f"{_name} feature shape or dtype differs from the cache")
         _gap = float(np.abs(_plain - _expected).max())
-        if not np.isfinite(_gap) or _gap > 1e-3:
+        if not np.isfinite(_gap) or _gap >= 1e-3:
             raise ValueError(f"{_name} features do not reproduce the cache")
-        _shuffled = [embed(_model, _paths, _p) for _p in _perms]
+        _shuffled = [embed(_model, _paths, _p, width=_cached.shape[1]) for _p in _perms]
         _seconds = time.perf_counter() - _t0
         _base = screen(_plain, _y, _part, _sub).numbers["all"]
         _runs = [screen(_f, _y, _part, _sub).numbers["all"] for _f in _shuffled]

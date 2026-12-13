@@ -1,10 +1,12 @@
-"""Check the information available to the neighbouring-tile diagnostic."""
+"""Test the tile features and neighbouring-label diagnostic in the vision lectures."""
 
 import unittest
 
 import cee_l15_convolutional_networks as cnn
 import numpy as np
 import pandas as pd
+
+import sdnet
 
 
 class SiblingTest(unittest.TestCase):
@@ -46,3 +48,31 @@ class SiblingTest(unittest.TestCase):
         for known in ([0, 0], [-1], [1], [0.5]):
             with self.subTest(known=known), self.assertRaises((TypeError, ValueError)):
                 cnn.sibling_scores(self.tiles, np.array(known), np.array([1]), 0.25)
+
+
+class FeatureTest(unittest.TestCase):
+    """Check the model outputs before a probe can learn from them."""
+
+    def test_float32_batches(self) -> None:
+        """Reject promotion, missing rows and non-finite values even in the last batch."""
+        first = np.zeros((2, 3), dtype=np.float32)
+        last = np.ones((1, 3), dtype=np.float32)
+        actual = sdnet.feature_rows([first, last], 3, 3)
+        np.testing.assert_array_equal(actual, np.vstack([first, last]), strict=True)
+        for invalid in (last.astype(np.float64), last[:, :2], first, last[0], last * np.nan):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                sdnet.feature_rows([first, invalid], 3, 3)
+
+    def test_cache_alignment(self) -> None:
+        """Broadcastable arrays and NaN gaps cannot pass the reproduction check."""
+        batch = np.ones((2, 3), dtype=np.float32)
+        self.assertEqual(sdnet.cache_gap(batch, batch.copy()), 0)
+        for cache in (batch[:1], batch.astype(np.float64), batch * np.nan, batch + 0.1):
+            with self.subTest(cache=cache), self.assertRaises(ValueError):
+                sdnet.cache_gap(batch, cache)
+
+    def test_tile_scale(self) -> None:
+        """Reject factors that would be silently rounded or leave the image unchanged."""
+        for factor in (0, -1, True, 1.5, 3, 512):
+            with self.subTest(factor=factor), self.assertRaisesRegex(ValueError, "divisor"):
+                cnn._tile_at(("unused", factor))

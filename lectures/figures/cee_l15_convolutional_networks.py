@@ -56,6 +56,8 @@ from sdnet import (
     SIZE,
     SURFACES,
     backbone,
+    cache_gap,
+    feature_rows,
     load,
     mosaic,
     photo_split,
@@ -850,9 +852,12 @@ def _tile_at(job: tuple[str, int]) -> np.ndarray:
         uint8 (h, w, 3).
     """
     path, factor = job
+    if isinstance(factor, bool) or not isinstance(factor, int) or factor <= 0 or 256 % factor:
+        raise ValueError("shrink factor must be a positive divisor of 256")
     img = read_tile(path)
     if factor > 1:
-        img = np.array(Image.fromarray(img).resize((256 // factor,) * 2, Image.Resampling.BOX))
+        side = 256 // factor
+        img = np.array(Image.fromarray(img).resize((side, side), Image.Resampling.BOX))
     return img
 
 
@@ -871,7 +876,7 @@ def embed(model: nn.Module, paths: list[str], factor: int = 1) -> np.ndarray:
     Returns:
         float32 features, shape (len(paths), 512).
     """
-    model = copy.deepcopy(model).to(memory_format=torch.channels_last)
+    model = copy.deepcopy(model).to(device="cpu", memory_format=torch.channels_last)
     out = []
     with ProcessPoolExecutor(WORKERS) as pool, torch.inference_mode():
         for i in range(0, len(paths), 2048):  # a multiple of 128: the same batches as one by one
@@ -880,9 +885,7 @@ def embed(model: nn.Module, paths: list[str], factor: int = 1) -> np.ndarray:
             for j in range(0, len(imgs), 128):
                 x = torch.stack([preprocess(im) for im in imgs[j : j + 128]])
                 out.append(model(x.to(memory_format=torch.channels_last)).numpy())
-    feats = np.concatenate(out).astype(np.float32)
-    assert feats.shape == (len(paths), 512), feats.shape
-    return feats
+    return feature_rows(out, len(paths), 512)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1268,9 +1271,7 @@ def resolution(
     paths = df["path"].to_numpy()[rows].tolist()
     # the cache was made by scripts/derive_sdnet2018.py; the same preprocessing here must agree
     check = embed(model, paths[:256])
-    gap = float(np.abs(check - feats[rows[:256]]).max())
-    if gap >= 1e-3:
-        raise ValueError(f"features differ from the cache by {gap}")
+    gap = cache_gap(check, feats[rows[:256]])
     out: dict[str, object] = {"cracked": len(pos), "uncracked": len(neg), "cache_gap": gap}
     ps = {}
     for f in (1, 2, 4):
