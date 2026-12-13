@@ -38,8 +38,8 @@ Give the answers before moving on.
 The decision: flag, every 5 minutes, the junctions whose pressure is below 35 psi (24.6 m)
 though no sensor reads them. A missed flag is a customer without service, or a backflow risk;
 a false flag sends a crew. L-Town is the BattLeDIM benchmark's town (Vrachimis et al., 2022;
-Lectures 12 and 14): its EPANET model, and two years of its SCADA readings. We simulate days
-with the model to learn from, and test on simulated days and on 2019's measurements.
+Lectures 12 and 14). The benchmark authors simulated two years of SCADA readings. We generate
+separate training and test scenarios with the nominal EPANET model and then check the 2019 benchmark.
 :::
 
 ## Your turn: estimate the pressure at n213
@@ -213,7 +213,7 @@ served worse: report errors zone by zone.
 1. Use 2 message-passing layers instead of 12.
 2. Close one pipe (p182, 200 mm) on the test days.
 3. Raise the town's demand to ×1.5–1.8, beyond training's ×0.7–1.3.
-4. Estimate 2019's measured sensors, one hidden at a time, from the other 32.
+4. Predict each synthetic 2019 sensor reading from the other 32 sensors.
 
 Write what happens to each, for the GNN and for the MLP.
 
@@ -267,21 +267,22 @@ Third reveal. Thirty test days with the town's demand at ×1.5–1.8, beyond any
 training. The GNN's error grows from 0.19 to 0.31 m, the MLP's from 0.18 to 0.31, the nearest sensor's from 0.25 to 0.47: even the method that learns nothing errs more, so these days are harder, not only unfamiliar (the head lost along a pipe doubles: 0.029 to 0.058 m on average). The GNN and the MLP stay close (one seed each; the GNN's 0.31 m is budget-limited). One zone breaks the pattern: in Area C, 174 junction-hours fall below 35 psi; the GNN flags 0% of them, the MLP 6%, the nearest sensor 100%.
 :::
 
-## 2019: sensors beat the model alone
+## BattLeDIM’s simulated 2019 readings
 
-![Each of the 33 sensors hidden in turn, its head estimated from the other 32 over 2019's first four weeks (hourly), error per sensor on a log scale with the median: model alone 0.29 m, nearest in zone 0.10 m (one sensor alone in its zone has no estimate), MLP 0.11 m, GNN 0.12 m.](cee_l21_graph_networks/real.png)
+![Each of the 33 sensors hidden in turn, its head estimated from the other 32 over four weeks of hourly synthetic SCADA data, error per sensor on a log scale with the median: model alone 0.29 m, nearest in zone 0.10 m (one sensor alone in its zone has no estimate), MLP 0.11 m, GNN 0.12 m.](cee_l21_graph_networks/real.png)
 
 ::: notes
-Fourth reveal, the decisive one: real readings. Each of the 33 sensors hidden in turn, its
-head estimated hourly from the other 32 over 2019's first four weeks
+BattLeDIM generated these sensor records with a virtual test bed (Vrachimis et al., 2022).
+This checks transfer to different simulated conditions. Field validation would require
+measurements from a utility. Each of the 33 sensors is hidden in turn and its
+head is estimated hourly from the other 32 over 2019's first four weeks
 (672 hours). Medians per sensor: the hydraulic model alone
 0.29 m; nearest in zone 0.10 m;
 MLP 0.11 m; GNN 0.12 m. Over all
 sensors and hours (RMSE): 0.31, 0.18
 (without the one sensor alone in its zone), 0.13, and
-0.24 m. Every data-driven method cuts the model's median error by more than half. 2019 also holds BattLeDIM's leaks, which no method here knows about. The
-networks learned only from simulated days and held up on real ones (simulated hold-outs:
-MLP 0.17, GNN 0.25 m). By median the nearest sensor in the zone (0.103 m, on the 32 sensors it can estimate) is as good as both networks, within centimetres and with one seed per network (MLP 0.112, GNN 0.124, on all 33 sensors); by RMSE the MLP is lowest (0.130, nearest 0.179, GNN 0.235; the GNN's errors are budget-limited).
+0.24 m. Every data-driven method cuts the model's median error by more than half. The benchmark includes leaks that the estimators do not know about.
+Compare the networks' RMSEs on our own held-out scenarios (MLP 0.17, GNN 0.25 m). By median the nearest sensor in the zone (0.103 m, on the 32 sensors it can estimate) is as good as both networks, within centimetres and with one seed per network (MLP 0.112, GNN 0.124, on all 33 sensors); by RMSE the MLP is lowest (0.130, nearest 0.179, GNN 0.235; the GNN's errors are budget-limited).
 :::
 
 ## Who runs the low-pressure flags?
@@ -304,7 +305,7 @@ and pipes are closed) is part of the model: the GNN is only as good as the graph
 
 ## Vote: what estimates the pressures?
 
-- **A.** The MLP: lowest overall error (RMSE), simulated and real.
+- **A.** The MLP, trained for the original network.
 - **B.** The GNN, told of every valve and pipe closure.
 - **C.** The nearest sensor in the zone: no training at all.
 - **D.** The hydraulic model alone, as today.
@@ -313,11 +314,11 @@ Vote alone. Discuss with a neighbor for two minutes. Vote again.
 
 ::: notes
 Peer instruction: vote, discuss two minutes, revote, then explain. The evidence: A has the lowest
-overall error (RMSE) on a fixed network, close to the GNN's with one seed each, and on real
-readings; with one pipe closed its error grows to
+overall error (RMSE) on a fixed network, close to the GNN's with one seed each, and on the 2019
+benchmark. With one pipe closed its error grows to
 2.34 m. B needs every closure recorded and fed to the graph; then
 it errs least of the four (0.45 m, budget-limited). C needs
-no training and matches the networks by median on real data, but gives nothing for a sensor
+no training and has a similar median on the benchmark, but gives nothing for a sensor
 alone in its zone and 0.83 m with the pipe closed. D, today's
 practice, errs most (0.29 m median). A defensible answer: B in the main zone
 where the closure log is reliable, C in the small zones (Area C:

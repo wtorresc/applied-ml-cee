@@ -22,11 +22,11 @@ sensors, the tank level, and the valve settings, and flag customers below 35 psi
   network with 2 and 5 layers; and a multilayer perceptron on the 33 readings (no graph).
   Baselines with no learning: each junction's training mean, and the head of the nearest
   observed node in the same pressure zone (valves and the pump cut the graph into zones).
-- Real data: BattLeDIM's 2019 SCADA pressures (first four weeks, hourly), one sensor hidden at a
-  time and estimated from the other 32, against the hydraulic model alone (EPANET with the
+- Benchmark: BattLeDIM's synthetic 2019 SCADA pressures (four weeks, hourly), one sensor hidden
+  at a time and estimated from the other 32, against the hydraulic model alone (EPANET with the
   file's demand patterns, aligned by weekday on 2018 data, no sensors).
 - Break it: too few layers, a closed pipe (the graph changes), demand beyond training, and
-  simulation against reality.
+  transfer from the nominal model to the benchmark scenarios.
 """
 
 from __future__ import annotations
@@ -34,9 +34,11 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import networkx as nx
@@ -51,7 +53,7 @@ from torch import nn
 import aml_style
 import ltown
 import title_art
-from common import parse_out_dir, require, seed_all, write_run_numbers
+from common import parse_out_dir, require, rmse, seed_all, write_run_numbers
 
 SEED = 21
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -131,6 +133,10 @@ class Graph:
     def without(self, link: str) -> Graph:
         """The same graph with one link removed (both directions), for a closed pipe."""
         keep = np.array([lk != link for lk in self.link_of])
+        if (~keep).sum() != 2 or not np.all(self.edge[~keep, 1] == 1):
+            raise ValueError(f"expected a pipe present in both directions: {link}")
+        if not np.array_equal(self.src[~keep], self.dst[~keep][::-1]):
+            raise ValueError(f"pipe edges must reverse each other: {link}")
         old = np.cumsum(keep) - 1  # new index of each kept edge
         prv = {k: (int(old[f]), int(old[b]), o) for k, (f, b, o) in self.prv.items()}
         return Graph(
@@ -159,13 +165,13 @@ def build_graph(wn: wntr.network.WaterNetworkModel) -> Graph:
     """Nodes, edges, and features of the network (open links only)."""
     nodes = list(wn.node_name_list)
     index = {n: i for i, n in enumerate(nodes)}
-    kind = np.array(
-        [{"Junction": 0, "Reservoir": 1, "Tank": 2}[wn.get_node(n).node_type] for n in nodes]
-    )
+    components = [ltown.require_component(wn.get_node(n), n) for n in nodes]
+    kinds = {"Junction": 0, "Reservoir": 1, "Tank": 2}
+    kind = np.array([kinds[node.node_type] for node in components])
     elev = np.array(
         [
-            wn.get_node(n).base_head if k == 1 else wn.get_node(n).elevation
-            for n, k in zip(nodes, kind, strict=True)
+            node.base_head if k == 1 else node.elevation
+            for node, k in zip(components, kind, strict=True)
         ]
     )
     src, dst, feats, link_of, prv = [], [], [], [], {}
@@ -195,7 +201,7 @@ def build_graph(wn: wntr.network.WaterNetworkModel) -> Graph:
     g.add_edges_from(zip(src, dst, strict=True))
     d = nx.multi_source_dijkstra_path_length(g, set(sensors.tolist()), weight=None)
     hops = np.array([d.get(i, -1) for i in range(len(nodes))])
-    xy = np.array([wn.get_node(n).coordinates for n in nodes], dtype=float)
+    xy = np.array([node.coordinates for node in components], dtype=float)
     area = np.full(len(nodes), -1)
     for i, names in enumerate(ltown.zones(wn)):
         area[[index[n] for n in names]] = i
@@ -261,13 +267,15 @@ def simulate(sc: Scenario) -> np.ndarray:
     rng = np.random.default_rng(sc.seed)
     factor = sc.scale * rng.lognormal(-(NOISE**2) / 2, NOISE, len(wn.junction_name_list))
     saved = []
-    for f, name in zip(factor, wn.junction_name_list, strict=True):
-        for d in wn.get_node(name).demand_timeseries_list:
-            saved.append((d, d.base_value))
-            d.base_value *= f
     start = wn.options.time.pattern_start
-    link = wn.get_link(sc.closed) if sc.closed else None
+    link = ltown.require_component(wn.get_link(sc.closed), sc.closed) if sc.closed else None
+    status = link.initial_status if link is not None else None
     try:
+        for f, name in zip(factor, wn.junction_name_list, strict=True):
+            node = ltown.require_component(wn.get_node(name), name)
+            for demand in node.demand_timeseries_list:
+                saved.append((demand, demand.base_value))
+                demand.base_value *= f
         wn.options.time.pattern_start = sc.day * ltown.DAY_S
         if link is not None:
             link.initial_status = wntr.network.LinkStatus.Closed
@@ -277,7 +285,7 @@ def simulate(sc: Scenario) -> np.ndarray:
             d.base_value = v
         wn.options.time.pattern_start = start
         if link is not None:
-            link.initial_status = wntr.network.LinkStatus.Open
+            link.initial_status = status
     return res.node["head"][list(wn.node_name_list)].to_numpy()[::STRIDE].astype(np.float32)
 
 
@@ -298,6 +306,8 @@ class Snapshots:
     @classmethod
     def of(cls, scs: list[Scenario], heads: np.ndarray) -> Snapshots:
         """From simulated days: every snapshot of every day."""
+        if heads.ndim != 3 or len(heads) != len(scs) or not heads.size:
+            raise ValueError("expected a nonempty snapshot matrix per scenario")
         t = heads.shape[1]
         settings = np.repeat([[s.s1, s.s2] for s in scs], t, axis=0).astype(np.float32)
         hour = np.tile(np.arange(t) * STRIDE * ltown.STEP_S / 3600, len(scs))
@@ -450,6 +460,20 @@ def predict(
     model: nn.Module, g: Graph, sc: Scale, snaps: Snapshots, obs: np.ndarray, *, batch: int = 256
 ) -> np.ndarray:
     """Heads (n, N), m, for snapshots with the given observed masks."""
+    n = len(snaps.heads)
+    if (
+        not n
+        or batch < 1
+        or snaps.heads.shape != (n, len(g.nodes))
+        or snaps.settings.shape != (n, 2)
+    ):
+        raise ValueError("expected nonempty snapshots with aligned heads and valve settings")
+    if obs.dtype != np.bool_ or obs.shape != snaps.heads.shape:
+        raise ValueError("expected one boolean per snapshot and node")
+    if snaps.heads.dtype.kind != "f" or snaps.settings.dtype.kind != "f":
+        raise TypeError("heads and valve settings must be real floating-point arrays")
+    if not np.isfinite(snaps.heads[obs]).all() or not np.isfinite(snaps.settings).all():
+        raise ValueError("missing observed heads or valve settings")
     model.eval()
     dev = next(model.parameters()).device
     heads = torch.as_tensor(snaps.heads, device=dev)
@@ -464,14 +488,21 @@ def predict(
     return np.concatenate(out)
 
 
-def rmse(a: np.ndarray, b: np.ndarray) -> float:
-    """Root-mean-square difference, m."""
-    return float(np.sqrt(np.mean((a - b) ** 2)))
+class TrainingRun(TypedDict):
+    """One learning rate and its best validation checkpoint."""
+
+    lr: float
+    val_rmse: float
+    epochs: int
+    best_epoch: int
+    curve: list[float]
+    seconds: float
+    parameters: int
 
 
 def train(
     model: nn.Module, g: Graph, sc: Scale, tr: Snapshots, va: Snapshots, *, seed: int, lr: float
-) -> dict[str, object]:
+) -> TrainingRun:
     """Adam on squared error at the junctions, sensors hidden at random; early stopping.
 
     The validation snapshots hide sensors with a fixed draw, and the score is the head error
@@ -515,8 +546,11 @@ def train(
             wait += 1
             if wait >= PATIENCE:
                 break
+    if best_state is None:
+        raise RuntimeError("training produced no validation checkpoint")
     model.load_state_dict(best_state)
     return {
+        "lr": lr,
         "val_rmse": best,
         "epochs": len(curve),
         "best_epoch": int(np.argmin(curve)) + 1,
@@ -543,6 +577,8 @@ def nearest_observed(g: Graph, z: nx.Graph, observed: np.ndarray) -> np.ndarray:
     Returns a matrix W (N, N) with ``heads @ W.T`` the estimates; a node with no observed
     node in its zone gets NaN.
     """
+    if observed.dtype != np.bool_ or observed.shape != (len(g.nodes),):
+        raise ValueError("expected one boolean per node")
     obs = set(np.flatnonzero(observed).tolist())
     w = np.full((len(g.nodes), len(g.nodes)), np.nan)
     for comp in nx.connected_components(z):
@@ -636,21 +672,32 @@ def reach_check(model: GNN, g: Graph, sc: Scale, snaps: Snapshots, layers: int) 
     }
 
 
-# ---------------------------------------------------------------- real data and the model alone
+# ---------------------------------------------------------------- synthetic SCADA benchmark
 
 
 def scada(g: Graph, year: int, days: int, every: int) -> tuple[pd.DatetimeIndex, Snapshots]:
-    """BattLeDIM's measured heads: the sensors (pressure + elevation) and the tank.
+    """BattLeDIM's synthetic heads: the sensors (pressure + elevation) and the tank.
 
     The first ``days`` days of the year, every ``every``-th 5-min reading. Reservoir heads
     are the file's; PRV-1 and PRV-2 at the file's settings. Unmeasured nodes are NaN.
     """
+    if days <= 0 or every <= 0:
+        raise ValueError("the observation period and sampling interval must be positive")
     read = {"sep": ";", "decimal": ",", "parse_dates": ["Timestamp"], "index_col": "Timestamp"}
     p = pd.read_csv(require(SCADA[year], "fetch_battledim.sh"), **read)
     lv = pd.read_csv(require(LEVELS[year], "fetch_battledim.sh"), **read)
-    assert list(p.columns) == [g.nodes[i] for i in g.sensors]
-    end = p.index[0] + pd.Timedelta(days=days)
-    p = p[p.index < end].iloc[::every]
+    if list(p.columns) != [g.nodes[i] for i in g.sensors]:
+        raise ValueError("pressure columns must follow the graph's sensor order")
+    expected = pd.date_range(
+        f"{year}-01-01",
+        periods=days * (ltown.DAY_S // ltown.STEP_S),
+        freq=pd.Timedelta(seconds=ltown.STEP_S),
+    )
+    if not p.index[: len(expected)].equals(expected) or not lv.index[: len(expected)].equals(
+        expected
+    ):
+        raise ValueError("missing or misaligned pressure and level timestamps")
+    p = p.iloc[: len(expected) : every]
     lv = lv.loc[p.index]
     heads = np.full((len(p), len(g.nodes)), np.nan, dtype=np.float32)
     heads[:, g.sensors] = p.to_numpy() + g.elev[g.sensors]
@@ -658,6 +705,8 @@ def scada(g: Graph, year: int, days: int, every: int) -> tuple[pd.DatetimeIndex,
     heads[:, tank] = lv["T1"].to_numpy() + g.elev[tank]
     res = np.flatnonzero(g.kind == 1)
     heads[:, res] = g.elev[res]
+    if not np.isfinite(heads[:, np.r_[g.sensors, g.fixed]]).all():
+        raise ValueError("nonfinite measurements at observed nodes")
     settings = np.tile(np.array(ltown.TODAY, dtype=np.float32), (len(p), 1))
     hour = (p.index.hour + p.index.minute / 60).to_numpy()
     return p.index, Snapshots(heads, settings, hour)
@@ -687,18 +736,25 @@ def model_alone(week: np.ndarray, times: pd.DatetimeIndex, first_day: int) -> np
     return week[day * (ltown.DAY_S // ltown.STEP_S) + step]
 
 
-def align_weekday(g: Graph, week: np.ndarray) -> dict[str, object]:
+class WeekdayAlignment(TypedDict):
+    """Weekday chosen from 2018 readings and correlations for all offsets."""
+
+    first_day: int
+    corr: list[float]
+
+
+def align_weekday(g: Graph, week: np.ndarray) -> WeekdayAlignment:
     """Which weekday the file's patterns start on, fitted on 2018's first eight weeks.
 
-    The shift whose nominal sensor heads correlate best with 2018's measured ones; 2019, the
+    The shift whose nominal sensor heads correlate best with 2018's SCADA series; 2019, the
     test period, is not used.
     """
-    times, real = scada(g, 2018, 56, 1)
+    times, readings = scada(g, 2018, 56, 1)
     corr = []
     for k in range(7):
         sim = model_alone(week, times, k)[:, g.sensors]
         a = sim - sim.mean(0)
-        b = real.heads[:, g.sensors] - real.heads[:, g.sensors].mean(0)
+        b = readings.heads[:, g.sensors] - readings.heads[:, g.sensors].mean(0)
         corr.append(float((a * b).sum() / np.sqrt((a**2).sum() * (b**2).sum())))
     return {"first_day": int(np.argmax(corr)), "corr": corr}
 
@@ -718,35 +774,55 @@ def leave_one_out(
     estimate: the nearest-in-zone rule has none for a sensor alone in its zone), their median,
     the RMSE over every estimate, and how many sensors got none.
     """
-    out: dict[str, list[np.ndarray]] = {k: [] for k in [*models, "nearest in zone"]}
+    if alone is not None and alone.shape != snaps.heads.shape:
+        raise ValueError("model-only heads must match all snapshot rows and nodes")
+    out: dict[str, list[np.ndarray | None]] = {k: [] for k in [*models, "nearest in zone"]}
     if alone is not None:
         out["model alone"] = []
-    for s in g.sensors:
-        obs = observe(g, len(snaps.heads), None, hide=int(s))
-        truth = snaps.heads[:, s]
-        for name, m in models.items():
-            out[name].append(predict(m, g, sc, snaps, obs)[:, s] - truth)
-        w = nearest_observed(g, z, obs[0])[s]  # NaN row: no observed node in the zone
-        est = np.nan_to_num(snaps.heads) @ np.nan_to_num(w) if np.isfinite(w).all() else np.nan
-        out["nearest in zone"].append(est - truth)
+    for sensor in g.sensors:
+        obs = observe(g, len(snaps.heads), None, hide=int(sensor))
+        for name, model in models.items():
+            out[name].append(predict(model, g, sc, snaps, obs)[:, sensor])
+        w = nearest_observed(g, z, obs[0])[sensor]
+        # Only an isolated zone may have no remaining observed node.
+        nearest = np.where(obs, snaps.heads, 0.0) @ w if np.isfinite(w).all() else None
+        out["nearest in zone"].append(nearest)
         if alone is not None:
-            out["model alone"].append(alone[:, s] - truth)
+            out["model alone"].append(alone[:, sensor])
+
+    truth = snaps.heads[:, g.sensors].T
     res = {}
-    for k, v in out.items():
-        per = [rmse(e, 0) if np.isfinite(e).all() else None for e in v]
-        ok = [e for e in v if np.isfinite(e).all()]
-        res[k] = {
-            "rmse": rmse(np.stack(ok), 0),
+    for name, estimates in out.items():
+        per = [
+            rmse(pred, target) if pred is not None else None
+            for pred, target in zip(estimates, truth, strict=True)
+        ]
+        present = np.array([pred is not None for pred in estimates], dtype=bool)
+        if not present.any():
+            raise ValueError(f"{name} cannot estimate any sensor")
+        predictions = np.stack([pred for pred in estimates if pred is not None])
+        res[name] = {
+            "rmse": rmse(predictions, truth[present]),
             "per_sensor": per,
             "median": float(np.median([p for p in per if p is not None])),
-            "no_estimate": sum(p is None for p in per),
+            "no_estimate": int((~present).sum()),
         }
     return res
 
 
+class Closure(TypedDict):
+    """Pipe selected for the topology test using validation days only."""
+
+    pipe: str
+    candidates: list[str]
+    mean_change: list[float]
+    diameter_mm: float
+    length_m: float
+
+
 def pick_closure(
     g: Graph, wn: wntr.network.WaterNetworkModel, scs: list[Scenario], open_heads: np.ndarray
-) -> dict[str, object]:
+) -> Closure:
     """The pipe whose closing changes the heads most, among Area A's busiest non-bridge pipes.
 
     Candidates: the 10 pipes inside Area A with the largest mean flow on a nominal day whose
@@ -761,14 +837,19 @@ def pick_closure(
     gr.add_edges_from(zip(g.src, g.dst, strict=True))
     bridges = {frozenset(e) for e in nx.bridges(gr)}
     index = {n: i for i, n in enumerate(g.nodes)}
-    cand = [
-        n
-        for n in flow.sort_values(ascending=False).index
-        if n in wn.pipe_name_list
-        and {wn.get_link(n).start_node_name, wn.get_link(n).end_node_name} <= area_a
-        and frozenset((index[wn.get_link(n).start_node_name], index[wn.get_link(n).end_node_name]))
-        not in bridges
-    ][:10]
+    pipes = dict(wn.pipes())
+    cand = []
+    for name in flow.sort_values(ascending=False).index:
+        if name not in pipes or name not in g.link_of:
+            continue
+        pipe = pipes[name]
+        a, b = pipe.start_node_name, pipe.end_node_name
+        if {a, b} <= area_a and frozenset((index[a], index[b])) not in bridges:
+            cand.append(name)
+        if len(cand) == 10:
+            break
+    if not cand:
+        raise ValueError("no eligible pipe for the closure experiment")
     closed = simulate_many(
         [Scenario(s.day, s.s1, s.s2, s.scale, s.seed, c) for c in cand for s in scs]
     ).reshape(len(cand), len(scs), *open_heads.shape[1:])  # (candidates, days, steps, N)
@@ -778,8 +859,8 @@ def pick_closure(
         "pipe": cand[best],
         "candidates": cand,
         "mean_change": change.tolist(),
-        "diameter_mm": wn.get_link(cand[best]).diameter * 1000,
-        "length_m": wn.get_link(cand[best]).length,
+        "diameter_mm": pipes[cand[best]].diameter * 1000,
+        "length_m": pipes[cand[best]].length,
     }
 
 
@@ -870,7 +951,7 @@ def neighborhood_figure(g: Graph, heads: np.ndarray, j: int, out_dir: Path, radi
         ax.annotate(
             "",
             xy=g.xy[j],
-            xytext=g.xy[nb],
+            xytext=tuple(g.xy[nb]),
             zorder=3,
             arrowprops={"arrowstyle": "-|>", "color": aml_style.PALETTE[1], "lw": 2},
         )
@@ -879,7 +960,7 @@ def neighborhood_figure(g: Graph, heads: np.ndarray, j: int, out_dir: Path, radi
     for n in [j, *sens]:
         ax.annotate(
             f"{g.nodes[n]}\nhead {heads[n]:.2f} m\nelevation {g.elev[n]:.2f} m",
-            g.xy[n],
+            tuple(g.xy[n]),
             xytext=(8, 8),
             textcoords="offset points",
             fontsize=10,
@@ -894,7 +975,7 @@ def neighborhood_figure(g: Graph, heads: np.ndarray, j: int, out_dir: Path, radi
     return len(nodes)
 
 
-def hops_figure(by_hops: dict[str, list[float]], counts: list[int], out_dir: Path) -> None:
+def hops_figure(by_hops: dict[str, list[float | None]], counts: list[int], out_dir: Path) -> None:
     """Test error at unobserved junctions against the links to the nearest sensor."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     styles = {
@@ -906,7 +987,15 @@ def hops_figure(by_hops: dict[str, list[float]], counts: list[int], out_dir: Pat
     }
     hops = np.arange(1, len(counts))
     for name, (col, mk, ls) in styles.items():
-        ax.plot(hops, by_hops[name][1:], color=col, marker=mk, ls=ls, lw=2, label=name)
+        ax.plot(
+            hops,
+            np.asarray(by_hops[name][1:], dtype=float),
+            color=col,
+            marker=mk,
+            ls=ls,
+            lw=2,
+            label=name,
+        )
     for k in FEW_LAYERS:
         ax.axvline(k + 0.5, color=aml_style.MUTED, lw=0.8, ls=":")
     ax.set_xticks(hops, [f"{h}\n({c})" for h, c in zip(hops, counts[1:], strict=True)], fontsize=9)
@@ -938,13 +1027,13 @@ def error_map(g: Graph, err: np.ndarray, out_dir: Path) -> None:
     aml_style.save(fig, out_dir, "error_map")
 
 
-def real_figure(real: dict[str, dict], out_dir: Path) -> None:
+def scada_figure(results: dict[str, dict], out_dir: Path) -> None:
     """Each hidden sensor's error on 2019's readings, per method, with the median."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     names = ["model alone", "nearest in zone", "MLP (no graph)", f"GNN, {LAYERS} layers"]
     rng = np.random.default_rng(SEED)
     for i, name in enumerate(names):
-        per = np.array([p for p in real[name]["per_sensor"] if p is not None])
+        per = np.array([p for p in results[name]["per_sensor"] if p is not None])
         ax.scatter(
             i + rng.uniform(-0.15, 0.15, len(per)),
             per,
@@ -953,14 +1042,14 @@ def real_figure(real: dict[str, dict], out_dir: Path) -> None:
             color=aml_style.PALETTE[0],
             zorder=2,
         )
-        med = real[name]["median"]
+        med = results[name]["median"]
         ax.plot([i - 0.3, i + 0.3], [med, med], color=aml_style.PALETTE[1], lw=3, zorder=3)
         ax.text(i + 0.33, med, f"{med:.2f}", va="center", fontsize=10)
     labels = [
         n
-        if not real[n]["no_estimate"]
-        else f"{n}\n({real[n]['no_estimate']} sensor"
-        f"{'s' if real[n]['no_estimate'] > 1 else ''}: no estimate)"
+        if not results[n]["no_estimate"]
+        else f"{n}\n({results[n]['no_estimate']} sensor"
+        f"{'s' if results[n]['no_estimate'] > 1 else ''}: no estimate)"
         for n in names
     ]
     ax.set_xticks(range(len(names)), labels, fontsize=10)
@@ -996,7 +1085,7 @@ def title_art_figure(out_dir: Path) -> None:
 
 
 def fit_best(
-    make: object,
+    make: Callable[[], nn.Module],
     g: Graph,
     sc: Scale,
     tr: Snapshots,
@@ -1011,14 +1100,24 @@ def fit_best(
     the next rate of ``LR_LADDER`` past that edge is tried too, so the kept rate is interior.
     The same protocol for every model (Lecture 13: tune both sides alike).
     """
-    best = None
-    runs = []  # every rate's run, kept for the record (the slides cite the others too)
+    if not rates or any(rate not in LR_LADDER for rate in rates):
+        raise ValueError("provide at least one learning rate on the search ladder")
+    best: tuple[nn.Module, TrainingRun] | None = None
+    runs: list[dict[str, float]] = []
     todo = list(rates)
     while todo:
         lr = todo.pop(0)
+        torch.manual_seed(seed)  # each rate starts with the same weights
         model = make()
-        info = train(model, g, sc, tr, va, seed=seed, lr=lr) | {"lr": lr}
-        runs.append({k: info[k] for k in ("lr", "val_rmse", "epochs", "best_epoch")})
+        info = train(model, g, sc, tr, va, seed=seed, lr=lr)
+        runs.append(
+            {
+                "lr": lr,
+                "val_rmse": info["val_rmse"],
+                "epochs": info["epochs"],
+                "best_epoch": info["best_epoch"],
+            }
+        )
         log(
             f"  {type(model).__name__} lr {lr:g}: val {info['val_rmse']:.3f} m, "
             f"{info['epochs']} epochs (best {info['best_epoch']}), {info['seconds']:.0f} s"
@@ -1029,48 +1128,69 @@ def fit_best(
         i = LR_LADDER.index(best[1]["lr"])
         if not todo and best[1]["lr"] in (tried[0], tried[-1]):
             step = -1 if best[1]["lr"] == tried[0] else 1
-            assert 0 <= i + step < len(LR_LADDER), (
-                f"the best rate {best[1]['lr']:g} ends the ladder"
-            )
+            if not 0 <= i + step < len(LR_LADDER):
+                raise RuntimeError(f"best rate {best[1]['lr']:g} ends the search ladder")
             todo.append(LR_LADDER[i + step])
-    tried = sorted(r["lr"] for r in runs)
-    assert tried[0] < best[1]["lr"] < tried[-1], (best[1]["lr"], tried)  # interior
-    if REQUIRE_CONVERGED:  # the kept run's best epoch must not be the last allowed
-        assert best[1]["best_epoch"] < MAX_EPOCHS or best[1]["epochs"] < MAX_EPOCHS, best[1]
-    return best[0], best[1] | {"runs": sorted(runs, key=lambda r: r["lr"])}
+    if best is None:
+        raise RuntimeError("no model was trained")
+    model, record = best
+    if REQUIRE_CONVERGED and record["best_epoch"] == MAX_EPOCHS:
+        raise RuntimeError("the best validation checkpoint was at the epoch limit")
+    return model, {**record, "runs": sorted(runs, key=lambda r: r["lr"])}
 
 
-def scores(g: Graph, pred: np.ndarray, truth: np.ndarray, obs: np.ndarray) -> dict[str, object]:
+class Scores(TypedDict):
+    """Errors at unseen junctions. Empty denominators have no defined rate."""
+
+    rmse: float
+    by_hops: list[float | None]
+    by_area: dict[str, float | None]
+    low_share: float
+    low_recall: float | None
+    low_precision: float | None
+    flags: int
+    by_area_low: dict[str, dict[str, float | None]]
+
+
+def scores(g: Graph, pred: np.ndarray, truth: np.ndarray, obs: np.ndarray) -> Scores:
     """Head error at unobserved junctions, by links to the nearest sensor, and low-pressure flags.
 
     A flag: estimated pressure (head - elevation) below 35 psi (24.6 m) at an unobserved
     junction in a snapshot; recall and precision against the simulated truth.
     """
+    if pred.ndim != 2 or pred.shape != truth.shape or obs.shape != truth.shape:
+        raise ValueError("predictions, heads and observations must be aligned matrices")
+    if obs.dtype != np.bool_ or pred.shape[1] != len(g.nodes):
+        raise ValueError("expected a boolean observation mask with one column per node")
     unobs = ~obs & (g.kind == 0)[None]
-    err = pred - truth
-    by_hops = [  # None where no unobserved junction is that far (0 links: the sensors)
-        rmse(err[unobs & (g.hops == h)[None]], 0) if (unobs & (g.hops == h)[None]).any() else None
-        for h in range(int(g.hops.max()) + 1)
-    ]
-    by_area = {  # the three pressure zones: A (PRV-1/2), B (PRV-3), C (behind the pump)
-        name: rmse(err[unobs & (g.area == i)[None]], 0) for i, name in enumerate("ABC")
-    }
-    low_true = (truth - g.elev) < ltown.P_SERVICE
-    low_pred = (pred - g.elev) < ltown.P_SERVICE
-    tp = (low_true & low_pred & unobs).sum()
-    by_area_low = {}  # per zone: the junction-hours truly below 35 psi, and the share flagged
+
+    def error_on(nodes: np.ndarray) -> float | None:
+        mask = unobs & nodes[None]
+        return rmse(pred[mask], truth[mask]) if mask.any() else None
+
+    by_hops = [error_on(g.hops == h) for h in range(int(g.hops.max()) + 1)]
+    by_area = {name: error_on(g.area == i) for i, name in enumerate("ABC")}
+    if g.elev.shape != (len(g.nodes),) or not np.isfinite(g.elev).all():
+        raise ValueError("expected a finite elevation for every node")
+    elev = g.elev.astype(np.float64, casting="same_value", copy=False)
+    low_true = (truth - elev) < ltown.P_SERVICE
+    low_pred = (pred - elev) < ltown.P_SERVICE
+    tp = int((low_true & low_pred & unobs).sum())
+    positives = int((low_true & unobs).sum())
+    flags = int((low_pred & unobs).sum())
+    by_area_low = {}
     for i, name in enumerate("ABC"):
         low = low_true & unobs & (g.area == i)[None]
         n = int(low.sum())
         by_area_low[name] = {"low": n, "found": float((low & low_pred).sum() / n) if n else None}
     return {
-        "rmse": rmse(err[unobs], 0),
+        "rmse": rmse(pred[unobs], truth[unobs]),
         "by_hops": by_hops,
         "by_area": by_area,
         "low_share": float(low_true[unobs].mean()),
-        "low_recall": float(tp / max(1, (low_true & unobs).sum())),
-        "low_precision": float(tp / max(1, (low_pred & unobs).sum())),
-        "flags": int((low_pred & unobs).sum()),
+        "low_recall": tp / positives if positives else None,
+        "low_precision": tp / flags if flags else None,
+        "flags": flags,
         "by_area_low": by_area_low,
     }
 
@@ -1092,9 +1212,17 @@ def pipe_drop(g: Graph, heads: np.ndarray) -> float:
 
 def nearest_predict(g: Graph, z: nx.Graph, snaps: Snapshots, obs: np.ndarray) -> np.ndarray:
     """The no-learning baseline for snapshots that share one observed mask."""
-    assert (obs == obs[0]).all()
-    w = np.nan_to_num(nearest_observed(g, z, obs[0]))
-    return np.nan_to_num(np.where(obs, snaps.heads, 0.0)) @ w.T
+    if (
+        not obs.size
+        or obs.dtype != np.bool_
+        or obs.shape != snaps.heads.shape
+        or not (obs == obs[0]).all()
+    ):
+        raise ValueError("the baseline needs a single shared boolean observation mask")
+    if not np.isfinite(snaps.heads[obs]).all():
+        raise ValueError("missing observed heads")
+    w = nearest_observed(g, z, obs[0])
+    return np.where(obs, snaps.heads, 0.0) @ w.T
 
 
 def attempt(g: Graph, snaps: Snapshots, est: dict[str, np.ndarray], t: int) -> dict:
@@ -1144,7 +1272,9 @@ def train_all(g: Graph, sc: Scale, tr: Snapshots, va: Snapshots) -> tuple[dict, 
 
     The same protocol for all: the GNNs of 12, 5, and 2 layers and the MLP.
     """
-    makes = {f"GNN, {k} layers": (lambda k=k: GNN(k)) for k in (LAYERS, *FEW_LAYERS)}
+    makes: dict[str, Callable[[], nn.Module]] = {
+        f"GNN, {k} layers": (lambda k=k: GNN(k)) for k in (LAYERS, *FEW_LAYERS)
+    }
     makes["MLP (no graph)"] = lambda: MLP(g)
     models, info = {}, {}
     for name, make in makes.items():
@@ -1180,18 +1310,21 @@ def closure_test(
     }
 
 
-def real_test(g: Graph, sc: Scale, te: Snapshots, models: dict, z: nx.Graph) -> dict:
-    """Hide each sensor in turn, on simulated test days and on 2019's measurements."""
+def scada_test(g: Graph, sc: Scale, te: Snapshots, models: dict, z: nx.Graph) -> dict:
+    """Hide each sensor in turn, on our test days and on the synthetic 2019 benchmark."""
     week = nominal_week()
     wk = align_weekday(g, week)
-    times, real = scada(g, 2019, REAL_DAYS, 12)
+    times, readings = scada(g, 2019, REAL_DAYS, 12)
     pick = {k: models[k] for k in ("MLP (no graph)", f"GNN, {LAYERS} layers")}
     sim = leave_one_out(g, sc, Snapshots(te.heads[::4], te.settings[::4], te.hour[::4]), pick, z)
-    real_loo = leave_one_out(g, sc, real, pick, z, alone=model_alone(week, times, wk["first_day"]))
+    benchmark = leave_one_out(
+        g, sc, readings, pick, z, alone=model_alone(week, times, wk["first_day"])
+    )
     return {
         "weekday": wk,
         "sim": sim,
-        "real": real_loo,
+        # Preserve the legacy key for comparisons with earlier benchmark runs.
+        "real": benchmark,
         "real_snapshots": len(times),
         "real_start": str(times[0]),
         "real_end": str(times[-1]),
@@ -1209,6 +1342,7 @@ def main() -> None:
     g = build_graph(wn)
     z = zones(g)
     j = g.junctions
+    hops_count = np.bincount(g.hops[j]).tolist()
     numbers: dict[str, object] = {
         "graph": {
             "junctions": len(j),
@@ -1221,7 +1355,7 @@ def main() -> None:
             ),
             "hops_max": int(g.hops.max()),
             "hops_median": float(np.median(g.hops[j])),
-            "hops_count": np.bincount(g.hops[j]).tolist(),
+            "hops_count": hops_count,
             "area_junctions": {a: int((g.area == i).sum()) for i, a in enumerate("ABC")},
             "area_sensors": {a: int((g.area[g.sensors] == i).sum()) for i, a in enumerate("ABC")},
             "area_hops_median": {
@@ -1257,7 +1391,7 @@ def main() -> None:
     preds = {name: predict(m, g, sc, te, obs) for name, m in models.items()}
     preds["nearest in zone"] = nearest_predict(g, z, te, obs)
     preds["training mean"] = np.broadcast_to(tr.heads.mean(0), te.heads.shape)
-    numbers["test"] = {k: scores(g, v, te.heads, obs) for k, v in preds.items()}
+    numbers["test"] = test_scores = {k: scores(g, v, te.heads, obs) for k, v in preds.items()}
     numbers["area_c"] = area_c_spread(g, te.heads)
     t_peak = int(np.argmin(te.heads[:per_day, j].mean(1)))  # the first test day's lowest head
     numbers["attempt"] = attempt(
@@ -1270,8 +1404,8 @@ def main() -> None:
     numbers["neighborhood_nodes"] = neighborhood_figure(g, te.heads[t_peak], jt, out_dir)
     error_map(g, np.sqrt(((preds[f"GNN, {LAYERS} layers"] - te.heads) ** 2).mean(0)), out_dir)
     hops_figure(
-        {k: v["by_hops"] for k, v in numbers["test"].items()},
-        numbers["graph"]["hops_count"],
+        {k: v["by_hops"] for k, v in test_scores.items()},
+        hops_count,
         out_dir,
     )
 
@@ -1287,8 +1421,8 @@ def main() -> None:
     numbers["pipe_drop"] = {k: pipe_drop(g, snaps[k].heads) for k in ("test", "far")}
     log(f"break-it tests in {time.perf_counter() - t0:.0f} s")
 
-    numbers["loo"] = loo = real_test(g, sc, te, models, z)
-    real_figure(loo["real"], out_dir)
+    numbers["loo"] = loo = scada_test(g, sc, te, models, z)
+    scada_figure(loo["real"], out_dir)
     numbers["picture_reach"] = picture(g, out_dir)
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("picture_3", "hops", "error_map", "real"))

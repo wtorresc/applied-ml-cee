@@ -1040,7 +1040,7 @@
       },
       "low_share": 0.010210947930574098,
       "low_recall": 0.0,
-      "low_precision": 0.0,
+      "low_precision": null,
       "flags": 0,
       "by_area_low": {
         "A": {

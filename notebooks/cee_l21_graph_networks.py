@@ -9,7 +9,7 @@ Export to Jupyter for sharing::
     pixi run -e aml-env export-ipynb
 
 Data: run ``bash scripts/fetch_battledim.sh`` once (BattLeDIM, Vrachimis et al., 2022, CC BY 4.0):
-L-Town's EPANET model, its 2018 leak flows, and its 2018/2019 SCADA pressures and tank levels.
+L-Town's EPANET model, its 2018 leak flows, and its 2018/2019 synthetic SCADA pressures and tank levels.
 
 Set ``L21_SETTING=reduced`` (the default, for a laptop CPU: 10 to 47 minutes, see below) or
 ``L21_SETTING=slides`` (the slides' training, about two hours on an RTX 3090 Ti); see the header
@@ -40,15 +40,16 @@ def _(mo):
 
     **Reading:** Forsyth, *Applied Machine Learning* (Springer 2019), §17.1.2 (the receptive field of stacked convolutional layers), §14.1.1–14.1.2 (inference on a chain or a tree by passing costs from vertex to vertex), §15.1.2 and §15.3 (Markov random fields, and mean-field updates of each node from its neighbours), §16.3 (layers and backpropagation), and §18.1.9 (residual networks). Graph networks themselves: Gilmer et al. (2017), Battaglia et al. (2018), Kipf & Welling (2017).
 
-    **Data:** BattLeDIM's L-Town (Vrachimis et al., 2022; CC BY 4.0): the EPANET model `L-TOWN.inp`, the 2018 leak flows (they calibrate the background leakage, as in Lectures 12 and 14), and the 2018/2019 SCADA readings of 33 pressure sensors and the tank level, every 5 minutes. Simulated with WNTR (Klise et al., 2017) and EPANET (Rossman, 2000). Fetch with `bash scripts/fetch_battledim.sh`.
+    **Data:** BattLeDIM's L-Town (Vrachimis et al., 2022; CC BY 4.0): the EPANET model `L-TOWN.inp`, the 2018 leak flows (they calibrate the background leakage, as in Lectures 12 and 14), and the 2018/2019 synthetic SCADA readings of 33 pressure sensors and the tank level, every 5 minutes. Simulated with WNTR (Klise et al., 2017) and EPANET (Rossman, 2000). Fetch with `bash scripts/fetch_battledim.sh`.
 
     This notebook follows the lecture's eight steps, §0 to §7: **warm-up → the question and the
     attempt → one picture → derive → build and verify → break it → decide → check yourself**.
-    Every number on the slides is recomputed here and checked with an `assert`. It simulates 390
-    days of L-Town in parallel processes (under a minute on 32 cores; EPANET is not thread-safe)
-    and trains four networks. Each searches its Adam learning rate the same way: start from 3e-4
-    and 1e-3, and while the best on the validation days is at an edge of the rates tried, add
-    the next rate past that edge, so the rate kept is inside the range tried.
+    The notebook simulates 390 days of L-Town in parallel processes, including
+    the closure experiments, and trains four networks. Each Adam search starts at
+    3e-4 and 1e-3. If the best rate on the validation days lies at an edge, we try
+    the next rate beyond it. The full setting seeks an interior choice. The reduced
+    setting limits the search to three trials, so the best rate can remain at an edge.
+    Use the budget table to check how each search ended.
 
     **Two settings, whatever the device** (the environment variable `L21_SETTING`, or the line
     that reads it in the next cell):
@@ -69,7 +70,7 @@ def _(mo):
     count what $k$ layers can reach; write a message-passing layer with `index_add_` and check
     it against the incidence matrix, under relabelling, and for its reach; train the graph network
     and an MLP on the same simulated days and compare them with the nearest sensor in the zone;
-    break them (too few layers, a closed pipe, more demand than trained, 2019's real readings);
+    break them (too few layers, a closed pipe, more demand than trained, the synthetic 2019 benchmark);
     then decide who runs the low-pressure flags.
     """)
     return
@@ -138,7 +139,7 @@ def _():
     REAL_DAYS = 28  # the first four weeks of 2019, hourly
     NODE_F = 6  # observed head, observed flag, elevation, junction / reservoir / tank
     EDGE_F = 7  # log resistance, pipe, PRV forward / backward, PRV head, pump forward / backward
-    WORKERS = min(32, os.cpu_count() or 1)
+    WORKERS = int(os.environ.get("L21_WORKERS", min(32, os.cpu_count() or 1)))
 
     # L-Town (lectures/figures/ltown.py, Lectures 12 and 14)
     TODAY = (40.0, 50.0)  # PRV-1, PRV-2 settings in L-TOWN.inp, m
@@ -350,7 +351,7 @@ def _(mo):
 
     We need an estimate of the **head** (pressure + elevation) at every junction from the
     sensors, the tank level, and the valve settings. We simulate days with L-Town's EPANET model
-    to learn from, and test on simulated days and on 2019's real readings. First the model,
+    to learn from, and test on simulated days and on the synthetic 2019 benchmark. First the model,
     exactly as Lectures 12 and 14 run it: the file's hydraulics, with background leakage in
     Area A calibrated to BattLeDIM's mean 2018 leak flow.
     """)
@@ -553,6 +554,10 @@ def _(EDGE_F, RAW, areas, dataclass, np, nx, pd, wntr):
         def without(self, link: str) -> "Graph":
             """The same graph with one link removed (both directions), for a closed pipe."""
             keep = np.array([lk != link for lk in self.link_of])
+            if (~keep).sum() != 2 or not np.all(self.edge[~keep, 1] == 1):
+                raise ValueError(f"expected a pipe present in both directions: {link}")
+            if not np.array_equal(self.src[~keep], self.dst[~keep][::-1]):
+                raise ValueError(f"pipe edges must reverse each other: {link}")
             old = np.cumsum(keep) - 1  # new index of each kept edge
             prv = {k: (int(old[f]), int(old[b]), o) for k, (f, b, o) in self.prv.items()}
             return Graph(
@@ -754,14 +759,16 @@ def _(
         rng = np.random.default_rng(sc.seed)
         factor = sc.scale * rng.lognormal(-(NOISE**2) / 2, NOISE, len(wn.junction_name_list))
         saved = []
-        for f, name in zip(factor, wn.junction_name_list, strict=True):
-            for d in wn.get_node(name).demand_timeseries_list:
-                saved.append((d, d.base_value))
-                d.base_value *= f
         start = wn.options.time.pattern_start
         link = wn.get_link(sc.closed) if sc.closed else None
-        status = link.initial_status if link is not None else None  # restored after the run
+        if sc.closed and link is None:
+            raise ValueError(f"unknown pipe {sc.closed}")
+        status = link.initial_status if link is not None else None
         try:
+            for f, name in zip(factor, wn.junction_name_list, strict=True):
+                for demand in wn.get_node(name).demand_timeseries_list:
+                    saved.append((demand, demand.base_value))
+                    demand.base_value *= f
             wn.options.time.pattern_start = sc.day * DAY_S
             if link is not None:
                 link.initial_status = wntr.network.LinkStatus.Closed
@@ -808,6 +815,8 @@ def _(
         @classmethod
         def of(cls, scs: list, heads: np.ndarray) -> "Snapshots":
             """From simulated days: every snapshot of every day."""
+            if heads.ndim != 3 or len(heads) != len(scs) or not heads.size:
+                raise ValueError("expected a nonempty snapshot matrix per scenario")
             t = heads.shape[1]
             settings = np.repeat([[s.s1, s.s2] for s in scs], t, axis=0).astype(np.float32)
             hour = np.tile(np.arange(t) * STRIDE * STEP_S / 3600, len(scs))
@@ -1217,6 +1226,20 @@ def _(DEVICE, EDGE_F, HIDDEN, MLP_HIDDEN, NODE_F, PRV3_SETTING, P_HIDE, nn, np, 
 
     def predict(model, g, sc, snaps, obs: np.ndarray, *, batch: int = 256) -> np.ndarray:
         """Heads (n, N), m, for snapshots with the given observed masks (no gradients)."""
+        n = len(snaps.heads)
+        if (
+            not n
+            or batch < 1
+            or snaps.heads.shape != (n, len(g.nodes))
+            or snaps.settings.shape != (n, 2)
+        ):
+            raise ValueError("expected nonempty snapshots with aligned heads and valve settings")
+        if obs.dtype != np.bool_ or obs.shape != snaps.heads.shape:
+            raise ValueError("expected one boolean per snapshot and node")
+        if snaps.heads.dtype.kind != "f" or snaps.settings.dtype.kind != "f":
+            raise TypeError("heads and valve settings must be real floating-point arrays")
+        if not np.isfinite(snaps.heads[obs]).all() or not np.isfinite(snaps.settings).all():
+            raise ValueError("missing observed heads or valve settings")
         model.eval()
         dev = next(model.parameters()).device
         heads = torch.as_tensor(snaps.heads, device=dev)
@@ -1230,9 +1253,39 @@ def _(DEVICE, EDGE_F, HIDDEN, MLP_HIDDEN, NODE_F, PRV3_SETTING, P_HIDE, nn, np, 
                 out.append(model(x, e, g).cpu().numpy() * sc.sd + sc.mu)
         return np.concatenate(out)
 
-    def rmse(a: np.ndarray, b) -> float:
-        """Root-mean-square difference, m."""
-        return float(np.sqrt(np.mean((a - b) ** 2)))
+    def rmse(a: np.ndarray, b: np.ndarray) -> float:
+        """Root-mean-square difference of two arrays of the same shape.
+
+        Args:
+            a: Predictions (or any array).
+            b: Targets, the same shape as ``a``.
+
+        Returns:
+            sqrt(mean((a - b)^2)).
+
+        Raises:
+            TypeError: If the inputs are not real numeric arrays.
+            ValueError: If shapes differ, inputs are empty or non-finite, or integer
+                values would lose precision when converted for subtraction.
+            FloatingPointError: If arithmetic overflows.
+        """
+        x, y = np.asarray(a), np.asarray(b)
+        if x.shape != y.shape:
+            raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+        if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+            raise TypeError("RMSE requires real numbers")
+        if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("RMSE requires nonempty, finite inputs")
+        # Promote before subtraction. Unsigned differences and integer squares
+        # can wrap without a warning. Preserve the precision of trained models.
+        dtype = np.result_type(x, y, np.float32)
+        if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+            dtype = np.result_type(dtype, np.float64)
+        with np.errstate(over="raise", invalid="raise"):
+            left = x.astype(dtype, casting="same_value", copy=False)
+            right = y.astype(dtype, casting="same_value", copy=False)
+            error = left - right
+            return float(np.sqrt(np.mean(np.square(error))))
 
     print(f"training device: {DEVICE}")
     return GNN, MLP, inputs, observe, predict, rmse
@@ -1590,6 +1643,8 @@ def _(BATCH, DEVICE, LR_LADDER, PATIENCE, SEED, inputs, np, observe, predict, rm
                 wait += 1
                 if wait >= PATIENCE:
                     break
+        if best_state is None:
+            raise RuntimeError("training produced no validation checkpoint")
         model.load_state_dict(best_state)
         return {
             "val_rmse": best,
@@ -1616,6 +1671,8 @@ def _(BATCH, DEVICE, LR_LADDER, PATIENCE, SEED, inputs, np, observe, predict, rm
         Returns:
             The kept model, and its training record with every rate's run, sorted by rate.
         """
+        if not rates or any(rate not in LR_LADDER for rate in rates):
+            raise ValueError("provide at least one learning rate on the search ladder")
         best, runs, todo = None, [], list(rates)
         while todo:
             lr = todo.pop(0)
@@ -1631,7 +1688,8 @@ def _(BATCH, DEVICE, LR_LADDER, PATIENCE, SEED, inputs, np, observe, predict, rm
             room = max_rates is None or len(runs) < max_rates
             if not todo and room and best[1]["lr"] in (tried[0], tried[-1]):  # at an edge: widen
                 i = LR_LADDER.index(best[1]["lr"]) + (-1 if best[1]["lr"] == tried[0] else 1)
-                assert 0 <= i < len(LR_LADDER), f"the best rate {best[1]['lr']:g} ends the ladder"
+                if not 0 <= i < len(LR_LADDER):
+                    raise RuntimeError(f"best rate {best[1]['lr']:g} ends the search ladder")
                 todo.append(LR_LADDER[i])
         tried = sorted(r["lr"] for r in runs)
         interior = tried[0] < best[1]["lr"] < tried[-1]
@@ -1866,6 +1924,8 @@ def _(g, np, nx, predict, scale, snaps, zone_graph):
         Returns a matrix W (N, N), the estimates being ``heads @ W.T``; a node with no observed
         node in its zone gets NaN.
         """
+        if observed.dtype != np.bool_ or observed.shape != (len(g.nodes),):
+            raise ValueError("expected one boolean per node")
         obs = set(np.flatnonzero(observed).tolist())
         w = np.full((len(g.nodes), len(g.nodes)), np.nan)
         for comp in nx.connected_components(z):
@@ -1883,9 +1943,17 @@ def _(g, np, nx, predict, scale, snaps, zone_graph):
 
     def nearest_predict(g, z, snap, obs: np.ndarray) -> np.ndarray:
         """The no-learning baseline for snapshots that share one observed mask."""
-        assert (obs == obs[0]).all()
-        w = np.nan_to_num(nearest_observed(g, z, obs[0]))
-        return np.nan_to_num(np.where(obs, snap.heads, 0.0)) @ w.T
+        if (
+            not obs.size
+            or obs.dtype != np.bool_
+            or obs.shape != snap.heads.shape
+            or not (obs == obs[0]).all()
+        ):
+            raise ValueError("the baseline needs a single shared boolean observation mask")
+        if not np.isfinite(snap.heads[obs]).all():
+            raise ValueError("missing observed heads")
+        w = nearest_observed(g, z, obs[0])
+        return np.where(obs, snap.heads, 0.0) @ w.T
 
     def all_predictions(models: dict, snap, obs: np.ndarray, graph=None) -> dict:
         """Every network's heads, then the nearest observed node in the zone."""
@@ -1906,19 +1974,27 @@ def _(P_SERVICE, g, np, rmse):
         A flag: estimated pressure (head - elevation) below 35 psi (24.6 m) at an unobserved
         junction in a snapshot; recall and precision against the simulated truth.
         """
+        if pred.ndim != 2 or pred.shape != truth.shape or obs.shape != truth.shape:
+            raise ValueError("predictions, heads and observations must be aligned matrices")
+        if obs.dtype != np.bool_ or pred.shape[1] != len(g.nodes):
+            raise ValueError("expected a boolean observation mask with one column per node")
         unobs = ~obs & (g.kind == 0)[None]
-        err = pred - truth
-        by_hops = [  # None where no unobserved junction is that far (0 links: the sensors)
-            rmse(err[unobs & (g.hops == h)[None]], 0)
-            if (unobs & (g.hops == h)[None]).any()
-            else None
-            for h in range(int(g.hops.max()) + 1)
-        ]
-        by_area = {name: rmse(err[unobs & (g.area == i)[None]], 0) for i, name in enumerate("ABC")}
-        low_true = (truth - g.elev) < P_SERVICE
-        low_pred = (pred - g.elev) < P_SERVICE
-        tp = (low_true & low_pred & unobs).sum()
-        by_area_low = {}  # per zone: the junction-hours truly below 35 psi, and the share flagged
+
+        def error_on(nodes: np.ndarray) -> float | None:
+            mask = unobs & nodes[None]
+            return rmse(pred[mask], truth[mask]) if mask.any() else None
+
+        by_hops = [error_on(g.hops == h) for h in range(int(g.hops.max()) + 1)]
+        by_area = {name: error_on(g.area == i) for i, name in enumerate("ABC")}
+        if g.elev.shape != (len(g.nodes),) or not np.isfinite(g.elev).all():
+            raise ValueError("expected a finite elevation for every node")
+        elev = g.elev.astype(np.float64, casting="same_value", copy=False)
+        low_true = (truth - elev) < P_SERVICE
+        low_pred = (pred - elev) < P_SERVICE
+        tp = int((low_true & low_pred & unobs).sum())
+        positives = int((low_true & unobs).sum())
+        flags = int((low_pred & unobs).sum())
+        by_area_low = {}
         for i, name in enumerate("ABC"):
             low = low_true & unobs & (g.area == i)[None]
             n = int(low.sum())
@@ -1927,13 +2003,13 @@ def _(P_SERVICE, g, np, rmse):
                 "found": float((low & low_pred).sum() / n) if n else None,
             }
         return {
-            "rmse": rmse(err[unobs], 0),
+            "rmse": rmse(pred[unobs], truth[unobs]),
             "by_hops": by_hops,
             "by_area": by_area,
             "low_share": float(low_true[unobs].mean()),
-            "low_recall": float(tp / max(1, (low_true & unobs).sum())),
-            "low_precision": float(tp / max(1, (low_pred & unobs).sum())),
-            "flags": int((low_pred & unobs).sum()),
+            "low_recall": tp / positives if positives else None,
+            "low_precision": tp / flags if flags else None,
+            "flags": flags,
             "by_area_low": by_area_low,
         }
 
@@ -1964,13 +2040,15 @@ def _(
     _gnn, _mlp = test_scores[f"GNN, {LAYERS} layers"], test_scores["MLP (no graph)"]
     _near, _mean = test_scores["nearest in zone"], test_scores["training mean"]
     for _k, _v in test_scores.items():
+        _right = f"{_v['low_precision']:.4f}" if _v["flags"] else "none raised"
         print(
-            f"{_k:16s} rmse {_v['rmse']:.4f} m, flags found {_v['low_recall']:.4f}, right {_v['low_precision']:.4f}"
+            f"{_k:16s} rmse {_v['rmse']:.4f} m, flags found {_v['low_recall']:.4f}, right {_right}"
         )
     # The baselines with no learning: exact (numbers.json)
     assert (
         abs(_mean["rmse"] - 8.849180221557617) < EXACT
-        and _mean["low_recall"] == _mean["low_precision"] == 0
+        and _mean["low_recall"] == 0
+        and _mean["low_precision"] is None
     )
     assert (
         _mean["flags"] == 0
@@ -1987,7 +2065,7 @@ def _(
     assert _near["by_hops"][0] is None and np.allclose(
         _near["by_hops"][1:], _hops_near, rtol=0, atol=EXACT
     )
-    # The slide's table: 8.85, 0%, 0%; 0.25, 100%, 99%; and 1.0% of junction-hours below 35 psi
+    # The slide's table: 8.85, 0%, none raised; 0.25, 100%, 99%; and 1.0% of junction-hours below 35 psi
     assert shown(_mean["rmse"], "8.85") and shown(100 * _mean["low_recall"], "0")
     assert (
         shown(_near["rmse"], "0.25")
@@ -2022,15 +2100,21 @@ def _(
 
 @app.cell
 def _(LAYERS, mo, test_scores):
+    def precision_label(s: dict) -> str:
+        """Report precision only for models that raised a flag."""
+        value = s["low_precision"]
+        return "none raised" if value is None else f"{100 * value:.0f}%"
+
     def flags(s: dict) -> str:
         """Flags found and flags right, in percent ("none raised" when there are no flags)."""
-        right = f"{100 * s['low_precision']:.0f}%" if s["flags"] else "none raised"
-        return f"{100 * s['low_recall']:.0f}% | {right}"
+        right = precision_label(s)
+        found = f"{100 * s['low_recall']:.0f}%" if s["low_recall"] is not None else "none low"
+        return f"{found} | {right}"
 
     _rows = [("Each junction's training mean", "training mean"), ("Nearest observed node in the zone", "nearest in zone"),
              ("MLP on the 33 readings", "MLP (no graph)"), (f"GNN, {LAYERS} layers", f"GNN, {LAYERS} layers")]  # fmt: skip
     mo.md(
-        "### Fixed network: MLP and GNN are close\n\n"
+        "### Fixed network with all sensors\n\n"
         "| Test days (30, simulated), all 33 sensors | Head error, m | Low-pressure flags found | Flags right |\n"
         "|:------------------------------------------|--------------:|-------------------------:|------------:|\n"
         + "\n".join(
@@ -2039,13 +2123,13 @@ def _(LAYERS, mo, test_scores):
         )
         + f"\n\n{100 * test_scores['nearest in zone']['low_share']:.1f}% of unmeasured junction-hours are below "
         f"35 psi; each junction's training mean raises {test_scores['training mean']['flags']} flags."
-        " The MLP and the GNN are close: one training seed each, a gap of "
+        " With one seed each, GNN error minus MLP error is "
         f"{100 * (test_scores[f'GNN, {LAYERS} layers']['rmse'] - test_scores['MLP (no graph)']['rmse']):.1f} cm."
         " In the slides' run the GNN's errors here and below are budget-limited: both of the"
         " rates around its kept one were still improving at the 200-epoch budget (the table under"
         " the training curves), so they may be lower with a longer budget."
     )
-    return (flags,)
+    return flags, precision_label
 
 
 @app.cell
@@ -2102,12 +2186,12 @@ def _(
     PRV-3, and Area B's heads barely move whatever happens upstream (their training means err
     {test_scores["training mean"]["by_area"]["B"]:.3f} m), so the head across the valve says little about them.
 
-    **Where the small gap comes from.** Overall, the MLP ({_w["MLP (no graph)"]:,} weights) errs
+    **How each area contributes to the error gap.** Overall, the MLP ({_w["MLP (no graph)"]:,} weights) errs
     {test_scores["MLP (no graph)"]["rmse"]:.2f} m and the GNN ({_w[_name]:,} weights, shared by every node and
-    link) {test_scores[_name]["rmse"]:.2f} m: close, with one training seed each. Split the mean squared error
+    link) {test_scores[_name]["rmse"]:.2f} m with one training seed each. Split the mean squared error
     over the areas: the GNN minus the MLP is {_gap["A"]:+.4f} m² from Area A, {_gap["B"]:+.4f} m² from Area B,
-    and {_gap["C"]:+.4f} m² from Area C (total {_total_gap:+.4f} m²). The GNN is ahead in A and B; Area C, behind
-    the pump, decides the overall ranking. Next: zone by zone.
+    and {_gap["C"]:+.4f} m² from Area C (total {_total_gap:+.4f} m²). In the full training run the GNN leads
+    in A and B, while Area C decides the overall ranking. Compare the signs in this run.
     """)
     return
 
@@ -2213,7 +2297,7 @@ def _(
     mo.vstack([
         _fig,
         mo.md(f"""
-    ### The GNN errs most behind the pump
+    ### Errors by zone and distance to a sensor
 
     | Head error at unmeasured junctions, m | Area A (29 sensors, 657 junctions) | Area B (1, 31) | Area C (3, 92) |
     |:--|--:|--:|--:|
@@ -2222,16 +2306,14 @@ def _(
     | Nearest observed node in the zone | {_near["A"]:.3f} | {_near["B"]:.3f} | {_near["C"]:.3f} |
     | Each junction's training mean | {_s["training mean"]["A"]:.3f} | {_s["training mean"]["B"]:.3f} | {_s["training mean"]["C"]:.3f} |
 
-    Area C lies north-west of the rest, behind the pump and the tank; its junctions have the
-    largest median error on the map ({_med["C"]:.2f} m, against {_med["A"]:.2f} in A and {_med["B"]:.2f} in B).
+    Area C lies north-west of the rest, behind the pump and the tank; compare the
+    median errors on the map ({_med["C"]:.2f} m, against {_med["A"]:.2f} in A and {_med["B"]:.2f} in B).
     Heads in Area C swing with the tank: every Area C junction's head correlates with the tank's
     at {min(_corr):.3f} or more, and they move together (spread within a snapshot {_within:.3f} m, over
     time {_over:.2f} m; standard deviations). So the nearest reading in the zone is nearly right
-    ({_near["C"]:.3f} m); both networks err more there, the GNN most, barely better than the training
-    means. Along the pipes the
-    GNN's error grows with the distance to a sensor, {_hops[1]:.2f} m at 1 link to {_hops[10]:.2f} m at 10,
-    while the MLP's stays at {min(_mlp_hops):.2f}–{max(_mlp_hops):.2f} m at every distance (§5). One town-wide
-    number hides a zone served worse: report errors zone by zone.
+    ({_near["C"]:.3f} m). How do the learned models compare with this baseline and the training mean?
+    The GNN's error is {_hops[1]:.2f} m at 1 link and {_hops[10]:.2f} m at 10.
+    The MLP spans {min(_mlp_hops):.2f}–{max(_mlp_hops):.2f} m across distances (§5). Report errors zone by zone.
     """),
     ])  # fmt: skip
     return
@@ -2247,7 +2329,7 @@ def _(mo):
     1. Use 2 message-passing layers instead of 12.
     2. Close one pipe (p182, 200 mm) on the test days.
     3. Raise the town's demand to ×1.5–1.8, beyond training's ×0.7–1.3.
-    4. Estimate 2019's measured sensors, one hidden at a time, from the other 32.
+    4. Predict each synthetic 2019 sensor reading from the other 32 sensors.
 
     Write what happens to each, for the GNN and for the MLP. Two minutes alone; then four
     reveals.
@@ -2298,14 +2380,19 @@ def _(
     # each junction's training mean at the same distances
     _beyond = [(_a, _b) for _a, _b in zip(_two["by_hops"][3:], _mean["by_hops"][3:], strict=True)]
     _curve5 = training["GNN, 5 layers"]["curve"]
-    # Improvement over the last 25 epochs (none to measure in the reduced setting)
-    _slow = min(_curve5[:-25]) - min(_curve5[-25:]) if len(_curve5) > 25 else float("nan")
-    print(f"2 layers beyond 2 links vs training mean: {[(round(_a, 2), round(_b, 2)) for _a, _b in _beyond]}; "
-          f"5 layers' kept run, last 25 epochs: {_slow:.4f} m")  # fmt: skip
+    _slow = min(_curve5[:-25]) - min(_curve5[-25:]) if len(_curve5) > 25 else None
+    _progress = (
+        f"Over the last 25 epochs the best validation error improved by {_slow:.4f} m."
+        if _slow is not None
+        else "This run is too short to assess improvement over 25 epochs."
+    )
+    print(
+        "2 layers beyond 2 links vs training mean",
+        [(round(_a, 2), round(_b, 2)) for _a, _b in _beyond],
+    )
     assert _counts[1:] == [69, 110, 134, 139, 104, 74, 56, 32, 21, 9, 1]
     assert np.allclose(_mean["by_hops"][3], 8.966877937316895, rtol=0, atol=1e-6)  # exact baseline
     assert shown(_mean["by_hops"][3], "8.97")  # the notes: each junction's training mean at 3 links
-    _lr5 = {_r["lr"]: _r for _r in training["GNN, 5 layers"]["runs"]}
     _two_fit = training["GNN, 2 layers"]
     if CHECK_TRAINED:
         # The alt text and notes: 2 layers 0.48 m at 2 links, 1.69 at 3, overall 1.43; 5 layers 0.27
@@ -2327,7 +2414,8 @@ def _(
         # The 5-layer network's kept run still improved at the cap, by under 0.01 m in 25 epochs;
         # it was 0.22 m above 12 layers' validation error
         assert (
-            0 < _slow < 0.01
+            _slow is not None
+            and 0 < _slow < 0.01
             and training["GNN, 5 layers"]["val_rmse"]
             - training[f"GNN, {LAYERS} layers"]["val_rmse"]
             > 0.2
@@ -2337,18 +2425,19 @@ def _(
         mo.md(f"""
     ### Two layers cannot see three links
 
-    The jump sits exactly at the reach: beyond 2 links, a 2-layer network hears no sensor, only
-    the town-wide mean, so its error leaps from {_two["by_hops"][2]:.2f} to {_two["by_hops"][3]:.2f} m (overall
-    {_two["rmse"]:.2f} m). That mean is not nothing: at 3 to 10 links the 2-layer network errs
-    {min(_a for _a, _ in _beyond[:-1]):.1f}–{max(_a for _a, _ in _beyond[:-1]):.1f} m, the training means
-    {min(_b for _, _b in _beyond[:-1]):.1f}–{max(_b for _, _b in _beyond[:-1]):.1f} m. Five layers move the step out:
-    {_five["by_hops"][3]:.2f} m at 3 links, {_five["by_hops"][5]:.2f} m at 5, then flat (overall {_five["rmse"]:.2f} m). The
-    two-layer network stopped early at every rate it tried (its kept run, rate {_two_fit["lr"]:g}, at its
-    best at epoch {_two_fit["best_epoch"]}), so its step is not a short training budget. The five-layer network's kept
-    run (rate 0.0003) was still improving at epoch {training["GNN, 5 layers"]["best_epoch"]} of 200, by {_slow:.4f} m over the last
-    25 epochs, so its errors may be lower with a longer budget (as may 12 layers', §4); its run at 0.001 stopped early at
-    {_lr5.get(1e-3, {}).get("val_rmse", float("nan")):.2f} m on validation, against 12 layers' {training[f"GNN, {LAYERS} layers"]["val_rmse"]:.2f} m. The MLP sees all 33 readings at once:
-    distance means nothing to it. Rule: depth at least the most links to a sensor (11).
+    Beyond two links the two-layer network can still use the town-wide mean, but no
+    local sensor message reaches it. Compare its errors at two and three links,
+    {_two["by_hops"][2]:.2f} and {_two["by_hops"][3]:.2f} m. At three to ten links the errors span
+    {min(_a for _a, _ in _beyond[:-1]):.1f}–{max(_a for _a, _ in _beyond[:-1]):.1f} m,
+    against {min(_b for _, _b in _beyond[:-1]):.1f}–{max(_b for _, _b in _beyond[:-1]):.1f} m for the training means.
+    Five layers extend the reach. Errors are {_five["by_hops"][3]:.2f} m at three links and
+    {_five["by_hops"][5]:.2f} m at five. The MLP receives all 33 readings directly.
+
+    The kept two-layer run reached its best validation score at epoch {_two_fit["best_epoch"]}.
+    The five-layer run used rate {training["GNN, 5 layers"]["lr"]:g} and reached its best score
+    at epoch {training["GNN, 5 layers"]["best_epoch"]} of {len(_curve5)}. {_progress}
+    In the full training run, every two-layer trial stopped early. The five-layer run reached
+    its budget, so training time may also affect the comparison.
     """),
     ])  # fmt: skip
     return
@@ -2370,16 +2459,19 @@ def _(Scenario, TODAY, g, np, nx, simulate_many, sim_heads, scs, town, wn):
         gx.add_edges_from(zip(g.src, g.dst, strict=True))
         bridges = {frozenset(e) for e in nx.bridges(gx)}
         index = {n: i for i, n in enumerate(g.nodes)}
-        cand = [
-            n
-            for n in flow.sort_values(ascending=False).index
-            if n in wn.pipe_name_list
-            and {wn.get_link(n).start_node_name, wn.get_link(n).end_node_name} <= area_a
-            and frozenset(
-                (index[wn.get_link(n).start_node_name], index[wn.get_link(n).end_node_name])
-            )
-            not in bridges
-        ][:10]
+        pipes = dict(wn.pipes())
+        cand = []
+        for name in flow.sort_values(ascending=False).index:
+            if name not in pipes or name not in g.link_of:
+                continue
+            pipe = pipes[name]
+            a, b = pipe.start_node_name, pipe.end_node_name
+            if {a, b} <= area_a and frozenset((index[a], index[b])) not in bridges:
+                cand.append(name)
+            if len(cand) == 10:
+                break
+        if not cand:
+            raise ValueError("no eligible pipe for the closure experiment")
         closed = simulate_many(
             [Scenario(s.day, s.s1, s.s2, s.scale, s.seed, c) for c in cand for s in days]
         )
@@ -2392,8 +2484,8 @@ def _(Scenario, TODAY, g, np, nx, simulate_many, sim_heads, scs, town, wn):
             "pipe": cand[best],
             "candidates": cand,
             "mean_change": change.tolist(),
-            "diameter_mm": wn.get_link(cand[best]).diameter * 1000,
-            "length_m": wn.get_link(cand[best]).length,
+            "diameter_mm": pipes[cand[best]].diameter * 1000,
+            "length_m": pipes[cand[best]].length,
         }
 
     # Three validation days choose the pipe; the 30 test days are then simulated with it closed
@@ -2466,7 +2558,7 @@ def _(
     head_change = rmse(cl.heads[:, g.junctions], te.heads[:, g.junctions])
     _s = closure_scores
     print(
-        {_k: (round(_v["rmse"], 4), round(_v["low_precision"], 4)) for _k, _v in _s.items()},
+        {_k: (round(_v["rmse"], 4), _v["low_precision"]) for _k, _v in _s.items()},
         f"head change {head_change:.4f} m",
     )
     # Exact: the heads move by 9.06 m (RMSE over the junctions and test days); 3.8% of
@@ -2501,7 +2593,7 @@ def _(
     _open = {_k: test_scores[_k]["rmse"] for _k in (_name, "MLP (no graph)")}
     _table = "\n    ".join(f"| {_t} | {_s[_k]['rmse']:.2f} | {flags(_s[_k])} |" for _t, _k in _rows)
     mo.md(f"""
-    ### A closed pipe: told, the GNN errs least
+    ### A closed pipe changes the graph
 
     | Pipe {closure["pipe"]} closed ({closure["diameter_mm"]:.0f} mm), 30 test days | Head error, m | Flags found | Flags right |
     |:-----------------------------------------------|--------------:|------------:|------------:|
@@ -2509,12 +2601,12 @@ def _(
 
     Closing the pipe moves the heads by {head_change:.2f} m (RMSE over the junctions and test days), and
     {100 * _s["nearest in zone"]["low_share"]:.1f}% of junction-hours are below 35 psi (1.0% with it open). No model saw a
-    closed pipe in training. Given the new graph, the GNN's error rises from {_open[_name]:.2f} to
-    {_s["GNN, told"]["rmse"]:.2f} m, the least of the four; not told, to {_s["GNN, not told"]["rmse"]:.2f} m: telling it the change
-    of neighbours is worth {_s["GNN, not told"]["rmse"] - _s["GNN, told"]["rmse"]:.2f} m. The MLP has no way to be told; its error grows from
-    {_open["MLP (no graph)"]:.2f} to {_s["MLP (no graph)"]["rmse"]:.2f} m, and {100 * _s["MLP (no graph)"]["low_precision"]:.0f}% of its flags are right
-    (the rest send crews for nothing). The pipe: of Area A's ten busiest pipes whose loss keeps
-    the network connected, the one whose closing moved the heads most on 3 validation days. (The
+    closed pipe in training. The GNN scores {_open[_name]:.2f} m on the original test and
+    {_s["GNN, told"]["rmse"]:.2f} m with the pipe removed from its graph. Keeping the old graph
+    gives {_s["GNN, not told"]["rmse"]:.2f} m. The MLP receives no graph update. Its error changes
+    from {_open["MLP (no graph)"]:.2f} to {_s["MLP (no graph)"]["rmse"]:.2f} m.
+    We chose a stress test. Of Area A's ten busiest pipes whose loss keeps
+    the network connected, we selected the one whose closure moved heads most over 3 validation days. (The
     GNN's errors are budget-limited in the slides' run, §4.)
     """)
     return closure_scores, head_change
@@ -2622,22 +2714,21 @@ def _(
         f"| {_t} | {far_scores[_k]['rmse']:.2f} | {flags(far_scores[_k])} |" for _t, _k in _rows
     )
     mo.md(f"""
-    ### Higher demand: every method errs more
+    ### Higher demand outside the training range
 
     | Demand ×1.5–1.8, 30 test days | Head error, m | Flags found | Flags right |
     |:------------------------------------------|--------------:|------------:|------------:|
     {_table}
 
-    Thirty test days with the town's demand at ×1.5–1.8, beyond anything in training. Every
-    estimator loses accuracy: the GNN goes from {test_scores[_name]["rmse"]:.2f} to {far_scores[_name]["rmse"]:.2f} m
+    Thirty test days with the town's demand at ×1.5–1.8, beyond anything in training. The
+    GNN goes from {test_scores[_name]["rmse"]:.2f} to {far_scores[_name]["rmse"]:.2f} m
     (×{_ratio[_name]:.2f}), the MLP from {test_scores["MLP (no graph)"]["rmse"]:.2f} to {far_scores["MLP (no graph)"]["rmse"]:.2f} m
     (×{_ratio["MLP (no graph)"]:.2f}), and the nearest node in the zone, which learns nothing and so
     extrapolates nothing, from {test_scores["nearest in zone"]["rmse"]:.2f} to {_near["rmse"]:.2f} m (×{_ratio["nearest in zone"]:.2f}).
     Even the method that learns nothing errs more, so these days are harder, not only unfamiliar:
-    the head lost along a pipe goes from {pipe_drop["test"]:.3f} to {pipe_drop["far"]:.3f} m on average. Both networks'
-    errors grow by less than the baseline's, so these days do not show a failure to extrapolate;
-    to measure one, train a network on days at ×1.5–1.8 and compare (exercise 2). The GNN and the
-    MLP stay close (one seed each; the GNN's error budget-limited in the slides' run, §4). More junctions fall below 35 psi
+    the head lost along a pipe goes from {pipe_drop["test"]:.3f} to {pipe_drop["far"]:.3f} m on average.
+    To isolate the effect of training range, fit a second network on days at ×1.5–1.8
+    and compare it on these same held-out days (exercise 2). More junctions fall below 35 psi
     ({100 * _near["low_share"]:.1f}% of junction-hours). One zone breaks the pattern: in Area C,
     {_near["by_area_low"]["C"]["low"]} junction-hours fall below 35 psi; the GNN flags
     {100 * far_scores[_name]["by_area_low"]["C"]["found"]:.0f}% of them, the MLP
@@ -2652,20 +2743,28 @@ def _(
     DAY_S, RAW, STEP_S, TODAY, Snapshots, g, nearest_observed, np, observe, pd, predict, rmse, town
 ):
     def scada(year: int, days: int, every: int) -> tuple:
-        """BattLeDIM's measured heads: the sensors (pressure + elevation) and the tank.
+        """BattLeDIM's synthetic heads: the sensors (pressure + elevation) and the tank.
 
         The first ``days`` days of the year, every ``every``-th 5-min reading. Reservoir heads
         are the file's; PRV-1 and PRV-2 at the file's settings. Unmeasured nodes are NaN.
         """
+        if days <= 0 or every <= 0:
+            raise ValueError("the observation period and sampling interval must be positive")
         read = {"sep": ";", "decimal": ",", "parse_dates": ["Timestamp"], "index_col": "Timestamp"}
         p = pd.read_csv(RAW / f"{year}_SCADA_Pressures.csv", **read)
         lv = pd.read_csv(RAW / f"{year}_SCADA_Levels.csv", **read)
-        assert list(p.columns) == [g.nodes[i] for i in g.sensors]
-        assert (
-            p.index.to_series().diff().dropna() == pd.Timedelta(minutes=5)
-        ).all()  # every 5 minutes
-        end = p.index[0] + pd.Timedelta(days=days)
-        p = p[p.index < end].iloc[::every]
+        if list(p.columns) != [g.nodes[i] for i in g.sensors]:
+            raise ValueError("pressure columns must follow the graph's sensor order")
+        expected = pd.date_range(
+            f"{year}-01-01",
+            periods=days * (DAY_S // STEP_S),
+            freq=pd.Timedelta(seconds=STEP_S),
+        )
+        if not p.index[: len(expected)].equals(expected) or not lv.index[: len(expected)].equals(
+            expected
+        ):
+            raise ValueError("missing or misaligned pressure and level timestamps")
+        p = p.iloc[: len(expected) : every]
         lv = lv.loc[p.index]
         heads = np.full((len(p), len(g.nodes)), np.nan, dtype=np.float32)
         heads[:, g.sensors] = p.to_numpy() + g.elev[g.sensors]
@@ -2673,6 +2772,8 @@ def _(
         heads[:, tank] = lv["T1"].to_numpy() + g.elev[tank]
         res = np.flatnonzero(g.kind == 1)
         heads[:, res] = g.elev[res]
+        if not np.isfinite(heads[:, np.r_[g.sensors, g.fixed]]).all():
+            raise ValueError("nonfinite measurements at observed nodes")
         settings = np.tile(np.array(TODAY, dtype=np.float32), (len(p), 1))
         hour = (p.index.hour + p.index.minute / 60).to_numpy()
         return p.index, Snapshots(heads, settings, hour)
@@ -2701,15 +2802,15 @@ def _(
     def align_weekday(week: np.ndarray) -> dict:
         """Which weekday the file's patterns start on, fitted on 2018's first eight weeks.
 
-        The shift whose nominal sensor heads correlate best with 2018's measured ones; 2019, the
+        The shift whose nominal sensor heads correlate best with 2018's SCADA series; 2019, the
         test period, is not used.
         """
-        times, real = scada(2018, 56, 1)
+        times, readings = scada(2018, 56, 1)
         corr = []
         for k in range(7):
             sim = model_alone(week, times, k)[:, g.sensors]
             a = sim - sim.mean(0)
-            b = real.heads[:, g.sensors] - real.heads[:, g.sensors].mean(0)
+            b = readings.heads[:, g.sensors] - readings.heads[:, g.sensors].mean(0)
             corr.append(float((a * b).sum() / np.sqrt((a**2).sum() * (b**2).sum())))
         return {"first_day": int(np.argmax(corr)), "corr": corr}
 
@@ -2720,28 +2821,38 @@ def _(
         no estimate: the nearest-in-zone rule has none for a sensor alone in its zone), their
         median, the RMSE over every estimate, and how many sensors got none.
         """
-        out = {k: [] for k in [*models, "nearest in zone"]}
+        if alone is not None and alone.shape != snap.heads.shape:
+            raise ValueError("model-only heads must match all snaphot rows and nodes")
+        out: dict[str, list[np.ndarray | None]] = {k: [] for k in [*models, "nearest in zone"]}
         if alone is not None:
             out["model alone"] = []
-        for s in g.sensors:
-            obs = observe(g, len(snap.heads), None, hide=int(s))
-            truth = snap.heads[:, s]
-            for name, m in models.items():
-                out[name].append(predict(m, g, sc, snap, obs)[:, s] - truth)
-            w = nearest_observed(g, z, obs[0])[s]  # NaN row: no observed node in the zone
-            est = np.nan_to_num(snap.heads) @ np.nan_to_num(w) if np.isfinite(w).all() else np.nan
-            out["nearest in zone"].append(est - truth)
+        for sensor in g.sensors:
+            obs = observe(g, len(snap.heads), None, hide=int(sensor))
+            for name, model in models.items():
+                out[name].append(predict(model, g, sc, snap, obs)[:, sensor])
+            w = nearest_observed(g, z, obs[0])[sensor]
+            # Only an isolated zone may have no remaining observed node.
+            nearest = np.where(obs, snap.heads, 0.0) @ w if np.isfinite(w).all() else None
+            out["nearest in zone"].append(nearest)
             if alone is not None:
-                out["model alone"].append(alone[:, s] - truth)
+                out["model alone"].append(alone[:, sensor])
+
+        truth = snap.heads[:, g.sensors].T
         res = {}
-        for k, v in out.items():
-            per = [rmse(e, 0) if np.isfinite(e).all() else None for e in v]
-            ok = [e for e in v if np.isfinite(e).all()]
-            res[k] = {
-                "rmse": rmse(np.stack(ok), 0),
+        for name, estimates in out.items():
+            per = [
+                rmse(pred, target) if pred is not None else None
+                for pred, target in zip(estimates, truth, strict=True)
+            ]
+            present = np.array([pred is not None for pred in estimates], dtype=bool)
+            if not present.any():
+                raise ValueError(f"{name} cannot estimate any sensor")
+            predictions = np.stack([pred for pred in estimates if pred is not None])
+            res[name] = {
+                "rmse": rmse(predictions, truth[present]),
                 "per_sensor": per,
                 "median": float(np.median([p for p in per if p is not None])),
-                "no_estimate": sum(p is None for p in per),
+                "no_estimate": int((~present).sum()),
             }
         return res
 
@@ -2777,7 +2888,7 @@ def _(
     _week = nominal_week()
     weekday = align_weekday(_week)
     _times, _real = scada(2019, REAL_DAYS, 12)
-    # BattLeDIM's 2019 leaks in the same four weeks (the notes: "2019 also holds BattLeDIM's leaks")
+    # The published results table uses the legacy key "real" for the synthetic SCADA series.
     _leaks = pd.read_csv(
         RAW / "2019_Leakages.csv", sep=";", decimal=",", index_col=0, parse_dates=True
     )
@@ -2860,7 +2971,7 @@ def _(
                 and shown(loo_real[_k]["rmse"], _tr)
                 and shown(loo_sim[_k]["rmse"], _ts)
             ), _k
-        # The networks held up on real readings (real RMSE no worse than on simulated hold-outs),
+        # The full run scored at least as well on BattLeDIM as on our own test scenarios,
         # and the no-training baseline matches them by median
         assert all(loo_real[_k]["rmse"] <= loo_sim[_k]["rmse"] for _k in ("MLP (no graph)", _name))
         assert _near["median"] <= min(loo_real[_k]["median"] for _k in ("MLP (no graph)", _name))
@@ -2912,25 +3023,29 @@ def _(
     mo.vstack([
         _fig,
         mo.md(f"""
-    ### 2019: sensors beat the model alone
+    ### Synthetic 2019 readings with one sensor hidden
 
-    Each of the 33 sensors hidden in turn, its head estimated hourly from the other 32 over
+    The [BattLeDIM authors](https://repository.tudelft.nl/file/File_35d44550-ff13-4460-a987-55262db2a557#page=6)
+    generated SCADA records with a virtual test bed. This checks how the models handle
+    a different set of simulated conditions. Field validation would require independent
+    measurements from a utility.
+
+    We hide each of the 33 sensors in turn and estimate its head hourly from the other 32 over
     2019's first four weeks ({len(_times)} hours). The hydraulic model alone uses no measurement:
     the file's demand patterns, aligned by weekday on 2018 (correlation {max(weekday["corr"]):.3f} at the
     best shift). Medians per sensor: the model alone {_alone["median"]:.2f} m; nearest in zone
     {_near["median"]:.2f} m; MLP {loo_real["MLP (no graph)"]["median"]:.2f} m; GNN {loo_real[_name]["median"]:.2f} m. Over all
     sensors and hours (RMSE): {_alone["rmse"]:.2f}, {_near["rmse"]:.2f} (without {_none[0]}, alone in Area B),
-    {loo_real["MLP (no graph)"]["rmse"]:.2f}, and {loo_real[_name]["rmse"]:.2f} m. By median, reading the other sensors
-    more than halves the model's error; by RMSE the GNN cuts it by
-    {100 * (1 - loo_real[_name]["rmse"] / _alone["rmse"]):.0f}%. 2019 also holds BattLeDIM's leaks ({len(_active)} active in these four
-    weeks, {_leak_flow:.0f} m³/h in all on average), which no method here knows about. The networks learned
-    only from simulated days and held up on real ones (simulated hold-outs: MLP
-    {loo_sim["MLP (no graph)"]["rmse"]:.2f}, GNN {loo_sim[_name]["rmse"]:.2f} m). By median the nearest sensor in the zone
-    ({_near["median"]:.3f} m, on the 32 sensors it can estimate) is as good as both networks, within centimetres
-    and with one seed per network (MLP {loo_real["MLP (no graph)"]["median"]:.3f}, GNN {loo_real[_name]["median"]:.3f} on all 33 sensors;
-    {_same["MLP (no graph)"]:.3f} and {_same[_name]:.3f} on the same 32); by RMSE the MLP is lowest
-    ({loo_real["MLP (no graph)"]["rmse"]:.3f}, nearest {_near["rmse"]:.3f}, GNN {loo_real[_name]["rmse"]:.3f}; the GNN's budget-limited in
-    the slides' run, §4). On real data, test against a careful baseline.
+    {loo_real["MLP (no graph)"]["rmse"]:.2f}, and {loo_real[_name]["rmse"]:.2f} m.
+    The simulator alone has no information about the {len(_active)} active leaks in these
+    weeks ({_leak_flow:.0f} m³/h on average). Both networks learned only from simulated days.
+    Their simulated hold-out RMSEs were {loo_sim["MLP (no graph)"]["rmse"]:.2f} m for the MLP
+    and {loo_sim[_name]["rmse"]:.2f} m for the GNN.
+
+    Compare medians on the same 32 sensors with a neighbor in their zone. The nearest
+    sensor gives {_near["median"]:.3f} m, the MLP {_same["MLP (no graph)"]:.3f} m and
+    the GNN {_same[_name]:.3f} m. Report the missing estimate alongside the error.
+    Each network used one training seed.
     """),
     ])  # fmt: skip
     loo_hours = [str(_t) for _t in _times]  # the hours estimated, for the comparison below
@@ -2938,7 +3053,17 @@ def _(
 
 
 @app.cell
-def _(CHECK_TRAINED, LAYERS, closure_scores, far_scores, loo_real, mo, shown, test_scores):
+def _(
+    CHECK_TRAINED,
+    LAYERS,
+    closure_scores,
+    far_scores,
+    loo_real,
+    mo,
+    precision_label,
+    shown,
+    test_scores,
+):
     _name = f"GNN, {LAYERS} layers"
     _low = {_k: {_a: _v["low"] for _a, _v in _s[_m]["by_area_low"].items()}
             for _k, _s, _m in (("test", test_scores, _name), ("closed pipe", closure_scores, "GNN, told"),
@@ -2982,7 +3107,7 @@ def _(CHECK_TRAINED, LAYERS, closure_scores, far_scores, loo_real, mo, shown, te
 
     | Do not use it alone when | Because, today |
     |:-------------------------|:---------------|
-    | A pipe was closed and the MLP not retrained | {100 * _c["MLP (no graph)"]["low_precision"]:.0f}% of its flags right (GNN told: {100 * _c["GNN, told"]["low_precision"]:.0f}%) |
+    | A pipe was closed and the MLP not retrained | Flags right for MLP ({precision_label(_c["MLP (no graph)"])}) and GNN told ({precision_label(_c["GNN, told"])}) |
     | Demand beyond training, in Area C | GNN found {_pct(_found[_name]["C"]["found"])} of {_low["demand ×1.5–1.8"]["C"]} low junction-hours; the nearest sensor {_pct(_found["nearest in zone"]["C"]["found"])} |
     | A zone is fed by one tank (Area C) | GNN: {_t[_name]["by_area"]["C"]:.2f} m; the nearest sensor: {_t["nearest in zone"]["by_area"]["C"]:.2f} m |
     | A zone has one sensor | nearest in zone: no estimate for that sensor |
@@ -3008,7 +3133,7 @@ def _(mo):
     mo.md(r"""
     ### Vote: what estimates the pressures?
 
-    - **A.** The MLP: lowest overall error (RMSE), simulated and real.
+    - **A.** The MLP, trained for the original network.
     - **B.** The GNN, told of every valve and pipe closure.
     - **C.** The nearest sensor in the zone: no training at all.
     - **D.** The hydraulic model alone, as today.
@@ -3024,17 +3149,19 @@ def _(LAYERS, closure_scores, loo_real, mo, test_scores):
     mo.accordion(
         {
             "Discussion": mo.md(f"""
-        A has the lowest RMSE on a fixed network ({test_scores["MLP (no graph)"]["rmse"]:.2f} m, close to the GNN's
-        {test_scores[_name]["rmse"]:.2f} m with one seed each) and on real readings ({loo_real["MLP (no graph)"]["rmse"]:.2f} m); with one
-        pipe closed its error grows to {closure_scores["MLP (no graph)"]["rmse"]:.2f} m. B needs every closure recorded and
-        fed to the graph; then it errs least of the four ({closure_scores["GNN, told"]["rmse"]:.2f} m, budget-limited: its
-        training search hit the epoch budget, §4). C needs no training and
-        matches the networks by median on real data ({loo_real["nearest in zone"]["median"]:.2f} m), but gives nothing for
-        a sensor alone in its zone and {closure_scores["nearest in zone"]["rmse"]:.2f} m with the pipe closed. D errs most
-        ({loo_real["model alone"]["median"]:.2f} m median). A defensible answer: B in the main zone where the closure
-        log is reliable, C in the small zones (Area C: {test_scores["nearest in zone"]["by_area"]["C"]:.3f} m) and as a
-        running cross-check; A only if retrained after every change to the network. The vote is
-        about the utility's records as much as about the model.
+        A scores {test_scores["MLP (no graph)"]["rmse"]:.2f} m on the fixed graph,
+        {loo_real["MLP (no graph)"]["rmse"]:.2f} m on the 2019 benchmark and
+        {closure_scores["MLP (no graph)"]["rmse"]:.2f} m after closure. B scores
+        {test_scores[_name]["rmse"]:.2f} m on the fixed graph and
+        {closure_scores["GNN, told"]["rmse"]:.2f} m with the closure recorded.
+        C needs no training. Its median benchmark error of
+        {loo_real["nearest in zone"]["median"]:.2f} m excludes a sensor alone in its zone.
+        D covers all sensors with median error {loo_real["model alone"]["median"]:.2f} m.
+
+        In the full training run, B performed best after a recorded closure. C provided a
+        useful cross-check in small zones. Before choosing, compare the methods on the same
+        sensors and consider whether operators can keep the graph up to date. The short
+        training run illustrates the workflow and can give a different ranking.
         """)
         }
     )
@@ -3204,7 +3331,7 @@ def _(
         _all = list(pairs(numbers, _ref))
         _trained = [_x for _x in _all if trained(_x[0])]
         _fixed = [_x for _x in _all if not trained(_x[0])]
-        # Fixed: the graph, EPANET's days, the baselines without learning, the real readings, the
+        # Fixed: the graph, EPANET's days, the baselines without learning, the SCADA benchmark, the
         # untrained checks (float32 sums of simulated heads agree to 1e-6)
         _bad = [_x for _x in _fixed if not agrees(_x[1], _x[2], 1e-6)]
         print(
