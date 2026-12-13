@@ -64,7 +64,7 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import Protocol, TypedDict, cast, runtime_checkable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -276,12 +276,23 @@ QUESTIONS = (
 # ---------------------------------------------------------------- the models
 
 
+def _causal_model(model: object) -> transformers.PreTrainedModel:
+    """Check a loaded decoder before moving its weights to the experiment device."""
+    if not isinstance(model, transformers.PreTrainedModel) or not isinstance(
+        model, transformers.GenerationMixin
+    ):
+        raise TypeError("expected a pretrained model capable of text generation")
+    model.to(device=DEVICE)
+    model.eval()
+    return model
+
+
 def gpt2() -> tuple[transformers.PreTrainedTokenizerBase, transformers.PreTrainedModel]:
     """GPT-2 (124M) and its tokenizer; padding reuses the end-of-text token, masked out."""
     tok = transformers.AutoTokenizer.from_pretrained(GPT2, revision=GPT2_REVISION)
     tok.pad_token = tok.eos_token
     model = transformers.AutoModelForCausalLM.from_pretrained(GPT2, revision=GPT2_REVISION)
-    return tok, model.to(DEVICE).eval()
+    return tok, _causal_model(model)
 
 
 def qwen(
@@ -301,7 +312,7 @@ def qwen(
         name, revision=revision, dtype=torch.float32
     )
     assert type(model).__name__ == "Qwen3_5ForCausalLM"  # the text model, no vision encoder
-    return tok, model.to(DEVICE).eval()
+    return tok, _causal_model(model)
 
 
 def doc_start(tok: transformers.PreTrainedTokenizerBase) -> str:
@@ -346,6 +357,10 @@ def nll_nats(
     Each text is prefixed with the document start (``doc_start``) so that its first token is
     predicted too; padding is on the right and masked. Logits are float32.
     """
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+        raise ValueError("batch size must be a positive integer")
+    if not texts or any(not text for text in texts):
+        raise ValueError("scoring requires nonempty reports")
     tok.padding_side = "right"
     start = doc_start(tok)
     total = 0.0
@@ -357,7 +372,8 @@ def nll_nats(
                 padding=True,
                 add_special_tokens=False,
             ).to(DEVICE)
-            assert enc["input_ids"].shape[1] <= context_length(model)
+            if enc["input_ids"].shape[1] > context_length(model):
+                raise ValueError("a report exceeds the model context")
             logits = model(**enc).logits[:, :-1].float()  # (B, T-1, V): position t predicts t+1
             target = enc["input_ids"][:, 1:].masked_fill(enc["attention_mask"][:, 1:] == 0, -100)
             # Per-token losses summed in float64: a summing reduction on the GPU adds with
@@ -393,12 +409,20 @@ def unigram_bits_per_char(
     return float(nll / math.log(2) / sum(map(len, test)))
 
 
+class TrainingCurve(TypedDict):
+    """Held-out loss by report count and the fraction of truncated training reports."""
+
+    bits_per_char: dict[str, float]
+    seconds: float
+    truncated_share: float
+
+
 def fine_tune(
     tok: transformers.PreTrainedTokenizerBase,
     model: transformers.PreTrainedModel,
     train: list[str],
     test: list[str],
-) -> dict[str, object]:
+) -> TrainingCurve:
     """One pass of next-token training over the reports; the test is scored at ``EVAL_AT``.
 
     Each report is ``start + text + end-of-text``, truncated at ``TRAIN_TOKENS``; AdamW at
@@ -410,13 +434,16 @@ def fine_tune(
     opt = torch.optim.AdamW(
         model.parameters(), lr=LR, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01
     )
+    end = tok.eos_token
+    if not isinstance(end, str) or not end:
+        raise ValueError("training requires an end-of-text token")
     curve = {0: bits_per_char(tok, model, test)}
     tok.padding_side = "right"
     start = doc_start(tok)
     t0, truncated = time.perf_counter(), 0
     for i in range(0, len(train), BATCH):
         model.train()  # dropout on
-        texts = [start + t + tok.eos_token for t in train[i : i + BATCH]]
+        texts = [start + t + end for t in train[i : i + BATCH]]
         truncated += sum(len(ids) > TRAIN_TOKENS for ids in tok(texts)["input_ids"])
         enc = tok(
             texts, return_tensors="pt", padding=True, truncation=True, max_length=TRAIN_TOKENS
@@ -439,14 +466,25 @@ def fine_tune(
     }
 
 
-def attempt_report(test: pd.DataFrame) -> dict[str, object]:
+class Attempt(TypedDict):
+    """The prefix shown in class and the original report used to check a prediction."""
+
+    prefix: str
+    report: str
+    candidates: int
+    prefix_tail: str
+    report_tail: str
+
+
+def attempt_report(test: pd.DataFrame) -> Attempt:
     """A test-year construction fall report, cut just before the word "fell".
 
-    Drawn at random (seed ``SEED``) among reports with "fell" after word 8 and before word 25,
+    Drawn at random (seed ``SEED``) from reports with 8 to 24 words before the first "fell",
     so the prefix carries some context and the word is early.
     """
     pool = test[test["naics"].str.startswith("23") & test["event"].str.startswith("4")]
-    words_before = pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False).str.split().str.len()
+    prefixes = pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False)
+    words_before = prefixes.str.count(r"\S+")
     pool = pool[words_before.between(8, 24)]
     if pool.empty:
         raise ValueError("no fall report has the required prefix length")
@@ -465,10 +503,29 @@ def attempt_report(test: pd.DataFrame) -> dict[str, object]:
     }
 
 
+def _decode(tok: transformers.PreTrainedTokenizerBase, ids: list[int], *, skip: bool) -> str:
+    """Decode one sequence and reject a batch of unrelated strings."""
+    text = tok.decode(ids, skip_special_tokens=skip)
+    if not isinstance(text, str):
+        raise TypeError("expected one decoded string")
+    return text
+
+
 def show(tok: transformers.PreTrainedTokenizerBase, ids: list[int]) -> list[str]:
     """Tokens as text, with a leading space shown as a middle dot and the start as <start>."""
     start = tok.convert_tokens_to_ids(doc_start(tok))
-    return ["<start>" if i == start else tok.decode([i]).replace(" ", "·") for i in ids]
+    return [
+        "<start>" if i == start else _decode(tok, [i], skip=False).replace(" ", "·") for i in ids
+    ]
+
+
+class Prediction(TypedDict):
+    """The top five tokens and the probability and rank of the observed token."""
+
+    top: list[str]
+    p: list[float]
+    p_word: float
+    rank_word: int
 
 
 def next_token(
@@ -476,7 +533,7 @@ def next_token(
     model: transformers.PreTrainedModel,
     prefix: str,
     word: str = " fell",
-) -> dict[str, object]:
+) -> Prediction:
     """The five most likely next tokens after the prefix, and the probability of ``word``."""
     ids = tok(doc_start(tok) + prefix, return_tensors="pt")["input_ids"].to(DEVICE)
     with torch.no_grad():
@@ -492,9 +549,17 @@ def next_token(
     }
 
 
+class Surprise(TypedDict):
+    """Bits per token, including the final word used in the classroom example."""
+
+    tokens: list[str]
+    bits: list[float]
+    last: float
+
+
 def surprise(
     tok: transformers.PreTrainedTokenizerBase, model: transformers.PreTrainedModel, text: str
-) -> dict[str, object]:
+) -> Surprise:
     """Bits of surprise, -log2 p(token | tokens before), for each token of the text."""
     ids = tok(doc_start(tok) + text, return_tensors="pt")["input_ids"].to(DEVICE)
     with torch.no_grad():
@@ -507,6 +572,31 @@ def surprise(
     }
 
 
+@runtime_checkable
+class TextGenerator(Protocol):
+    """The generation method shared by the two causal models."""
+
+    def generate(self, **kwargs: object) -> object:
+        """Generate tokens from a batch of encoded inputs and decoding options."""
+        ...
+
+
+def _generate_tokens(
+    model: object, enc: transformers.BatchEncoding, **settings: object
+) -> list[int]:
+    """Greedily continue one prompt and strip its input tokens."""
+    if not isinstance(model, TextGenerator):
+        raise TypeError("expected a model that supports generation")
+    with torch.no_grad():
+        out = model.generate(**enc, do_sample=False, **settings)
+    if not isinstance(out, torch.Tensor) or out.ndim != 2 or len(out) != 1:
+        raise RuntimeError("expected one generated sequence")
+    new = out[0, enc["input_ids"].shape[1] :].tolist()
+    if not new:
+        raise RuntimeError("the model returned no answer tokens")
+    return new
+
+
 def generate(
     tok: transformers.PreTrainedTokenizerBase, model: transformers.PreTrainedModel, prefix: str
 ) -> str:
@@ -515,13 +605,8 @@ def generate(
     Whitespace is collapsed to single spaces, for display.
     """
     enc = tok(doc_start(tok) + prefix, return_tensors="pt").to(DEVICE)
-    with torch.no_grad():
-        out = model.generate(
-            **enc, max_new_tokens=GENERATE, do_sample=False, pad_token_id=tok.eos_token_id
-        )
-    return " ".join(
-        tok.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).split()
-    )
+    new = _generate_tokens(model, enc, max_new_tokens=GENERATE, pad_token_id=tok.eos_token_id)
+    return " ".join(_decode(tok, new, skip=True).split())
 
 
 def loss_check(
@@ -595,9 +680,12 @@ def event_prompt(
             {"role": "assistant", "content": d},
         ]
     msgs.append({"role": "user", "content": event_turn(text, order)})
-    return tok.apply_chat_template(
+    prompt = tok.apply_chat_template(
         msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False
     )
+    if not isinstance(prompt, str):
+        raise TypeError("expected one rendered chat prompt")
+    return prompt
 
 
 def head_and_tails(prompts: list[str]) -> tuple[str, list[str]]:
@@ -609,8 +697,11 @@ def head_and_tails(prompts: list[str]) -> tuple[str, list[str]]:
     Returns:
         The head, and each prompt's remainder (its user turn and the assistant's cue).
     """
+    if not prompts or any(USER_TURN not in prompt for prompt in prompts):
+        raise ValueError("each prompt needs a final user turn")
     head = prompts[0][: prompts[0].rindex(USER_TURN)]
-    assert all(p.startswith(head) and p.rindex(USER_TURN) == len(head) for p in prompts)
+    if not head or any(p[: p.rindex(USER_TURN)] != head for p in prompts):
+        raise ValueError("prompts must share a nonempty system and example prefix")
     return head, [p[len(head) :] for p in prompts]
 
 
@@ -626,11 +717,18 @@ def digit_ids(tok: transformers.PreTrainedTokenizerBase) -> list[int]:
     Returns:
         The ids of "2", "4", "5", "6".
     """
-    ids = [tok.convert_tokens_to_ids(d) for d in EVENTS]
-    for d, i in zip(EVENTS, ids, strict=True):
-        assert tok.encode(d, add_special_tokens=False) == [i]
+    ids = []
+    for digit in EVENTS:
+        token = tok.convert_tokens_to_ids(digit)
+        if not isinstance(token, int) or isinstance(token, bool) or token in ids:
+            raise ValueError("expected distinct integer token IDs for the event digits")
+        if tok.encode(digit, add_special_tokens=False) != [token]:
+            raise ValueError(f"event digit {digit} must be one token")
         for before in ("\n", "</think>\n\n"):
-            assert tok.encode(before + d, add_special_tokens=False)[-1] == i, (before, d)
+            encoded = tok.encode(before + digit, add_special_tokens=False)
+            if not encoded or encoded[-1] != token:
+                raise ValueError(f"event digit {digit} changes after the assistant cue")
+        ids.append(token)
     return ids
 
 
@@ -651,6 +749,8 @@ def prefill(
     """
     if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
         raise ValueError("prefill requires one nonempty token sequence")
+    if ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("prefill requires integer token IDs")
     cache = None
     out = None
     for i in range(0, ids.shape[1], PREFILL):
@@ -661,7 +761,9 @@ def prefill(
             logits_to_keep=1,
         )
         cache = out.past_key_values
-    if out is None or out.logits is None:
+        if cache is None:
+            raise RuntimeError("the model returned no cache for the prompt")
+    if cache is None or out is None or out.logits is None:
         raise RuntimeError("the model returned no next-token scores")
     return cache, out.logits[0, -1]
 
@@ -702,7 +804,9 @@ def digit_logprobs(
             n = head_ids.shape[1] + enc["input_ids"].shape[1]
             assert n <= context_length(model), n
             c = copy.deepcopy(cache)
-            c.reorder_cache(torch.zeros(len(part), dtype=torch.long, device=DEVICE))  # batch rows
+            # Transformers annotates int64 beam indices with the legacy LongTensor alias.
+            rows = torch.zeros(len(part), dtype=torch.long, device=DEVICE)
+            c.reorder_cache(cast(torch.LongTensor, rows))
             h = model.model(input_ids=enc["input_ids"], past_key_values=c, use_cache=True)
             last = enc["attention_mask"].sum(1) - 1  # each report's own last token
             h = h.last_hidden_state[torch.arange(len(part), device=DEVICE), last]  # (B, H)
@@ -1051,9 +1155,17 @@ def cross_refs(secs: dict[str, tuple[str, str]]) -> list[tuple[str, str, str]]:
     ]
 
 
+class Answer(TypedDict):
+    """The generated text, its length and whether the model reached a stop token."""
+
+    text: str
+    tokens: int
+    stopped: bool
+
+
 def answer(
     tok: transformers.PreTrainedTokenizerBase, model: transformers.PreTrainedModel, user: str
-) -> dict[str, object]:
+) -> Answer:
     """Qwen's answer to one user turn under ``QA_SYSTEM``: greedy, every setting passed.
 
     The pinned revision has no generation config, so the call names the decoding (greedy, no
@@ -1070,20 +1182,21 @@ def answer(
         return_tensors="pt",
         return_dict=True,
         enable_thinking=False,
-    ).to(DEVICE)
+    )
+    if not isinstance(enc, transformers.BatchEncoding):
+        raise TypeError("expected one encoded chat turn")
+    enc = enc.to(DEVICE)
     stop = [tok.convert_tokens_to_ids(t) for t in (CHAT_TURN_END, DOC_END)]
-    with torch.no_grad():
-        out = model.generate(
-            **enc,
-            max_new_tokens=MAX_ANSWER,
-            do_sample=False,
-            repetition_penalty=REPETITION_PENALTY,
-            eos_token_id=stop,
-            pad_token_id=tok.convert_tokens_to_ids(DOC_END),
-        )
-    new = out[0, enc["input_ids"].shape[1] :].tolist()
+    new = _generate_tokens(
+        model,
+        enc,
+        max_new_tokens=MAX_ANSWER,
+        repetition_penalty=REPETITION_PENALTY,
+        eos_token_id=stop,
+        pad_token_id=stop[-1],
+    )
     return {
-        "text": " ".join(tok.decode(new, skip_special_tokens=True).split()),
+        "text": " ".join(_decode(tok, new, skip=True).split()),
         "tokens": len(new),
         "stopped": new[-1] in stop,
     }
@@ -1237,7 +1350,7 @@ def tally(
 # ---------------------------------------------------------------- figures
 
 
-def picture(tok_ids: list[str], nxt: dict[str, dict[str, object]], out_dir: Path) -> None:
+def picture(tok_ids: list[str], nxt: dict[str, Prediction], out_dir: Path) -> None:
     """The one picture: the causal mask over the prefix, then the next-token distributions.
 
     Frame 1 shows the mask with question marks; frame 2 adds GPT-2's five likeliest next tokens,
@@ -1276,7 +1389,7 @@ def picture(tok_ids: list[str], nxt: dict[str, dict[str, object]], out_dir: Path
         aml_style.save(fig, out_dir, f"picture_{frame}")
 
 
-def surprise_figure(s: dict[str, dict[str, object]], out_dir: Path) -> None:
+def surprise_figure(s: dict[str, Surprise], out_dir: Path) -> None:
     """Bits of surprise per token of the attempt's sentence, before and after the reports."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     names = list(s)
@@ -1299,7 +1412,7 @@ def surprise_figure(s: dict[str, dict[str, object]], out_dir: Path) -> None:
 
 
 def bits_figure(
-    ft: dict[str, object], unigram: float, base_bpc: float, ratio: float, out_dir: Path
+    ft: TrainingCurve, unigram: float, base_bpc: float, ratio: float, out_dir: Path
 ) -> None:
     """Test bits per character against reports seen in fine-tuning, with two references.
 
@@ -1546,6 +1659,29 @@ def title_art_figure(out_dir: Path) -> None:
 # ---------------------------------------------------------------- main
 
 
+def compare_decoders(
+    tok: transformers.PreTrainedTokenizerBase,
+    base: transformers.PreTrainedModel,
+    tuned: transformers.PreTrainedModel,
+    prefix: str,
+    out_dir: Path,
+) -> dict[str, object]:
+    """Compare the two GPT-2 runs without retaining either model for Qwen scoring."""
+    names = {"GPT-2 as released": base, f"after {LM_TRAIN:,} reports": tuned}
+    nxt = {name: next_token(tok, model, prefix) for name, model in names.items()}
+    sur = {name: surprise(tok, model, prefix + " fell") for name, model in names.items()}
+    before, after = (np.array(sur[name]["bits"]) for name in names)
+    prefix_ids = tok(doc_start(tok) + prefix)["input_ids"]
+    picture(show(tok, prefix_ids), nxt, out_dir)
+    surprise_figure(sur, out_dir)
+    return {
+        "next_token": nxt,
+        "surprise": sur,
+        "surprise_lower": int(np.sum(after < before)),
+        "generated": {name: generate(tok, model, prefix) for name, model in names.items()},
+    }
+
+
 def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Path) -> None:
     """GPT-2 on the reports: the attempt, the loss check, fine-tuning; Qwen's references."""
     train_years = df[df["year"].between(*TRAIN_YEARS)]
@@ -1558,18 +1694,8 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
     numbers["attempt"] = att
     numbers["check"] = loss_check(tok, base, att["prefix"] + " fell")
     numbers["fine_tune"] = ft = fine_tune(tok, model, train, test)
-    names = {"GPT-2 as released": base, f"after {LM_TRAIN:,} reports": model}
-    nxt = {n: next_token(tok, m, att["prefix"]) for n, m in names.items()}
-    sur = {n: surprise(tok, m, att["prefix"] + " fell") for n, m in names.items()}
-    numbers["next_token"] = nxt
-    numbers["surprise"] = sur
-    before, after = (np.array(sur[n]["bits"]) for n in names)
-    numbers["surprise_lower"] = int(np.sum(after < before))  # tokens less surprising after
-    numbers["generated"] = {n: generate(tok, m, att["prefix"]) for n, m in names.items()}
+    numbers.update(compare_decoders(tok, base, model, att["prefix"], out_dir))
     numbers["unigram_bits_per_char"] = unigram = unigram_bits_per_char(tok, train, test)
-    prefix_ids = tok(doc_start(tok) + att["prefix"])["input_ids"]
-    picture(show(tok, prefix_ids), nxt, out_dir)
-    surprise_figure(sur, out_dir)
     numbers["lm"] = {
         "train_reports": LM_TRAIN,
         "test_reports": LM_TEST,
@@ -1585,10 +1711,12 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
     torch.cuda.empty_cache()
     # The size reference: the pretrained Qwen3.5 (no chat tuning), and the chat model too
     t0 = time.perf_counter()
+    losses: dict[str, float] = {}
     for key, (name, rev) in {"qwen_base": (QWEN_BASE, QWEN_BASE_REVISION),
                              "qwen": (QWEN, QWEN_REVISION)}.items():  # fmt: skip
         q_tok, q_model = qwen(name, rev)
-        numbers[f"{key}_bits_per_char"] = bits_per_char(q_tok, q_model, test, QWEN_SCORE_BATCH)
+        losses[key] = bits_per_char(q_tok, q_model, test, QWEN_SCORE_BATCH)
+        numbers[f"{key}_bits_per_char"] = losses[key]
         params[key] = parameters(q_model)
         vocab[key] = len(q_tok)
         tokens[key] = sum(map(len, q_tok(test, add_special_tokens=False)["input_ids"]))
@@ -1609,7 +1737,7 @@ def language_modelling(df: pd.DataFrame, numbers: dict[str, object], out_dir: Pa
     numbers["vocab"] = vocab
     numbers["test_tokens"] = tokens | {"characters": n_chars}
     numbers["base_ratio"] = ratio = params["qwen_base"] / params["gpt2"]
-    bits_figure(ft, unigram, numbers["qwen_base_bits_per_char"], ratio, out_dir)
+    bits_figure(ft, unigram, losses["qwen_base"], ratio, out_dir)
 
 
 def embeddings(
@@ -1632,7 +1760,7 @@ def embeddings(
         "test_counts": {t: int((test["type"] == t).sum()) for t in EVENTS},
         "majority_share": float(test["type"].value_counts(normalize=True).iloc[0]),
         "chance": 1 / len(EVENTS),  # balanced accuracy of any constant answer
-        "median_words": float(test["text"].str.split().str.len().median()),
+        "median_words": float(test["text"].str.count(r"\S+").median()),
     }
     b_tok = transformers.AutoTokenizer.from_pretrained(BGE, revision=BGE_REVISION)
     bge = transformers.AutoModel.from_pretrained(BGE, revision=BGE_REVISION).to(DEVICE).eval()

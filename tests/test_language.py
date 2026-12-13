@@ -39,6 +39,36 @@ class LanguageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nonempty"):
             language.prefill(mock.Mock(), torch.empty((1, 0), dtype=torch.long))
 
+    def test_invalid_scoring_batch(self) -> None:
+        """A skipped scoring loop must never be reported as zero loss."""
+        for batch in (-1, 0, True, 1.5):
+            with self.subTest(batch=batch), self.assertRaisesRegex(ValueError, "batch size"):
+                language.nll_nats(mock.Mock(), mock.Mock(), ["one report"], batch)
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            language.nll_nats(mock.Mock(), mock.Mock(), [])
+
+    def test_missing_prompt_cache(self) -> None:
+        """A decoder that discards context must stop before the next chunk."""
+        model = mock.Mock()
+        model.return_value.past_key_values = None
+        with (
+            mock.patch.object(language, "PREFILL", 1),
+            self.assertRaisesRegex(RuntimeError, "cache"),
+        ):
+            language.prefill(model, torch.tensor([[3, 5]]))
+        model.assert_called_once()
+        with self.assertRaisesRegex(TypeError, "integer"):
+            language.prefill(model, torch.tensor([[3.2]]))
+
+    def test_prompt_alignment(self) -> None:
+        """Reports sharing a cached prefix must have identical instructions."""
+        a, b = ("system" + language.USER_TURN + report for report in ("a", "b"))
+        head, tails = language.head_and_tails([a, b])
+        self.assertEqual([head + tail for tail in tails], [a, b])
+        for prompts in ([], [a, "other" + b], ["no user turn"]):
+            with self.subTest(prompts=prompts), self.assertRaises(ValueError):
+                language.head_and_tails(prompts)
+
 
 class TransformerInputTest(unittest.TestCase):
     """Protect the one-to-one matches in the image and text experiments."""

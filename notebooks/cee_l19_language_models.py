@@ -902,17 +902,16 @@ def _(SEED, TRAIN_YEARS, np, osha_df, re):
     def attempt_report() -> dict[str, object]:
         """A test-year construction fall report, cut just before the word "fell".
 
-        Drawn at random (seed ``SEED``) among reports with "fell" after word 8 and before word
-        26, so the prefix carries some context and the word is early.
+        Drawn at random (seed ``SEED``) from reports with 8 to 24 words before the
+        first "fell", so the prefix carries some context and the word is early.
 
         Returns:
             The prefix, the whole report, and the number of candidate reports.
         """
         test = osha_df[osha_df["year"] > TRAIN_YEARS[1]]
         pool = test[test["naics"].str.startswith("23") & test["event"].str.startswith("4")]
-        words_before = (
-            pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False).str.split().str.len()
-        )
+        prefixes = pool["text"].str.extract(r"^(.*?)\bfell\b", expand=False)
+        words_before = prefixes.str.count(r"\S+")
         pool = pool[words_before.between(8, 24)]
         if pool.empty:
             raise ValueError("no fall report has the required prefix length")
@@ -1464,6 +1463,10 @@ def _(
         Returns:
             The total, in nats.
         """
+        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+            raise ValueError("batch size must be a positive integer")
+        if not texts or any(not text for text in texts):
+            raise ValueError("scoring requires nonempty reports")
         tok.padding_side = "right"
         start = doc_start(tok)
         total = 0.0
@@ -1475,7 +1478,8 @@ def _(
                     padding=True,
                     add_special_tokens=False,
                 ).to(DEVICE)
-                assert enc["input_ids"].shape[1] <= context_length(model)
+                if enc["input_ids"].shape[1] > context_length(model):
+                    raise ValueError("a report exceeds the model context")
                 logits = model(**enc).logits[:, :-1].float()  # (B, T-1, V): t predicts t+1
                 target = enc["input_ids"][:, 1:].masked_fill(
                     enc["attention_mask"][:, 1:] == 0, -100
@@ -1562,13 +1566,16 @@ def _(
         opt = torch.optim.AdamW(
             model.parameters(), lr=LR, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01
         )
+        end = tok.eos_token
+        if not isinstance(end, str) or not end:
+            raise ValueError("training requires an end-of-text token")
         curve = {0: bits_per_char(tok, model, test)}
         tok.padding_side = "right"
         t0, truncated, train_s, train_at = time.perf_counter(), 0, 0.0, {}
         for i in range(0, len(train), BATCH):
             t_step = time.perf_counter()
             model.train()  # dropout on
-            texts = [doc_start(tok) + t + tok.eos_token for t in train[i : i + BATCH]]
+            texts = [doc_start(tok) + t + end for t in train[i : i + BATCH]]
             truncated += sum(len(ids) > TRAIN_TOKENS for ids in tok(texts)["input_ids"])
             enc = tok(
                 texts, return_tensors="pt", padding=True, truncation=True, max_length=TRAIN_TOKENS
@@ -1973,9 +1980,12 @@ def _(
                 {"role": "assistant", "content": d},
             ]
         msgs.append({"role": "user", "content": event_turn(text, order)})
-        return tok.apply_chat_template(
+        prompt = tok.apply_chat_template(
             msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False
         )
+        if not isinstance(prompt, str):
+            raise TypeError("expected one rendered chat prompt")
+        return prompt
 
     def digit_ids(tok: PreTrainedTokenizerBase) -> list[int]:
         """The four event digits' token ids, checked to be read as the answer token.
@@ -1989,11 +1999,18 @@ def _(
         Returns:
             The ids of "2", "4", "5", "6".
         """
-        ids = [tok.convert_tokens_to_ids(d) for d in EVENTS]
-        for d, i in zip(EVENTS, ids, strict=True):
-            assert tok.encode(d, add_special_tokens=False) == [i]
+        ids = []
+        for digit in EVENTS:
+            token = tok.convert_tokens_to_ids(digit)
+            if not isinstance(token, int) or isinstance(token, bool) or token in ids:
+                raise ValueError("expected distinct integer token IDs for the event digits")
+            if tok.encode(digit, add_special_tokens=False) != [token]:
+                raise ValueError(f"event digit {digit} must be one token")
             for before in ("\n", "</think>\n\n"):
-                assert tok.encode(before + d, add_special_tokens=False)[-1] == i, (before, d)
+                encoded = tok.encode(before + digit, add_special_tokens=False)
+                if not encoded or encoded[-1] != token:
+                    raise ValueError(f"event digit {digit} changes after the assistant cue")
+            ids.append(token)
         return ids
 
     def prefill(model: PreTrainedModel, ids: torch.Tensor) -> tuple[object, torch.Tensor]:
@@ -2011,13 +2028,17 @@ def _(
         """
         if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
             raise ValueError("prefill requires one nonempty token sequence")
+        if ids.dtype not in (torch.int32, torch.int64):
+            raise TypeError("prefill requires integer token IDs")
         cache = None
         out = None
         for i in range(0, ids.shape[1], PREFILL):
             out = model(input_ids=ids[:, i : i + PREFILL], past_key_values=cache,
                         use_cache=True, logits_to_keep=1)  # fmt: skip
             cache = out.past_key_values
-        if out is None or out.logits is None:
+            if cache is None:
+                raise RuntimeError("the model returned no cache for the prompt")
+        if cache is None or out is None or out.logits is None:
             raise RuntimeError("the model returned no next-token scores")
         return cache, out.logits[0, -1]
 
@@ -2040,8 +2061,11 @@ def _(
         Returns:
             (n, 4) log-probabilities and (n,) booleans.
         """
+        if not prompts or any(USER_TURN not in prompt for prompt in prompts):
+            raise ValueError("each prompt needs a final user turn")
         head = prompts[0][: prompts[0].rindex(USER_TURN)]
-        assert all(_p.startswith(head) and _p.rindex(USER_TURN) == len(head) for _p in prompts)
+        if not head or any(p[: p.rindex(USER_TURN)] != head for p in prompts):
+            raise ValueError("prompts must share a nonempty system and example prefix")
         tails = [_p[len(head) :] for _p in prompts]
         ids = digit_ids(tok)
         tok.padding_side = "right"
@@ -2605,6 +2629,8 @@ def _(
                                  repetition_penalty=REPETITION_PENALTY, eos_token_id=stop,
                                  pad_token_id=tok.convert_tokens_to_ids(DOC_END))  # fmt: skip
         new = out[0, enc["input_ids"].shape[1] :].tolist()
+        if not new:
+            raise RuntimeError("the model returned no answer tokens")
         return {
             "text": " ".join(tok.decode(new, skip_special_tokens=True).split()),
             "ids": new,
