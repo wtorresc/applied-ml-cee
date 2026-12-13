@@ -22,6 +22,7 @@ import pandas as pd
 import torch
 from PIL import Image
 from torchvision.models import ResNet18_Weights, ViT_B_16_Weights, resnet18
+from torchvision.models.resnet import ResNet
 from torchvision.transforms.v2 import functional as tvf
 
 from common import DATA_DIR, require
@@ -236,7 +237,7 @@ def preprocess(img: np.ndarray) -> torch.Tensor:
     return tvf.normalize(x, list(IMAGENET_MEAN), list(IMAGENET_STD))
 
 
-def backbone() -> torch.nn.Module:
+def backbone() -> ResNet:
     """ImageNet ResNet-18 without its classifier: 512 pooled features per image (eval mode)."""
     model = resnet18(weights=WEIGHTS)
     model.set_submodule("fc", torch.nn.Identity(), strict=True)

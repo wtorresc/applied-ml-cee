@@ -1,10 +1,12 @@
 """Test the tile features and neighbouring-label diagnostic in the vision lectures."""
 
 import unittest
+from unittest import mock
 
 import cee_l15_convolutional_networks as cnn
 import numpy as np
 import pandas as pd
+import torch
 
 import sdnet
 
@@ -76,3 +78,24 @@ class FeatureTest(unittest.TestCase):
         for factor in (0, -1, True, 1.5, 3, 512):
             with self.subTest(factor=factor), self.assertRaisesRegex(ValueError, "divisor"):
                 cnn._tile_at(("unused", factor))
+
+
+class GradientTest(unittest.TestCase):
+    """Test the from-scratch derivatives and the lifetime of activation hooks."""
+
+    def test_derivatives(self) -> None:
+        """Compare the input, filter and bias derivatives to PyTorch in float64."""
+        check = cnn.verify_conv()
+        for key in ("y", "dx", "dw", "db"):
+            self.assertLess(check[key], 1e-10, key)
+
+    def test_hook_removed_on_error(self) -> None:
+        """Rerunning after a failed forward pass must not keep stale activations."""
+        model = torch.nn.Module()
+        model.layer1 = torch.nn.Identity()
+        with (
+            mock.patch.object(model, "forward", side_effect=RuntimeError("failed")),
+            self.assertRaisesRegex(RuntimeError, "failed"),
+        ):
+            cnn.effective_rf(model, torch.zeros((1, 3, 8, 8)))
+        self.assertFalse(model.layer1._forward_hooks)

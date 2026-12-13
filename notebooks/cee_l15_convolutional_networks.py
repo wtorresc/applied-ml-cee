@@ -481,13 +481,15 @@ def _(SEED, backbone, df, np, preprocess, read_tile, torch):
         """Side of the square, about the centre of mass, holding `mass` of |d unit / d pixels|."""
         acts = {}
         hook = getattr(model, name).register_forward_hook(lambda _m, _i, o: acts.update(a=o))
-        xx = x.clone().requires_grad_(True)
-        model(xx)
-        hook.remove()
+        with hook:
+            xx = x.clone().requires_grad_(True)
+            model(xx)
         c = acts["a"].shape[-1] // 2
         # the gradient for the input only: no .grad is left on the network's weights
         (grad,) = torch.autograd.grad(acts["a"][:, :, c, c].sum(), xx)
         g = grad.abs().sum(1).mean(0).numpy()
+        if not np.isfinite(g).all() or g.sum() == 0:
+            raise ValueError("receptive field requires finite, nonzero gradient mass")
         g = g / g.sum()
         yy, xg = np.mgrid[0 : g.shape[0], 0 : g.shape[1]]
         cy, cx = (g * yy).sum(), (g * xg).sum()
@@ -508,15 +510,19 @@ def _(SEED, backbone, df, np, preprocess, read_tile, torch):
 
 @app.cell
 def _(DARK_LINE, FILTER_TILE, correlate, np, preprocess, r18, read_tile, torch, tvf):
+    from contextlib import ExitStack as _ExitStack
+
     # ResNet-18 stage by stage: halve the map, double the channels
     _names = ("relu", "layer1", "layer2", "layer3", "layer4")
     _acts = {}
-    _hooks = [getattr(r18, n).register_forward_hook(lambda _m, _i, o, n=n: _acts.update({n: o}))
-              for n in _names]  # fmt: skip
-    with torch.no_grad():
+    with _ExitStack() as _hooks, torch.no_grad():
+        for _name in _names:
+            _hooks.enter_context(
+                getattr(r18, _name).register_forward_hook(
+                    lambda _m, _i, o, n=_name: _acts.update({n: o})
+                )
+            )
         r18(preprocess(read_tile(FILTER_TILE))[None])
-    for _h in _hooks:
-        _h.remove()
     _shapes = {n: tuple(_acts[n].shape[1:]) for n in _names}
     assert _shapes == {"relu": (64, 112, 112), "layer1": (64, 56, 56), "layer2": (128, 28, 28),
                        "layer3": (256, 14, 14), "layer4": (512, 7, 7)}  # fmt: skip
@@ -604,11 +610,13 @@ def _(SEED, df, np, read_tile, torch, tvf):
         head = nn.Linear(16, 2)
         h, inputs = stem(_x), []
         for b in body:
-            h.retain_grad()
             inputs.append(h)
             h = b(h)
-        torch.nn.functional.cross_entropy(head(h.mean((2, 3))), _y).backward()
-        g = np.array([v.grad.norm().item() for v in inputs])
+        loss = torch.nn.functional.cross_entropy(head(h.mean((2, 3))), _y)
+        grads = torch.autograd.grad(loss, inputs)
+        g = np.array([grad.norm().item() for grad in grads])
+        if not np.isfinite(g).all() or g[-1] == 0:
+            raise ValueError("expected finite gradients and a nonzero final norm")
         return g / g[-1]
 
     first_over_last = {
@@ -671,13 +679,13 @@ def _(SEED, conv2d, conv2d_back, np, torch):
     _dx, _dw, _db = conv2d_back(_g, _w, _win)
     _xt, _wt, _bt = (torch.tensor(a, requires_grad=True) for a in (_x, _w, _b))
     _yt = torch.nn.functional.conv2d(_xt, _wt, _bt)
-    _yt.backward(torch.tensor(_g))
+    _gx, _gw, _gb = torch.autograd.grad(_yt, (_xt, _wt, _bt), torch.tensor(_g))
     _flip, _ = conv2d(_x, np.ascontiguousarray(_w[:, :, ::-1, ::-1]), _b)
     conv_check = {
         "y": float(np.abs(_y - _yt.detach().numpy()).max()),
-        "dx": float(np.abs(_dx - _xt.grad.numpy()).max()),
-        "dw": float(np.abs(_dw - _wt.grad.numpy()).max()),
-        "db": float(np.abs(_db - _bt.grad.numpy()).max()),
+        "dx": float(np.abs(_dx - _gx.numpy()).max()),
+        "dw": float(np.abs(_dw - _gw.numpy()).max()),
+        "db": float(np.abs(_db - _gb.numpy()).max()),
         "flipped": float(np.abs(_flip - _yt.detach().numpy()).max()),
         "y_sd": float(_y.std()),
     }
@@ -718,7 +726,8 @@ def _(Image, Parallel, WORKERS, backbone, copy, delayed, df, feats, np, preproce
 
         Tiles are decoded in worker processes; the network runs on batches of 128, on a
         channels-last copy of `model` (the caller's model is left as it was)."""
-        model = copy.deepcopy(model).to(device="cpu", memory_format=torch.channels_last)
+        model = copy.deepcopy(model)
+        torch.nn.utils.convert_conv2d_weight_memory_format(model, torch.channels_last)
         out = []
         with torch.inference_mode():
             for i in range(0, len(paths), 2048):  # a multiple of 128: the same batches
@@ -1110,7 +1119,8 @@ def _(Image, Parallel, RAW, SCRATCH_BATCH, SCRATCH_LR, SCRATCH_PX, SEED, WORKERS
             return ((x - m) / sd).contiguous(memory_format=torch.channels_last)
 
         torch.manual_seed(seed)
-        net = small_cnn().to(memory_format=torch.channels_last)
+        net = small_cnn()
+        torch.nn.utils.convert_conv2d_weight_memory_format(net, torch.channels_last)
         pos_weight = (ytr == 0).sum() / (ytr == 1).sum()
         steps = epochs * (len(ytr) // SCRATCH_BATCH)
         opt = torch.optim.AdamW(net.parameters(), lr=SCRATCH_LR, weight_decay=1e-4)
@@ -1447,6 +1457,8 @@ def _(SEED, df, embed, feats, np, part, probe, r18_feat, roc_auc_score, t, y):
                       "auc": float(roc_auc_score(y[_rows], _ps[f]))}
                   for f in (1, 2, 4)}  # fmt: skip
     _lost = np.flatnonzero((_ps[1][: len(_pos)] >= t) & (_ps[4][: len(_pos)] < t))
+    if not len(_lost):
+        raise ValueError("no cracked tile was missed at 64 px after detection at 256 px")
     _k = int(_lost[np.argmax(_ps[1][_lost] - _ps[4][_lost])])
     resolution["example"] = {"path": _paths[_k], "p": [float(_ps[f][_k]) for f in (1, 2, 4)],
                              "lost": len(_lost)}  # fmt: skip

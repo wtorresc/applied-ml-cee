@@ -28,8 +28,10 @@ import copy
 import hashlib
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -44,6 +46,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 from torch import nn
+from torchvision.models.resnet import ResNet
 from torchvision.transforms.v2 import functional as tvf
 
 import aml_style
@@ -110,17 +113,23 @@ SMALL_START: tuple[int, ...] = (16, 33, 66)
 # Data (the loaders are in sdnet.py)
 
 
-def outline_tiles(ax: Axes, tiles: pd.DataFrame, px: int, **style: object) -> None:
+def outline_tiles(
+    ax: Axes, tiles: pd.DataFrame, px: int, *, edgecolor: str, linewidth: float
+) -> None:
     """Draw a square around each tile in ``tiles`` on a mosaic of ``px``-pixel tiles.
 
     Args:
         ax: The axes holding the mosaic.
         tiles: Tiles with ``row`` and ``col`` columns.
         px: Pixels per tile in the mosaic.
-        **style: Passed to ``Rectangle`` (edge colour, line width).
+        edgecolor: Colour of the outline.
+        linewidth: Width of the outline in points.
     """
-    for r in tiles.itertuples():
-        ax.add_patch(Rectangle((r.col * px - 0.5, r.row * px - 0.5), px, px, fill=False, **style))
+    for row, col in tiles[["row", "col"]].itertuples(index=False, name=None):
+        corner = (col * px - 0.5, row * px - 0.5)
+        ax.add_patch(
+            Rectangle(corner, px, px, fill=False, edgecolor=edgecolor, linewidth=linewidth)
+        )
 
 
 def probe_search(
@@ -310,7 +319,7 @@ def ridge_figure(out_dir: Path) -> dict[str, object]:
         ax.set_zlim(0, cap)
         ax.set_xticks([])
         ax.set_yticks([])
-        ax.set_zticks([0, 20, 40])
+        ax.zaxis.set_ticks([0, 20, 40])
         share = float((resp > HAND_CUT).mean())
         out[name] = {"share_above_10": round(share, 3)}
         ax.set_title(f"{name.capitalize()}: {100 * share:.0f}% of pixels above {HAND_CUT:.0f}",
@@ -380,13 +389,13 @@ def verify_conv() -> dict[str, float]:
     dx, dw, db = conv2d_back(g, w, win)
     xt, wt, bt = (torch.tensor(a, requires_grad=True) for a in (x, w, b))
     yt = torch.nn.functional.conv2d(xt, wt, bt)
-    yt.backward(torch.tensor(g))
+    gx, gw, gb = torch.autograd.grad(yt, (xt, wt, bt), torch.tensor(g))
     flipped, _ = conv2d(x, np.ascontiguousarray(w[:, :, ::-1, ::-1]), b)
     return {
         "y": float(np.abs(y - yt.detach().numpy()).max()),
-        "dx": float(np.abs(dx - xt.grad.numpy()).max()),
-        "dw": float(np.abs(dw - wt.grad.numpy()).max()),
-        "db": float(np.abs(db - bt.grad.numpy()).max()),
+        "dx": float(np.abs(dx - gx.numpy()).max()),
+        "dw": float(np.abs(dw - gw.numpy()).max()),
+        "db": float(np.abs(db - gb.numpy()).max()),
         "flipped": float(np.abs(flipped - yt.detach().numpy()).max()),
         "y_sd": float(y.std()),
     }
@@ -425,7 +434,7 @@ def tiles_tensor(paths: list[str]) -> torch.Tensor:
     return torch.stack([preprocess(read_tile(p)) for p in paths])
 
 
-def theoretical_rf(model: nn.Module) -> dict[str, int]:
+def theoretical_rf(model: ResNet) -> dict[str, int]:
     """Receptive field, in input pixels, of one unit after each stage, along the main path.
 
     Each k x k layer with stride s widens the field by (k - 1) x the input pixels between
@@ -446,7 +455,10 @@ def theoretical_rf(model: nn.Module) -> dict[str, int]:
         jump *= s
 
     step(model.conv1.kernel_size[0], model.conv1.stride[0])
-    step(model.maxpool.kernel_size, model.maxpool.stride)
+    pool = model.maxpool
+    if not isinstance(pool.kernel_size, int) or not isinstance(pool.stride, int):
+        raise ValueError("expected scalar pooling kernel and stride for ResNet-18")
+    step(pool.kernel_size, pool.stride)
     for name in ("layer1", "layer2", "layer3", "layer4"):
         for block in getattr(model, name):
             for conv in (block.conv1, block.conv2):
@@ -455,7 +467,7 @@ def theoretical_rf(model: nn.Module) -> dict[str, int]:
     return out
 
 
-def effective_rf(model: nn.Module, x: torch.Tensor) -> dict[str, np.ndarray]:
+def effective_rf(model: ResNet, x: torch.Tensor) -> dict[str, np.ndarray]:
     """Effective receptive field (Luo et al., 2016) of each stage's centre unit.
 
     The gradient of the centre unit's summed channels with respect to the input pixels,
@@ -474,14 +486,16 @@ def effective_rf(model: nn.Module, x: torch.Tensor) -> dict[str, np.ndarray]:
         hook = getattr(model, name).register_forward_hook(
             lambda _m, _i, o, acts=acts: acts.update(a=o)
         )
-        xx = x.clone().requires_grad_(True)
-        model(xx)
-        hook.remove()
+        with hook:
+            xx = x.clone().requires_grad_(True)
+            model(xx)
         a = acts["a"]  # (n, C, h, w)
         c = a.shape[-1] // 2
         # the gradient for the input only: no .grad is left on the backbone's weights
         (grad,) = torch.autograd.grad(a[:, :, c, c].sum(), xx)
         g = grad.abs().sum(1).mean(0).numpy()  # (224, 224)
+        if not np.isfinite(g).all() or g.sum() == 0:
+            raise ValueError("receptive field requires finite, nonzero gradient mass")
         out[name] = g / g.sum()
     return out
 
@@ -504,7 +518,7 @@ def mass_width(g: np.ndarray, mass: float = 0.9) -> int:
     return int(round(2 * d[order][k] + 1))
 
 
-def rf_figure(model: nn.Module, df: pd.DataFrame, out_dir: Path) -> dict[str, object]:
+def rf_figure(model: ResNet, df: pd.DataFrame, out_dir: Path) -> dict[str, dict[str, int]]:
     """Each stage's receptive field over the deck tile, in theory and in effect.
 
     Dashed: the theoretical square. Solid: the square holding 90% of the gradient, averaged
@@ -545,7 +559,7 @@ def rf_figure(model: nn.Module, df: pd.DataFrame, out_dir: Path) -> dict[str, ob
     return out
 
 
-def conv1_figure(model: nn.Module, out_dir: Path) -> dict[str, object]:
+def conv1_figure(model: ResNet, out_dir: Path) -> dict[str, object]:
     """ImageNet's 64 first-layer filters (7 x 7 x 3), and the two that follow the deck crack.
 
     Args:
@@ -591,7 +605,7 @@ def conv1_figure(model: nn.Module, out_dir: Path) -> dict[str, object]:
     return {"best": [int(k) for k in best], "r": [round(float(corr[k]), 2) for k in best]}
 
 
-def stages_figure(model: nn.Module, out_dir: Path) -> dict[str, object]:
+def stages_figure(model: ResNet, out_dir: Path) -> dict[str, object]:
     """The deck tile through ResNet-18: at each stage, the channel that best follows the crack.
 
     Each stage halves the map and (from layer2) doubles the channels; the pooled 512 numbers
@@ -606,16 +620,20 @@ def stages_figure(model: nn.Module, out_dir: Path) -> dict[str, object]:
     """
     names = ("relu", "layer1", "layer2", "layer3", "layer4")
     acts: dict[str, torch.Tensor] = {}
-    hooks = [getattr(model, n).register_forward_hook(lambda _m, _i, o, n=n: acts.update({n: o}))
-             for n in names]  # fmt: skip
-    with torch.no_grad():
+    with ExitStack() as hooks, torch.no_grad():
+        for name in names:
+            hooks.enter_context(
+                getattr(model, name).register_forward_hook(
+                    lambda _m, _i, o, n=name: acts.update({n: o})
+                )
+            )
         model(preprocess(read_tile(FILTER_TILE))[None])
-    for h in hooks:
-        h.remove()
     g = read_tile(FILTER_TILE, gray=True)
     dark = np.clip(correlate(g, DARK_LINE, mode="nearest"), 0, None)
     params = {n: sum(p.numel() for p in getattr(model, n).parameters()) for n in names[1:]}
-    params["relu"] = model.conv1.weight.numel() + 2 * model.bn1.num_features
+    params["relu"] = sum(
+        p.numel() for layer in (model.conv1, model.bn1) for p in layer.parameters()
+    )
     fig, axes = plt.subplots(1, 6, figsize=aml_style.FULL, gridspec_kw={"wspace": 0.1})
     axes[0].imshow(read_tile(FILTER_TILE))
     axes[0].set_title("3 x 224²", fontsize=12)
@@ -721,11 +739,13 @@ def gradient_flow(
     h = stem(x)
     inputs = []
     for b in body:
-        h.retain_grad()
         inputs.append(h)
         h = b(h)
-    torch.nn.functional.cross_entropy(head(h.mean((2, 3))), y).backward()
-    g = np.array([v.grad.norm().item() for v in inputs])
+    loss = torch.nn.functional.cross_entropy(head(h.mean((2, 3))), y)
+    grads = torch.autograd.grad(loss, inputs)
+    g = np.array([grad.norm().item() for grad in grads])
+    if not np.isfinite(g).all() or g[-1] == 0:
+        raise ValueError("expected finite gradients and a nonzero final norm")
     return g / g[-1]
 
 
@@ -876,7 +896,8 @@ def embed(model: nn.Module, paths: list[str], factor: int = 1) -> np.ndarray:
     Returns:
         float32 features, shape (len(paths), 512).
     """
-    model = copy.deepcopy(model).to(device="cpu", memory_format=torch.channels_last)
+    model = copy.deepcopy(model)
+    torch.nn.utils.convert_conv2d_weight_memory_format(model, torch.channels_last)
     out = []
     with ProcessPoolExecutor(WORKERS) as pool, torch.inference_mode():
         for i in range(0, len(paths), 2048):  # a multiple of 128: the same batches as one by one
@@ -892,11 +913,25 @@ def embed(model: nn.Module, paths: list[str], factor: int = 1) -> np.ndarray:
 # Results and break-it tests
 
 
+class ProbeMetrics(TypedDict):
+    """Validation choices, photo counts and test results for the two probes."""
+
+    counts: dict[str, dict[str, int]]
+    C: float
+    val_ap: float
+    threshold: float
+    probe: dict[str, dict[str, float]]
+    hand: dict[str, float | dict[str, float]]
+    all_uncracked_acc: float
+    at_half: dict[str, float]
+    bootstrap: dict[str, object]
+
+
 @dataclass(frozen=True)
 class ProbeRun:
     """The probe's numbers for the slides, its probabilities for every tile, and the probe."""
 
-    numbers: dict[str, object]
+    numbers: ProbeMetrics
     p: np.ndarray
     probe: Probe
 
@@ -922,7 +957,7 @@ def results(df: pd.DataFrame, feats: np.ndarray, part: np.ndarray) -> ProbeRun:
     ph = hprobe.score(hand)
     th = threshold_for(ph[val], y[val])
     half = p[test] >= 0.5  # the default threshold, against the inspector's
-    out: dict[str, object] = {
+    out: ProbeMetrics = {
         "counts": {
             r: {"tiles": int((part == r).sum()), "photos": int(df["photo"][part == r].nunique())}
             for r in ("train", "val", "test")
@@ -943,7 +978,9 @@ def results(df: pd.DataFrame, feats: np.ndarray, part: np.ndarray) -> ProbeRun:
     return ProbeRun(out, p, probe)
 
 
-def photo_bootstrap(df: pd.DataFrame, part: np.ndarray, p: np.ndarray, t: float) -> dict:
+def photo_bootstrap(
+    df: pd.DataFrame, part: np.ndarray, p: np.ndarray, t: float
+) -> dict[str, object]:
     """Photo-level 95% intervals of the probe's test recall, review share, and AP.
 
     The 46 test photos are the unit of collection, so whole photos are resampled, within each
@@ -1274,13 +1311,17 @@ def resolution(
     gap = cache_gap(check, feats[rows[:256]])
     out: dict[str, object] = {"cracked": len(pos), "uncracked": len(neg), "cache_gap": gap}
     ps = {}
+    scales: dict[str, dict[str, float]] = {}
     for f in (1, 2, 4):
         ps[f] = p = probe.score(feats[rows] if f == 1 else embed(model, paths, f))
-        out[f"x{f}"] = {"px": 256 // f, "recall": float((p[: len(pos)] >= t).mean()),
+        scales[f"x{f}"] = {"px": 256 // f, "recall": float((p[: len(pos)] >= t).mean()),
                         "false_alarm": float((p[len(pos) :] >= t).mean()),
                         "auc": float(roc_auc_score(y[rows], p))}  # fmt: skip
+    out.update(scales)
     # the example: the cracked tile caught at 256 px whose probability falls most at 64 px
     lost = np.flatnonzero((ps[1][: len(pos)] >= t) & (ps[4][: len(pos)] < t))
+    if not len(lost):
+        raise ValueError("no cracked tile was missed at 64 px after detection at 256 px")
     k = int(lost[np.argmax(ps[1][lost] - ps[4][lost])])
     example = paths[k]
     out["example"] = {"path": example, "p": [float(ps[f][k]) for f in (1, 2, 4)],
@@ -1290,7 +1331,8 @@ def resolution(
     img = read_tile(example)
     for j, f in enumerate((1, 2, 4)):
         ax = fig.add_subplot(grid[j])
-        small = Image.fromarray(img).resize((256 // f,) * 2, Image.Resampling.BOX)
+        side = 256 // f
+        small = Image.fromarray(img).resize((side, side), Image.Resampling.BOX)
         ax.imshow(np.array(small), interpolation="nearest")
         ax.set_title(f"{256 // f} px", fontsize=13)
         ax.set_xlabel(f"p = {ps[f][k]:.2f}", fontsize=12)
@@ -1298,8 +1340,8 @@ def resolution(
         ax.set_yticks([])
     ax = fig.add_subplot(grid[4])
     px = [256, 128, 64]
-    rec = [out[f"x{f}"]["recall"] for f in (1, 2, 4)]
-    fa = [out[f"x{f}"]["false_alarm"] for f in (1, 2, 4)]
+    rec = [scales[f"x{f}"]["recall"] for f in (1, 2, 4)]
+    fa = [scales[f"x{f}"]["false_alarm"] for f in (1, 2, 4)]
     ax.plot(px, rec, marker="o", color=aml_style.PALETTE[0], label="cracked tiles flagged")
     ax.plot(px, fa, marker="s", ls="--", color=aml_style.PALETTE[1], label="clean tiles flagged")
     for x, a, b in zip(px, rec, fa, strict=True):
@@ -1349,7 +1391,17 @@ def occlusion_map(model: nn.Module, probe: Probe, path: str, size: int = OCCLUSI
     return float(probe.score(f)[0]), (logit[0] - logit[1:]).reshape(n, n)
 
 
-def pick_tiles(df: pd.DataFrame, part: np.ndarray, p: np.ndarray) -> pd.DataFrame:
+@dataclass(frozen=True)
+class ExampleTile:
+    """A tile's quiz letter, image path, observed label and predicted probability."""
+
+    letter: str
+    path: str
+    cracked: int
+    p: float
+
+
+def pick_tiles(df: pd.DataFrame, part: np.ndarray, p: np.ndarray) -> list[ExampleTile]:
     """Eight test tiles for the attempt: two of each kind, from different surfaces.
 
     Taken at fixed ranks of the probe's probability among the test tiles of one surface and one
@@ -1375,17 +1427,19 @@ def pick_tiles(df: pd.DataFrame, part: np.ndarray, p: np.ndarray) -> pd.DataFram
     rows = []
     for surface, label, q in want:
         m = np.flatnonzero(test & (y == label) & (df["surface"] == surface).to_numpy())
+        if not len(m):
+            raise ValueError(f"no test tile for {surface} with label {label}")
         order = m[np.argsort(p[m], kind="stable")]
         rows.append(int(order[int(round(q * (len(order) - 1)))]))
     rng = np.random.default_rng((SEED, 15, 5))
-    rows = list(rng.permutation(rows))
-    out = df.iloc[rows].copy()
-    out["p"] = p[rows]
-    out["letter"] = list("ABCDEFGH")
-    return out
+    paths = df["path"].to_numpy()
+    return [
+        ExampleTile(letter, paths[i], int(y[i]), float(p[i]))
+        for letter, i in zip("ABCDEFGH", rng.permutation(rows), strict=True)
+    ]
 
 
-def attempt_figures(tiles: pd.DataFrame, out_dir: Path) -> None:
+def attempt_figures(tiles: list[ExampleTile], out_dir: Path) -> None:
     """The attempt (eight tiles, A-H) and its reveal (label and probability under each).
 
     Args:
@@ -1394,7 +1448,7 @@ def attempt_figures(tiles: pd.DataFrame, out_dir: Path) -> None:
     """
     for name, reveal in (("attempt", False), ("attempt_reveal", True)):
         fig, axes = plt.subplots(2, 4, figsize=aml_style.FULL, gridspec_kw={"hspace": 0.35})
-        for ax, r in zip(axes.ravel(), tiles.itertuples(), strict=True):
+        for ax, r in zip(axes.ravel(), tiles, strict=True):
             ax.imshow(read_tile(r.path))
             ax.set_xticks([])
             ax.set_yticks([])
@@ -1412,7 +1466,7 @@ def attempt_figures(tiles: pd.DataFrame, out_dir: Path) -> None:
         aml_style.save(fig, out_dir, name)
 
 
-def occlusion_figure(model: nn.Module, probe: Probe, tiles: pd.DataFrame,
+def occlusion_figure(model: nn.Module, probe: Probe, tiles: list[ExampleTile],
                      out_dir: Path) -> dict[str, object]:  # fmt: skip
     """Where the network looks, on the four attempt tiles it flags (p >= 0.5).
 
@@ -1428,13 +1482,13 @@ def occlusion_figure(model: nn.Module, probe: Probe, tiles: pd.DataFrame,
     Returns:
         Per flagged tile, its probability, label, and largest drop in log-odds.
     """
-    show = tiles[tiles["p"] >= 0.5].sort_values("letter")
+    show = [tile for tile in tiles if tile.p >= 0.5]
     if len(show) != 4:  # the slide shows four: a catch and a false alarm on two surfaces each
         raise ValueError(f"{len(show)} attempt tiles at p >= 0.5, not 4")
     fig, axes = plt.subplots(1, 4, figsize=aml_style.FULL, gridspec_kw={"wspace": 0.08})
     out = {}
     orange = np.array([0xD5, 0x5E, 0x00]) / 255
-    for ax, r in zip(axes, show.itertuples(), strict=True):
+    for ax, r in zip(axes, show, strict=True):
         p0, drop = occlusion_map(model, probe, r.path)
         out[r.letter] = {"p": p0, "cracked": int(r.cracked), "max_drop": float(drop.max())}
         # each square's drop, spread over the pixels it covered (averaged where squares overlap)
@@ -1632,12 +1686,13 @@ def space_figure(
     assert np.array_equal(rows[at_show], show)
     pix_probe = probe_search(pix, yr, tr, va, "pixel probe")
     feat_probe = probe_search(feats[rows], yr, tr, va, "feature probe, same rows")
+    pc1_stats: dict[str, dict[str, float]] = {}
     out: dict[str, object] = {
         "pixels_auc": float(roc_auc_score(yr[te], pix_probe.score(pix[te]))),
         "features_auc": float(roc_auc_score(yr[te], feat_probe.score(feats[test]))),
         "pixels_C": pix_probe.C,
         "features_C": feat_probe.C,
-        "pc1": {},
+        "pc1": pc1_stats,
     }
     brightness = pix[at_show].mean(axis=1)
     surface = df["surface"].to_numpy()[show]
@@ -1646,14 +1701,14 @@ def space_figure(
         ("Pixels", pix[:n_tr], pix[at_show], pix_probe),
         ("ResNet-18 features", feats[train], feats[show], feat_probe),
     ), strict=True):  # fmt: skip
-        z = StandardScaler().fit(rep_train).transform(rep_show)
+        z = np.asarray(StandardScaler().fit(rep_train).transform(rep_show))
         u, sv, _ = np.linalg.svd(z - z.mean(0), full_matrices=False)
         pc1 = u[:, 0] * sv[0]
         logit = probe.logit(rep_show)
         auc = float(roc_auc_score(y[show], pc1))  # a component's sign is arbitrary
         between = sum((surface == s).sum() * (pc1[surface == s].mean() - pc1.mean()) ** 2
                       for s in SURFACES)  # fmt: skip
-        out["pc1"]["pixels" if name == "Pixels" else "features"] = {
+        pc1_stats["pixels" if name == "Pixels" else "features"] = {
             "label_auc": max(auc, 1 - auc),
             "surface_eta2": float(between / ((pc1 - pc1.mean()) ** 2).sum()),
             "brightness_r": abs(float(np.corrcoef(pc1, brightness)[0, 1])),
@@ -1687,7 +1742,11 @@ def _pixels_rgb(path: str) -> np.ndarray:
     Returns:
         uint8 (h, w, 3).
     """
-    im = Image.open(RAW / path).convert("RGB").resize((SCRATCH_PX,) * 2, Image.Resampling.BILINEAR)
+    im = (
+        Image.open(RAW / path)
+        .convert("RGB")
+        .resize((SCRATCH_PX, SCRATCH_PX), Image.Resampling.BILINEAR)
+    )
     return np.asarray(im)
 
 
@@ -1817,7 +1876,8 @@ def scratch_cnn(df: pd.DataFrame, part: np.ndarray, imgs: dict[str, np.ndarray],
         return x.contiguous(memory_format=torch.channels_last)
 
     torch.manual_seed(seed)
-    net = small_cnn().to(memory_format=torch.channels_last)
+    net = small_cnn()
+    torch.nn.utils.convert_conv2d_weight_memory_format(net, torch.channels_last)
     pos_weight = (ytr == 0).sum() / (ytr == 1).sum()
     steps = epochs * (len(ytr) // SCRATCH_BATCH)
     opt = torch.optim.AdamW(net.parameters(), lr=SCRATCH_LR, weight_decay=SCRATCH_DECAY)
@@ -2117,7 +2177,8 @@ def main() -> None:
     numbers["photos"] = photos_figure(df, out_dir)
     numbers["filter"] = filter_build(out_dir)
     numbers["ridges"] = ridge_figure(out_dir)
-    numbers["rf"] = rf_figure(model, df, out_dir)
+    rf = rf_figure(model, df, out_dir)
+    numbers["rf"] = rf
     numbers["conv1"] = conv1_figure(model, out_dir)
     numbers["stages"] = stages_figure(model, out_dir)
     numbers["residual"] = residual_figure(df, out_dir)
@@ -2138,8 +2199,7 @@ def main() -> None:
     numbers["resolution"] = resolution(model, df, part, probe, t=t, feats=feats, out_dir=out_dir)
     tiles = pick_tiles(df, part, p)
     attempt_figures(tiles, out_dir)
-    numbers["attempt"] = {r.letter: {"path": r.path, "cracked": int(r.cracked), "p": float(r.p)}
-                          for r in tiles.itertuples()}  # fmt: skip
+    numbers["attempt"] = {r.letter: {"path": r.path, "cracked": r.cracked, "p": r.p} for r in tiles}
     numbers["occlusion"] = occlusion_figure(model, probe, tiles, out_dir)
     numbers["twins"] = twins_figure(df, p, out_dir)
     numbers["decide"] = decide_figure(df, part, p, t, out_dir)
@@ -2151,7 +2211,7 @@ def main() -> None:
         "embed_minutes": (time.perf_counter() - t1) / 60}  # fmt: skip
     numbers["budgets"] = budgets = probe_budgets(df, feats, feats128, part)
     numbers |= scratch_runs(df, part, budgets, probe.val_ap, out_dir)
-    title_art_figure(numbers["rf"], out_dir)
+    title_art_figure(rf, out_dir)
     aml_style.thumbnails(out_dir, ("filter_2", "receptive", "transfer", "decide"))
     numbers["minutes"] = (time.perf_counter() - t0) / 60
     write_numbers(numbers, out_dir)
