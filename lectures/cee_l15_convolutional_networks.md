@@ -344,25 +344,25 @@ Most students predict a large jump for (1): that is the critique of random tile 
 slides reveal (1), then (2), the decisive test, then (3).
 :::
 
-## Siblings barely help a frozen probe
+## How much do sibling tiles help?
 
 | Same 5,580 held-out test tiles | Training photos | + siblings | + other tiles |
 |:-------------------------------|----------:|----------:|----------:|
 | Probe (ResNet-18 + logistic), AP | 0.655 | 0.676 | 0.657–0.660 |
 | 5 nearest neighbours, AP | 0.464 | 0.510 | 0.473 |
-| Neighbouring tiles' labels, AUC | — | 0.86 | — |
+| Labelled neighbours, AUC | — | 0.802 | — |
 
 ::: notes
-Siblings: the other half of each test photo's tiles (5,628), added to the training tiles. The
-control adds as many tiles of the validation photos instead (three draws): more data alone. The
-probe gains 0.022 AP from siblings and 0.003 to 0.005 from other tiles, so the leak proper is
-about 0.018; 5 nearest neighbours gain 0.046 against a median 0.009, a leak of about 0.037. The neighbours' labels,
-though, predict a tile with AUC 0.86, because cracks run across tiles (look at the photos slide).
-Anything that can see a tile's neighbours, a segmentation network (Lecture 16) or a model
-fine-tuned on tiles cut with overlap, would gain from a random split. Measure the leak for every
-model; never assume its size. Even photo splits leak a little: for 14 of the 46 test photos,
-the most similar training photo (mean features) is the one taken just before or after, possibly
-of the same slab. Holding out whole structures would be stricter; SDNET2018 does not record them.
+Add 5,628 labelled siblings from the test photos to the training tiles. The control adds
+as many tiles from the validation photos in each of three draws. Both score the same held tiles.
+The probe gains 0.022 AP from siblings and 0.003 to 0.005 from other tiles. Its excess over
+the median control gain is about 0.018. For 5 nearest neighbours it is about 0.037.
+A separate score averages labelled siblings in the eight surrounding positions. For the
+62 tiles with none, use the crack rate in the training photos. This gives AUC 0.802.
+The neighbour score requires labels that a new photograph would lack.
+Compare AUC and AP separately. These differences depend on the model, split and control.
+For 14 of 46 test photos, the closest training photo by mean features has an adjacent
+number. They may show the same slab. Testing on unseen structures requires structure IDs.
 :::
 
 ## Decks don't teach pavements

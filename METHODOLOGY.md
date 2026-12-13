@@ -57,7 +57,7 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 |---|---|---|
 | 13 | Is a gain due to optimization or a different test population? | Compare methods at equal passes and distinguish step-selection seeds from reporting seeds. Use the later inspection cycle for generalization. |
 | 14 | Will the surrogate be used inside the training box? | Separate in-range interpolation from extrapolation. Agreement between networks trained on the same runs can coexist with common bias. |
-| 15 | Is the test photograph new? | Hold out all its tiles. The sibling experiment deliberately changes access to test photos. A new structure or camera requires a stronger holdout. |
+| 15 | Is the test photograph new? | Hold out all its tiles. In the sibling experiment, average only labelled neighbours. Use the training crack rate where none are available, keeping the same test denominator. A new structure or camera requires a stronger holdout. |
 | 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate images and the result without the duplicate. Report physical calibration separately from overlap, and group spatially adjacent tiles. |
 | 17 | How much information did the representation receive? | Compare the probes on identical photos. Separate pretraining data, local labels and inference cost. Use chronological reports when evaluating vocabulary transfer. |
 | 18 | Could a new owner reproduce the screen without any labels? | Prompt selection already uses 47 validation photos. Count these and all labels used for regularization and thresholds in a limited-budget study. |

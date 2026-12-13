@@ -1275,8 +1275,11 @@ def _(mo):
 
     **Predict first, in writing.**
 
-    1. **Siblings.** Train also on half the tiles of every test photo, and score the other half.
-       How much does average precision rise?
+    1. **Siblings.** Randomly label about half the test tiles and score the rest.
+       How much does adding these labels to training improve average precision?
+       Separately, predict each held tile from the mean label of its eight surrounding
+       positions using only the labelled siblings. Use the training crack rate if none
+       are labelled. Compare this score by ROC AUC, keeping the same held tiles.
     2. **Another surface.** Train on decks only. What AP on pavements?
     3. **Fly higher.** The same tiles with half, then a quarter of the pixels. What share of the
        cracked tiles is still flagged?
@@ -1313,13 +1316,52 @@ def _(KNeighborsClassifier, LogisticRegression, SEED, StandardScaler, average_pr
     _ctl = [_fit_score(np.concatenate([_train, np.random.default_rng((_d, 15, 99)).choice(
         _val, len(_sib), replace=False)])) for _d in range(3)]  # fmt: skip
     leakage["more_data"] = {k: [r[k] for r in _ctl] for k in ("probe_ap", "knn_ap")}
-    # a held tile's eight neighbours' labels, as a score: cracks run across tiles
-    _lab = {(r.photo, r.row, r.col): r.cracked for r in df[df["dup"] == 0].itertuples()}
-    _nb = []
-    for _r in df.iloc[_held].itertuples():
-        _v = [_lab.get((_r.photo, _r.row + a, _r.col + b)) for a in (-1, 0, 1) for b in (-1, 0, 1)]
-        _nb.append(np.mean([x for k, x in enumerate(_v) if k != 4 and x is not None]))
+
+    def _sibling_scores(df, sibling, held, training_rate):
+        """Score held tiles using labelled neighbours in the sibling subset only.
+
+        Each of the eight surrounding positions contributes at most one vote.
+        A tile with no labelled neighbour receives the training-photo prevalence.
+        """
+        for rows in (sibling, held):
+            if rows.ndim != 1 or not np.issubdtype(rows.dtype, np.integer):
+                raise TypeError("expected a vector of positional row indices")
+            if np.any(rows < 0) or np.any(rows >= len(df)) or len(np.unique(rows)) != len(rows):
+                raise ValueError("expected distinct valid tile positions")
+        if np.intersect1d(sibling, held).size:
+            raise ValueError("sibling and held tiles must be disjoint")
+        if not 0 <= training_rate <= 1:
+            raise ValueError("invalid training prevalence")
+        positions = ["photo", "row", "col"]
+        known = df.iloc[sibling]
+        known = known.loc[known["dup"] == 0]
+        if known.duplicated(positions).any():
+            raise ValueError("multiple primary tiles at the same position")
+        labels = dict(
+            zip(known[positions].itertuples(index=False, name=None), known["cracked"], strict=True)
+        )
+        pred = np.full(len(held), training_rate, dtype=np.float64)
+        missing = 0
+        for i, (photo, row, col) in enumerate(
+            df.iloc[held][positions].itertuples(index=False, name=None)
+        ):
+            neighbours = [
+                labels[key]
+                for dr in (-1, 0, 1)
+                for dc in (-1, 0, 1)
+                if (dr or dc) and (key := (photo, row + dr, col + dc)) in labels
+            ]
+            if neighbours:
+                pred[i] = np.mean(neighbours)
+            else:
+                missing += 1
+        return pred, missing
+
+    _rate = float(y[_train].mean())
+    _nb, _missing = _sibling_scores(df, _sib, _held, _rate)
     leakage["neighbours_auc"] = float(roc_auc_score(y[_held], _nb))
+    leakage["neighbours_fallback_tiles"] = _missing
+    leakage["neighbours_training_rate"] = _rate
     # Photos in sequence: each test photo's nearest training photo, by mean feature (cosine)
     _z = StandardScaler().fit(feats[part == "train"]).transform(feats)
     _mean = pd.DataFrame(_z).groupby(df["photo"].to_numpy()).mean()
@@ -1337,7 +1379,8 @@ def _(KNeighborsClassifier, LogisticRegression, SEED, StandardScaler, average_pr
         round(leakage["photo"]["knn_ap"], 3) == 0.464
         and round(leakage["siblings"]["knn_ap"], 3) == 0.510
     )
-    assert round(leakage["neighbours_auc"], 2) == 0.86 and leakage["next_number"] == 14
+    assert round(leakage["neighbours_auc"], 3) == 0.802 and leakage["next_number"] == 14
+    assert leakage["neighbours_fallback_tiles"] == 62
     assert [round(v, 3) for v in leakage["more_data"]["probe_ap"]] == [0.659, 0.657, 0.660]
     assert [round(v, 3) for v in leakage["more_data"]["knn_ap"]] == [0.473, 0.473, 0.473]
     assert len(_held) == 5_580 and len(_sib) == 5_628
@@ -1629,9 +1672,9 @@ def _(mo):
     ## Gotchas worth flagging in a code review
 
     - **Splitting tiles instead of photos.** Tiles of one photo share its light, camera, and
-      surface. Here the leak was small for a frozen probe (§5), but a crack's neighbouring tiles
-      predict it well: anything that can see them will look better than it is. Split by the unit
-      of collection, and say which.
+      surface. In §5 the frozen probe gained about 0.018 AP beyond the median control.
+      Neighbour labels alone achieved an AUC of 0.802. Neither result tells us the gain for a
+      different model. Split by the unit of collection and say which.
     - **Flipping the filter.** PyTorch's `conv2d` is a cross-correlation. A textbook
       convolution flips the filter; the two agree only for symmetric filters (§4).
     - **ImageNet normalization.** The pretrained weights expect ImageNet's mean and standard

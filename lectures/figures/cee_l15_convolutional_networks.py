@@ -1055,6 +1055,49 @@ def probe128(df: pd.DataFrame, feats128: np.ndarray, part: np.ndarray) -> dict[s
             "test": scores(p[test], y[test], t)}  # fmt: skip
 
 
+def sibling_scores(
+    df: pd.DataFrame, sibling: np.ndarray, held: np.ndarray, training_rate: float
+) -> tuple[np.ndarray, int]:
+    """Score held tiles using labelled neighbours in the sibling subset only.
+
+    Each of the eight surrounding positions contributes at most one vote.
+    A tile with no labelled neighbour receives the training-photo prevalence.
+    """
+    for rows in (sibling, held):
+        if rows.ndim != 1 or not np.issubdtype(rows.dtype, np.integer):
+            raise TypeError("expected a vector of positional row indices")
+        if np.any(rows < 0) or np.any(rows >= len(df)) or len(np.unique(rows)) != len(rows):
+            raise ValueError("expected distinct valid tile positions")
+    if np.intersect1d(sibling, held).size:
+        raise ValueError("sibling and held tiles must be disjoint")
+    if not 0 <= training_rate <= 1:
+        raise ValueError("invalid training prevalence")
+    positions = ["photo", "row", "col"]
+    known = df.iloc[sibling]
+    known = known.loc[known["dup"] == 0]
+    if known.duplicated(positions).any():
+        raise ValueError("multiple primary tiles at the same position")
+    labels = dict(
+        zip(known[positions].itertuples(index=False, name=None), known["cracked"], strict=True)
+    )
+    pred = np.full(len(held), training_rate, dtype=np.float64)
+    missing = 0
+    for i, (photo, row, col) in enumerate(
+        df.iloc[held][positions].itertuples(index=False, name=None)
+    ):
+        neighbours = [
+            labels[key]
+            for dr in (-1, 0, 1)
+            for dc in (-1, 0, 1)
+            if (dr or dc) and (key := (photo, row + dr, col + dc)) in labels
+        ]
+        if neighbours:
+            pred[i] = np.mean(neighbours)
+        else:
+            missing += 1
+    return pred, missing
+
+
 def leakage(df: pd.DataFrame, feats: np.ndarray, part: np.ndarray, c: float) -> dict[str, object]:
     """Does seeing other tiles of the test photos help?
 
@@ -1090,29 +1133,33 @@ def leakage(df: pd.DataFrame, feats: np.ndarray, part: np.ndarray, c: float) -> 
                 "probe_auc": float(roc_auc_score(y[held], p)),
                 "knn_ap": float(average_precision_score(y[held], pk))}  # fmt: skip
 
-    out: dict[str, object] = {"held": len(held), "sibling_tiles": len(sibling)}
-    for name, rows in (("photo", train), ("siblings", np.concatenate([train, sibling]))):
-        out[name] = fit_score(rows)
+    photo = fit_score(train)
+    siblings = fit_score(np.concatenate([train, sibling]))
     control = [
         fit_score(np.concatenate([train, np.random.default_rng((d, 15, 99)).choice(
             val, len(sibling), replace=False)]))
         for d in range(CONTROL_DRAWS)
     ]  # fmt: skip
-    out["more_data"] = {k: [r[k] for r in control] for k in ("probe_ap", "knn_ap")}
-    # the labels of a held tile's eight neighbours, as a score: cracks run across tiles
-    lab = {(r.photo, r.row, r.col): r.cracked for r in df[df["dup"] == 0].itertuples()}
-    nb = []
-    for r in df.iloc[held].itertuples():
-        v = [lab.get((r.photo, r.row + a, r.col + b)) for a in (-1, 0, 1) for b in (-1, 0, 1)]
-        v = [x for k, x in enumerate(v) if k != 4 and x is not None]
-        nb.append(np.mean(v))
-    out["neighbours_auc"] = float(roc_auc_score(y[held], nb))
-    out["gain_probe"] = out["siblings"]["probe_ap"] - out["photo"]["probe_ap"]
-    out["gain_knn"] = out["siblings"]["knn_ap"] - out["photo"]["knn_ap"]
-    for k in ("probe", "knn"):  # the control's gains, and the siblings' gain beyond the median
-        gains = [v - out["photo"][f"{k}_ap"] for v in out["more_data"][f"{k}_ap"]]
-        out["more_data"][f"gain_{k}"] = gains
-        out[f"leak_{k}"] = out[f"gain_{k}"] - float(np.median(gains))
+    more = {k: [r[k] for r in control] for k in ("probe_ap", "knn_ap")}
+    rate = float(y[train].mean())
+    pred, missing = sibling_scores(df, sibling, held, rate)
+    out: dict[str, object] = {
+        "held": len(held),
+        "sibling_tiles": len(sibling),
+        "photo": photo,
+        "siblings": siblings,
+        "more_data": more,
+        "neighbours_auc": float(roc_auc_score(y[held], pred)),
+        "neighbours_fallback_tiles": missing,
+        "neighbours_training_rate": rate,
+    }
+    for k in ("probe", "knn"):
+        baseline = photo[f"{k}_ap"]
+        gain = siblings[f"{k}_ap"] - baseline
+        gains = [v - baseline for v in more[f"{k}_ap"]]
+        more[f"gain_{k}"] = gains
+        out[f"gain_{k}"] = gain
+        out[f"leak_{k}"] = gain - float(np.median(gains))
     out["next_photo"] = nearest_photos(df, feats, part)
     return out
 

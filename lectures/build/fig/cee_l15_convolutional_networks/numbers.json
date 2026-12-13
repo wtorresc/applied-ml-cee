@@ -376,7 +376,9 @@
         0.009017883494884138
       ]
     },
-    "neighbours_auc": 0.8614720805475543,
+    "neighbours_auc": 0.8019490763986152,
+    "neighbours_fallback_tiles": 62,
+    "neighbours_training_rate": 0.15255251660781616,
     "gain_probe": 0.021613881555130332,
     "gain_knn": 0.04624800517553207,
     "leak_probe": 0.017663998182861906,
