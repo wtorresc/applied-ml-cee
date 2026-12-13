@@ -128,7 +128,7 @@ def mean_leak_2018() -> float:
     return float(d.sum(axis=1).mean())
 
 
-def _required[T](component: T | None, name: str) -> T:
+def require_component[T](component: T | None, name: str) -> T:
     """Fail at the lookup if the network lacks a required component."""
     if component is None:
         raise ValueError(f"missing L-Town component {name!r}")
@@ -148,7 +148,10 @@ def zones(wn: wntr.network.WaterNetworkModel) -> tuple[list[str], list[str], lis
     junctions = set(wn.junction_name_list)
     area_a, area_c, area_b = (sorted(set(p) & junctions) for p in parts[:3])
     assert (len(area_a), len(area_b), len(area_c)) == (657, 31, 92)
-    assert _required(wn.get_link("PRV-3"), "PRV-3").end_node_name in area_b and "T1" in parts[1]
+    assert (
+        require_component(wn.get_link("PRV-3"), "PRV-3").end_node_name in area_b
+        and "T1" in parts[1]
+    )
     return area_a, area_b, area_c
 
 
@@ -158,7 +161,7 @@ def peak_day(wn: wntr.network.WaterNetworkModel) -> int:
     total = np.zeros(7 * steps)
     for _, j in wn.junctions():
         for d in j.demand_timeseries_list:
-            pattern = _required(wn.get_pattern(d.pattern_name), d.pattern_name)
+            pattern = require_component(wn.get_pattern(d.pattern_name), d.pattern_name)
             mult = np.asarray(pattern.multipliers, dtype=np.float64)
             total += d.base_value * np.resize(mult, total.size)  # a 1-step pattern is constant
     return int(total.reshape(7, steps).sum(axis=1).argmax())
@@ -169,7 +172,9 @@ def _customers(wn: wntr.network.WaterNetworkModel, names: list[str]) -> list[str
     return [
         n
         for n in names
-        if any(d.base_value > 0 for d in _required(wn.get_node(n), n).demand_timeseries_list)
+        if any(
+            d.base_value > 0 for d in require_component(wn.get_node(n), n).demand_timeseries_list
+        )
     ]
 
 
@@ -234,9 +239,9 @@ class LTown:
                 stops before the end of the day.
         """
         for name, s in zip(VALVES, (s1, s2), strict=True):
-            _required(self.wn.get_link(name), name).initial_setting = float(s)
+            require_component(self.wn.get_link(name), name).initial_setting = float(s)
         for name, c in zip(self.area_a, self.coef, strict=True):
-            node = _required(self.wn.get_node(name), name)
+            node = require_component(self.wn.get_node(name), name)
             node.emitter_coefficient = float(c) if c > 0 else None
         sim = wntr.sim.EpanetSimulator(self.wn)
         # One temporary directory per run, removed when it ends (also in pool workers, which exit
@@ -324,7 +329,7 @@ class LTown:
 
     def outlet_xy(self, valve: str) -> tuple[float, float]:
         """Map coordinates of a valve's outlet (the junction it feeds)."""
-        return _required(self.wn.get_link(valve), valve).end_node.coordinates
+        return require_component(self.wn.get_link(valve), valve).end_node.coordinates
 
     @property
     def runs(self) -> int:

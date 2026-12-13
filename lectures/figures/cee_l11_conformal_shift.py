@@ -18,7 +18,6 @@ it, in later decades, and on the weeks that matter?
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +32,7 @@ import aml_style
 import title_art
 from common import (
     DATA_DIR,
+    conformal_rank,
     parse_out_dir,
     pct,
     require,
@@ -164,8 +164,7 @@ def conformal_quantile(
         two limits adaptive conformal needs.
     """
     n = len(scores)
-    # Binary roundoff can put an integer rank just above the boundary.
-    k = math.ceil((n + 1) * (1 - Decimal(str(alpha))))
+    k = conformal_rank(n, alpha)
     if k > n:
         return float("inf")
     if k < 1:

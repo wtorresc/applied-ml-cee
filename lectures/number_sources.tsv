@@ -86,11 +86,11 @@ lecture	lines	mentions	kind	basis
 13	123	4,096	Example	Proposed batch size for the variance question.
 13	174	256,000	Derived	Multiply 1,000 updates by 256 examples.
 13	301	99	Setting	Training ADT quantile for the scale demonstration.
-14	14,471	0.77 5.67 | 3.58	Prior	Lecture 12 extrapolation standard deviations and current pressure above the minimum.
-14	28,224,242,272	8,964 | 8,964 | 19,950 | 4,483	Derived	Twice 4,482 weights, 20,000 minus 50 steps, and 4,482 coordinates plus loss.
+14	14,475	0.77 5.67 | 3.58	Prior	Lecture 12 extrapolation standard deviations and current pressure above the minimum.
+14	28,227,245,275	8,964 | 8,964 | 19,950 | 4,483	Derived	Twice 4,482 weights, 20,000 minus 50 steps, and 4,482 coordinates plus loss.
 14	84,85,139,142,158,169	3.99 | 28.49 | -0.4 | -0.4 | 6.44 1.84 | 0.184	Example	Hand-built ramps. Evaluate 14.89 + 0.8 × 17 and differentiate the active branches.
-14	363	0.71	Derived	Bound 1 / √2 for a two-input linear layer, rounded.
-14	502,523,530	70 | 150 | 150	Example	Hypothetical out-of-range settings and storm depth for discussion.
+14	366	0.71	Derived	Bound 1 / √2 for a two-input linear layer, rounded.
+14	506,527,534	70 | 150 | 150	Example	Hypothetical out-of-range settings and storm depth for discussion.
 15	14	−0.005	Prior	Lecture 8 folds.r2, untuned random forest on held-out sites, −0.0046.
 15	15,27	20 | 21 0.048	Derived	Lecture 6 decision rule with assumed cost ratio 20, giving 1 / 21.
 15	62	24	Source	Historical routine bridge inspection interval. https://www.law.cornell.edu/cfr/text/23/650.311

@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -44,12 +44,22 @@ from matplotlib.patches import Rectangle
 from scipy.stats import norm, qmc
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Matern
+from sklearn.gaussian_process.kernels import ConstantKernel, Kernel, Matern
 from threadpoolctl import threadpool_limits
 
 import aml_style
 import title_art
-from common import parse_out_dir, rmse, rnd, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    conformal_rank,
+    finite_float64,
+    parse_out_dir,
+    rmse,
+    rnd,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 from ltown import (
     BOX,
     GP_ELL_BOUNDS,
@@ -59,6 +69,7 @@ from ltown import (
     TODAY,
     LTown,
     Run,
+    require_component,
     run_many,
 )
 from ltown import STEPS as DAY_STEPS  # reported steps of one simulated day (289)
@@ -90,7 +101,7 @@ TRACE: tuple[float, float] = (36.0, 47.0)  # the run traced through the diagram
 EXTRAP_HI: float = 90.0  # the slice runs past the box to here, m
 CAND_STEP: float = 0.2  # lattice of candidate settings for the decision, m
 OPT_WINDOW: tuple[tuple[float, float], tuple[float, float]] = ((35.0, 37.2), (45.8, 48.0))
-ALPHA: float = 0.05  # the margin covers 95% of held-out errors (split conformal, Lecture 11)
+ALPHA: float = 0.05  # nominal one-sided miscoverage for the calibration rank (Lecture 11)
 CAL_RUNS: int = 256  # held-out runs that set design d's margin: the first of design (d + 1) % 3
 ACCURATE: float = 1e-4  # EPANET accuracy that re-checks the picks (the file's is 0.01)
 GP_RESTARTS: int = 5
@@ -139,7 +150,9 @@ class Var:
         back: Callable[[np.ndarray], tuple[np.ndarray, ...]] | None = None,
     ) -> None:
         """Wrap ``value``; leaves have no parents."""
-        self.value = np.asarray(value, dtype=np.float64)
+        self.value = np.asarray(value)
+        if self.value.dtype != np.float64:
+            self.value = finite_float64(self.value, "variable")
         self.grad = np.zeros_like(self.value)
         self.parents = parents
         self.back = back
@@ -147,11 +160,15 @@ class Var:
 
 def matmul(a: Var, b: Var) -> Var:
     """``a @ b``; the gradient flows back as ``g @ b.T`` and ``a.T @ g``."""
+    if a.value.ndim != 2 or b.value.ndim != 2:
+        raise ValueError("matmul requires two matrices")
     return Var(a.value @ b.value, (a, b), lambda g: (g @ b.value.T, a.value.T @ g))
 
 
 def add(a: Var, b: Var) -> Var:
     """``a + b`` with ``b`` a bias row broadcast over the batch; its gradient sums the rows."""
+    if a.value.ndim != 2 or b.value.shape != (a.value.shape[1],):
+        raise ValueError("expected a batch matrix and one bias per column")
     return Var(a.value + b.value, (a, b), lambda g: (g, g.sum(axis=0)))
 
 
@@ -162,7 +179,9 @@ def relu(a: Var) -> Var:
 
 def mse(a: Var, y: np.ndarray) -> Var:
     """Mean squared error against fixed targets ``y`` of the same shape (no broadcasting)."""
-    assert a.value.shape == np.shape(y), (a.value.shape, np.shape(y))
+    if a.value.shape != np.shape(y):
+        raise ValueError("predictions and targets must have the same shape")
+    y = finite_float64(y, "targets")
     r = a.value - y
     return Var((r**2).mean(), (a,), lambda g: (g * 2.0 * r / r.size,))
 
@@ -185,11 +204,14 @@ def topo_order(out: Var) -> list[Var]:
 
 def backward(out: Var) -> None:
     """Fill ``grad`` for every Var that ``out`` depends on."""
-    out.grad = np.ones_like(out.value)
-    for v in reversed(topo_order(out)):  # users before inputs
+    order = topo_order(out)
+    for v in order:
+        v.grad.fill(0)
+    out.grad.fill(1)
+    for v in reversed(order):  # users before inputs
         if v.back:
             for p, g in zip(v.parents, v.back(v.grad), strict=True):
-                p.grad = p.grad + g
+                p.grad += g
 
 
 # ---------------------------------------------------------------------------------------------
@@ -311,6 +333,12 @@ def train(
     Returns:
         The trained parameters and their loss on all training rows.
     """
+    if steps <= 0 or not np.isfinite(lr) or lr <= 0:
+        raise ValueError("training requires positive steps and a finite positive rate")
+    if Z.ndim != 2 or Y.ndim != 2 or len(Z) != len(Y):
+        raise ValueError("training requires aligned input and target matrices")
+    Z = finite_float64(Z, "training inputs")
+    Y = finite_float64(Y, "training targets")
     params = init_params(seed, (Z.shape[1], *HIDDEN, Y.shape[1]), scheme)
     m = [np.zeros_like(p) for p in params]
     v = [np.zeros_like(p) for p in params]
@@ -514,7 +542,9 @@ def _fit_gp(job: tuple[np.ndarray, np.ndarray]) -> tuple[GaussianProcessRegresso
         The fitted process, its wall time (s), and whether a hyperparameter sits at a bound.
     """
     X, y = job
-    kernel = ConstantKernel(1.0, GP_VAR_BOUNDS) * Matern(np.ones(2), GP_ELL_BOUNDS, nu=2.5)
+    # The constructor annotation only admits a scalar. Fit one scale per valve.
+    correlation = Matern(np.ones(2), GP_ELL_BOUNDS, nu=2.5)  # pyright: ignore[reportArgumentType]
+    kernel = ConstantKernel(1.0, GP_VAR_BOUNDS) * correlation
     gp = GaussianProcessRegressor(
         kernel,
         alpha=GP_JITTER,
@@ -531,6 +561,8 @@ def _fit_gp(job: tuple[np.ndarray, np.ndarray]) -> tuple[GaussianProcessRegresso
         bound = str(w.message).startswith("The optimal value found")
         if not (issubclass(w.category, ConvergenceWarning) and bound):
             warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+    if not isinstance(gp.kernel_, Kernel):
+        raise RuntimeError("Gaussian process fit did not produce a kernel")
     theta, bounds = gp.kernel_.theta, gp.kernel_.bounds  # log scale
     at_bound = bool(np.any(np.isclose(theta[:, None], bounds, atol=1e-2)))
     return gp, seconds, at_bound
@@ -605,22 +637,28 @@ def lattice(lo1: float, hi1: float, lo2: float, hi2: float) -> np.ndarray:
     return np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2)
 
 
+def sobol_design(seed: int, n: int) -> np.ndarray:
+    """Reproduce a published scrambled Sobol design in metres.
+
+    The pinned SciPy accepts the legacy seed keyword. Passing the same integer
+    to rng spawns a different stream and changes every simulator input.
+    """
+    sampler = qmc.Sobol(2, scramble=True, seed=seed)  # pyright: ignore[reportCallIssue]
+    return sampler.random(n) * (HI - LO) + LO
+
+
 def designs() -> np.ndarray:
     """Scrambled Sobol sequences over the box, one per seed of ``DESIGNS``.
 
     Returns:
         Settings in metres, shape ``(len(DESIGNS), max(BUDGETS), 2)``.
     """
-    return (
-        np.stack([qmc.Sobol(2, scramble=True, seed=s).random(max(BUDGETS)) for s in DESIGNS])
-        * (HI - LO)
-        + LO
-    )
+    return np.stack([sobol_design(s, max(BUDGETS)) for s in DESIGNS])
 
 
 def validation_design() -> np.ndarray:
     """The validation runs' settings: the first ``VAL_RUNS`` of a fourth Sobol sequence."""
-    return qmc.Sobol(2, scramble=True, seed=VAL_SEED).random(VAL_RUNS) * (HI - LO) + LO
+    return sobol_design(VAL_SEED, VAL_RUNS)
 
 
 def outputs(runs: Sequence[Run]) -> np.ndarray:
@@ -706,7 +744,9 @@ def errors(pred: np.ndarray, truth: np.ndarray) -> dict[str, dict[str, float]]:
     Returns:
         For each output, its ``rmse`` and ``worst`` error.
     """
-    e = pred - truth
+    if pred.ndim != 2 or pred.shape[1] != len(OUTPUTS) or pred.shape != truth.shape:
+        raise ValueError("expected aligned leakage and pressure matrices")
+    e = finite_float64(pred, "predictions") - finite_float64(truth, "simulations")
     return {
         name: {"rmse": rmse(pred[:, j], truth[:, j]), "worst": float(np.abs(e[:, j]).max())}
         for j, name in enumerate(OUTPUTS)
@@ -967,7 +1007,11 @@ def gradient_checks(Z: np.ndarray, T: np.ndarray, params: Params) -> dict[str, f
     # PyTorch's autograd on the same graph, float64
     tp = [torch.tensor(p, requires_grad=True) for p in params]
     ((_torch_forward(tp, Z) - torch.tensor(T)) ** 2).mean().backward()
-    torch_diff = max(float(np.abs(g - t.grad.numpy()).max()) for g, t in zip(ours, tp, strict=True))
+    torch_diff = 0.0
+    for g, t in zip(ours, tp, strict=True):
+        if t.grad is None:
+            raise RuntimeError("missing gradient in the PyTorch reference")
+        torch_diff = max(torch_diff, float(np.abs(g - t.grad.numpy()).max()))
 
     # central finite differences, every weight
     def loss_at(ps: Params) -> float:
@@ -981,7 +1025,7 @@ def gradient_checks(Z: np.ndarray, T: np.ndarray, params: Params) -> dict[str, f
             up[i][idx] += FD_STEP
             dn[i][idx] -= FD_STEP
             fd = (loss_at(up) - loss_at(dn)) / (2 * FD_STEP)
-            fd_err = max(fd_err, abs(fd - ours[i][idx]))
+            fd_err = max(fd_err, abs(fd - float(ours[i][idx])))
     return {
         "weights": int(sum(p.size for p in params)),
         "loss0": float(out.value),
@@ -1137,7 +1181,7 @@ def training_length(fits: Fits, data: Data) -> dict[str, object]:
         "val_runs": VAL_RUNS,
         "lr_check": {
             "val_rmse": {f"{lr:g}": by_lr[lr] for lr in sorted(by_lr)},
-            "lr_lowest": bool(min(by_lr, key=by_lr.get) == LR),
+            "lr_lowest": bool(min(by_lr, key=by_lr.__getitem__) == LR),
         },
     }
 
@@ -1365,9 +1409,9 @@ def parallel_offsets(net: Networks, member: int) -> np.ndarray:
     return off[(slope > 0.8) & (slope < 1.25) & (np.abs(off) < HI - LO)]
 
 
-def nearest_to(offsets: np.ndarray, line: dict) -> float | None:
-    """Distance (m) from a shut-off line's offset to the nearest kink; None if there is none."""
-    return float(np.abs(offsets - line["offset"]).min()) if len(offsets) else None
+def nearest_to(offsets: np.ndarray, line: dict) -> float:
+    """Distance (m) from a shut-off line's offset to the nearest of its parallel kinks."""
+    return float(np.abs(offsets - line["offset"]).min())
 
 
 def kinks(net: Networks, lines: dict, out_dir: Path) -> dict[str, object]:
@@ -1401,7 +1445,7 @@ def kinks(net: Networks, lines: dict, out_dir: Path) -> dict[str, object]:
         "parallel": [len(o) for o in offsets],
         "parallel_start": [len(o) for o in at_start],
         "start_nearest": {
-            k: [None if (x := nearest_to(off, line)) is None else rnd(x, 2) for off in at_start]
+            k: [rnd(nearest_to(off, line), 2) if len(off) else None for off in at_start]
             for k, line in lines.items()
         },
         "offset_range": [
@@ -1449,7 +1493,7 @@ def kinks_crossing(net: Networks, member: int = 0) -> np.ndarray:
     corners = np.array([(LO, LO), (LO, HI), (HI, LO), (HI, HI)])
     W, b = net.members[member][0], net.members[member][1]
     a = net.xs(corners) @ W + b  # (4, units)
-    return (a > 0).any(axis=0) & (a < 0).any(axis=0)
+    return np.asarray((a > 0).any(axis=0) & (a < 0).any(axis=0))
 
 
 def kinks_in_box(net: Networks, member: int = 0) -> int:
@@ -1479,7 +1523,7 @@ def breaks(data: Data, fits: Fits) -> dict[str, object]:
     """
     S, Y = data.design[0, :BREAK_BUDGET], data.design_y[0, :BREAK_BUDGET]
     nets = {"uniform": fits.nets[0][BREAK_BUDGET]} | fits.starts
-    out: dict[str, object] = {}
+    out: dict[str, dict[str, object]] = {}
     for name, net in nets.items():
         errs = [errors(pred, data.grid_y) for pred in net.each(data.grid)]
         if len(errs) != ENSEMBLE:
@@ -1516,10 +1560,12 @@ def breaks(data: Data, fits: Fits) -> dict[str, object]:
     one = np.c_[np.ones(len(S)), S]
     plane, *_ = np.linalg.lstsq(one, Y[:, 1], rcond=None)
     grid_pred = np.c_[np.ones(len(data.grid)), data.grid] @ plane
-    out["plane_rmse_pmin"] = rnd(rmse(grid_pred, data.grid_y[:, 1]), 2)
-    out["budget"] = BREAK_BUDGET
-    out["seeds"] = ENSEMBLE
-    return out
+    return {
+        **out,
+        "plane_rmse_pmin": rnd(rmse(grid_pred, data.grid_y[:, 1]), 2),
+        "budget": BREAK_BUDGET,
+        "seeds": ENSEMBLE,
+    }
 
 
 def beyond(fits: Fits, data: Data, out_dir: Path) -> dict[str, object]:
@@ -1646,24 +1692,25 @@ Pick = tuple[float, float]  # PRV-1, PRV-2 settings, m
 PickKey = tuple[str, int, int]  # (surrogate, design, budget)
 
 
-def choose(pred: np.ndarray, cand: np.ndarray, margin: float = 0.0) -> Pick:
-    """Least predicted leakage among candidates predicted to keep 24.6 m, less the margin.
-
-    Args:
-        pred: Predicted leakage and lowest pressure, shape ``(len(cand), 2)``.
-        cand: Candidate settings, shape ``(n, 2)``.
-        margin: Metres subtracted from the predicted lowest pressure.
-
-    Returns:
-        The chosen PRV-1, PRV-2 settings.
-
-    Raises:
-        ValueError: If no candidate is predicted to keep 24.6 m.
-    """
+def feasible_index(pred: np.ndarray, margin: float = 0.0) -> int:
+    """Index the lowest leak whose predicted pressure clears the margin."""
+    if pred.ndim != 2 or pred.shape[1] != 2:
+        raise ValueError("expected leakage and pressure columns")
+    pred = finite_float64(pred, "predictions")
+    if not np.isfinite(margin) or margin < 0:
+        raise ValueError("margin must be nonnegative and finite")
     ok = pred[:, 1] - margin >= P_SERVICE
     if not ok.any():
         raise ValueError("no candidate is predicted feasible")
-    i = np.flatnonzero(ok)[np.argmin(pred[ok, 0])]
+    return int(np.flatnonzero(ok)[np.argmin(pred[ok, 0])])
+
+
+def choose(pred: np.ndarray, cand: np.ndarray, margin: float = 0.0) -> Pick:
+    """Return the valve settings that minimize predicted leakage subject to service."""
+    if pred.shape != cand.shape:
+        raise ValueError("expected one leakage and pressure pair per candidate")
+    cand = finite_float64(cand, "settings")
+    i = feasible_index(pred, margin)
     return float(cand[i, 0]), float(cand[i, 1])
 
 
@@ -1680,7 +1727,10 @@ def conformal_margin(residual: np.ndarray, alpha: float = ALPHA) -> float:
     Raises:
         ValueError: If there are too few held-out runs for ``alpha``.
     """
-    k = int(np.ceil((len(residual) + 1) * (1 - alpha)))
+    if residual.ndim != 1 or not 0 < alpha < 1:
+        raise ValueError("expected a residual vector and 0 < alpha < 1")
+    residual = finite_float64(residual, "calibration residuals")
+    k = conformal_rank(len(residual), alpha)
     if k > len(residual):
         raise ValueError(f"{len(residual)} held-out runs are too few for alpha {alpha}")
     return float(np.sort(residual)[k - 1])
@@ -1698,8 +1748,7 @@ def window_optimum(data: Data) -> tuple[np.ndarray, float]:
     Raises:
         ValueError: If the optimum sits on the window's edge (the window would be too small).
     """
-    feas = data.window_y[:, 1] >= P_SERVICE
-    i = np.flatnonzero(feas)[np.argmin(data.window_y[feas, 0])]
+    i = feasible_index(data.window_y)
     best = data.window[i]
     (a1, b1), (a2, b2) = OPT_WINDOW
     if not (a1 < best[0] < b1 and a2 < best[1] < b2):
@@ -1742,7 +1791,19 @@ def all_picks(
     return picks, margins
 
 
-def _counts(checks: list[dict[str, object]]) -> dict[str, object]:
+class CheckedPick(TypedDict):
+    """Simulator results for one pair of settings selected by a surrogate."""
+
+    s1: float
+    s2: float
+    leak: float
+    pmin: float
+    short_m: float
+    regret: float
+    feasible: bool
+
+
+def _counts(checks: list[CheckedPick]) -> dict[str, object]:
     """Feasible picks, the largest shortfall, and the largest regret among some checked picks."""
     return {
         "feasible": sum(1 for c in checks if c["feasible"]),
@@ -1759,11 +1820,15 @@ class Decision:
         numbers: The checked picks and the coverage of the margin and of the GP's band.
         picks: Every pick, keyed (surrogate, design, budget).
         margin: Design 0's margin at 1,024 runs, m.
+        short_plain: Network picks below the pressure requirement.
+        short_margin: Such picks after applying the margin.
     """
 
     numbers: dict[str, object]
     picks: dict[PickKey, Pick]
     margin: float
+    short_plain: int
+    short_margin: int
 
 
 def decide(fits: Fits, data: Data) -> Decision:
@@ -1788,7 +1853,7 @@ def decide(fits: Fits, data: Data) -> Decision:
     truth = dict(zip(pairs, outputs(run_many(pairs, WORKERS)), strict=True))
     exact = dict(zip(pairs, outputs(run_many(pairs, WORKERS, accuracy=ACCURATE)), strict=True))
 
-    def check(k: PickKey) -> dict[str, object]:
+    def check(k: PickKey) -> CheckedPick:
         s = picks[k]
         pmin = exact[s][1]
         return {
@@ -1809,18 +1874,19 @@ def decide(fits: Fits, data: Data) -> Decision:
     plain = keys["networks"] + keys["gp"]
     short = {p: P_SERVICE - exact[picks[p]][1] for p in plain}
     short_default = [P_SERVICE - truth[picks[p]][1] for p in plain]
+    short_by_model = {
+        model: sum(1 for key in keys[model] if short[key] > 0) for model in ("networks", "gp")
+    }
     with_margin = [check(k) for k in keys["networks_margin"]]
+    short_margin = sum(not c["feasible"] for c in with_margin)
     numbers = {
         "optimum": {"s1": rnd(best[0], 2), "s2": rnd(best[1], 2), "leak": rnd(best_leak, 2)},
         "candidates": len(cand),
         "by_budget": by_budget,
         "picks": len(plain),
         "accuracy": ACCURATE,
-        "short": sum(1 for x in short.values() if x > 0),
-        # like for like: each surrogate's own 12 picks (the margin applies to the networks')
-        "short_by_model": {
-            m: sum(1 for p, x in short.items() if p[0] == m and x > 0) for m in ("networks", "gp")
-        },
+        "short": sum(short_by_model.values()),
+        "short_by_model": short_by_model,
         "short_default": sum(1 for x in short_default if x > 0),
         "short_max": rnd(max(short.values()), 2),
         "short_mm": sorted(1000 * x for x in short.values() if x > 0),  # unrounded
@@ -1828,28 +1894,31 @@ def decide(fits: Fits, data: Data) -> Decision:
         "design0": {
             f"{k}_{n}": check((k, 0, n)) for k in ("networks", "gp") for n in (min(BUDGETS), big)
         },
-        "margin": margin_numbers(fits, data, margins, with_margin)
-        | {"networks": check(("networks_margin", 0, big))},
+        "margin": margin_numbers(fits, data, margins)
+        | {
+            "all": {
+                "short": short_margin,
+                "of": len(with_margin),
+                "regret_max": max(c["regret"] for c in with_margin),
+                "range_m": [rnd(min(margins.values()), 2), rnd(max(margins.values()), 2)],
+            },
+            "networks": check(("networks_margin", 0, big)),
+        },
         "gp_band": gp_band(fits, data) | {"pick": check(("gp_2sd", 0, big))},
     }
-    return Decision(numbers, picks, margins[0, big])
+    return Decision(
+        numbers,
+        picks,
+        margins[0, big],
+        short_by_model["networks"],
+        short_margin,
+    )
 
 
 def margin_numbers(
-    fits: Fits, data: Data, margins: dict[tuple[int, int], float], checked: list[dict]
+    fits: Fits, data: Data, margins: dict[tuple[int, int], float]
 ) -> dict[str, object]:
-    """The networks' margins: design 0's coverage over the map, and every design's picks.
-
-    Args:
-        fits: Every fitted surrogate.
-        data: Every run (the map).
-        margins: Each design's and budget's margin, m.
-        checked: The checked picks with a margin.
-
-    Returns:
-        Design 0's margin at 1,024 runs and the share of the map it covers (one-sided, the
-        event the decision needs), and the 12 margined picks' shortfalls and regret.
-    """
+    """Report each margin and design 0's empirical coverage on the fixed map."""
     big = max(BUDGETS)
     resid = fits.nets[0][big](data.grid)[:, 1] - data.grid_y[:, 1]
     return {
@@ -1857,12 +1926,6 @@ def margin_numbers(
         "cal_runs": CAL_RUNS,
         "alpha": ALPHA,
         "covered_on_map": rnd(np.mean(resid <= margins[0, big]), 3),
-        "all": {
-            "short": sum(1 for c in checked if not c["feasible"]),
-            "of": len(checked),
-            "regret_max": max(c["regret"] for c in checked),
-            "range_m": [rnd(min(margins.values()), 2), rnd(max(margins.values()), 2)],
-        },
         "by_design": {f"{d}_{n}": rnd(m, 2) for (d, n), m in margins.items()},
     }
 
@@ -1988,10 +2051,10 @@ def ltown_map(town: LTown, out_dir: Path, name: str, marked: Sequence[str] = ())
     styles = {"A": (aml_style.MUTED, "-"), "B": (aml_style.PALETTE[2], "--"), "C": ("#9a9a9a", ":")}
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     for a, b, zone in town.segments():
-        color, ls = styles.get(zone, (aml_style.MUTED, "-"))
+        color, ls = styles.get(zone or "", (aml_style.MUTED, "-"))
         ax.plot(*zip(a, b, strict=True), color=color, ls=ls, lw=0.9)
     if marked:
-        xy = np.array([wn.get_node(n).coordinates for n in marked])
+        xy = np.array([require_component(wn.get_node(n), n).coordinates for n in marked])
         ax.plot(
             xy[:, 0],
             xy[:, 1],
@@ -2006,7 +2069,7 @@ def ltown_map(town: LTown, out_dir: Path, name: str, marked: Sequence[str] = ())
         ax.plot(x, y, mk, ms=11, color=aml_style.INK, mfc="white", mew=2, zorder=6)
         ax.annotate(valve, (x, y), xytext=(8, 6), textcoords="offset points", fontsize=12,
                     path_effects=aml_style.HALO)  # fmt: skip
-    x, y = wn.get_node("n50").coordinates
+    x, y = require_component(wn.get_node("n50"), "n50").coordinates
     ax.plot(x, y, "o", ms=12, color=aml_style.PALETTE[0], zorder=7)
     # Up and left of the node: the marked customers sit beside it on the right.
     ax.annotate("n50", (x, y), xytext=(-12, 6), textcoords="offset points", fontsize=12,
@@ -2148,7 +2211,7 @@ def unit_maps(net: Networks, lines: dict, data: Data, out_dir: Path) -> dict[str
             keep = (s2 >= LO) & (s2 <= HI)
             ax.computed_zorder = False  # the crease is drawn over the surface
             ax.plot(s1[keep], s2[keep], 0 * s1[keep], color=aml_style.PALETTE[1], lw=2.8, zorder=5)
-            ax.set_zticks([])
+            ax.zaxis.set_ticks([])
         else:
             aml_style.surface3d(ax, G1, G2, z, cmap=CMAP, vmin=zlim[0], vmax=zlim[1])
             ax.set(zlim=zlim, zticks=[10, 30])
@@ -2386,7 +2449,7 @@ def landscape_figure(net: Networks, data: Data, out_dir: Path) -> dict[str, obje
     ax.computed_zorder = False  # the marker and labels are drawn over the surface
     A, B = np.meshgrid(u, u)
     aml_style.surface3d(ax, A, B, np.minimum(bowl, LOSS_CAP), cmap=CMAP, vmax=LOSS_CAP)
-    ax.scatter([0], [0], [land.valleys[0]], color="white", edgecolor=aml_style.INK, s=45, zorder=5)
+    aml_style.point3d(ax, 0, 0, land.valleys[0], size=45, zorder=5)
     ax.text(0, 0, 2.0, "1", zorder=6, **label)
     ax.set(xticks=[], yticks=[], zlim=(0, LOSS_CAP), zticks=[0, 20, 40])
     ax.set_xlabel("random direction 1", labelpad=-12, fontsize=11)
@@ -2561,13 +2624,12 @@ def margin_figure(data: Data, fits: Fits, decided: Decision, out_dir: Path) -> N
     ax.plot([], [], color=aml_style.INK, lw=2.6, label="24.6 m, simulator")
     ax.plot([], [], color=aml_style.PALETTE[1], ls="--", lw=2.2, label="24.6 m, networks")
     ax.plot([], [], color=aml_style.PALETTE[0], ls="-.", lw=2.2, label="with the margin")
-    nums = decided.numbers
+    total = len(DESIGNS) * len(BUDGETS)
     ax.text(
         1.04,
         0.04,
-        f"Networks: {nums['short_by_model']['networks']} of {len(DESIGNS) * len(BUDGETS)} picks\n"
-        f"truly short; with margins,\n{nums['margin']['all']['short']} of "
-        f"{nums['margin']['all']['of']}.\n"
+        f"Networks: {decided.short_plain} of {total} picks\n"
+        f"truly short; with margins,\n{decided.short_margin} of {total}.\n"
         f"Margin here: {m:.2f} m, from\n{CAL_RUNS} held-out runs.",
         transform=ax.transAxes,
         fontsize=13,
@@ -2756,8 +2818,9 @@ def main() -> None:
     print(f"simulated in {time.perf_counter() - t0:.0f} s")
     lines = shut_lines(data)
     town = LTown()
-    numbers: dict[str, object] = {"setting": setting(data, town, lines, out_dir)}
-    numbers["setting"]["run"] = run_seconds(town, data)  # alone, before the pool starts
+    details = setting(data, town, lines, out_dir)
+    details["run"] = run_seconds(town, data)  # alone, before the pool starts
+    numbers: dict[str, object] = {"setting": details}
     numbers["attempt"], ramps = attempt(data)
     if (HAND["c1"], HAND["c2"]) != (ramps.c1, ramps.c2):
         raise ValueError(f"the hand-made kinks must be the fitted ones: {ramps.c1}, {ramps.c2}")

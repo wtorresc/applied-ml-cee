@@ -454,15 +454,21 @@ def _(
 
     _g = np.arange(LO, HI + 1e-9, 1.0)
     grid = np.stack(np.meshgrid(_g, _g, indexing="ij"), axis=-1).reshape(-1, 2)  # (1296, 2)
-    design = (
-        np.stack([qmc.Sobol(2, scramble=True, seed=_s).random(max(BUDGETS)) for _s in DESIGNS])
-        * (HI - LO)
-        + LO
-    )  # (3, 1024, 2)
+
+    def sobol_design(seed: int, n: int) -> np.ndarray:
+        """Reproduce a published scrambled Sobol design in metres.
+
+        The pinned SciPy accepts the legacy seed keyword. Passing the same integer
+        to rng spawns a different stream and changes every simulator input.
+        """
+        sampler = qmc.Sobol(2, scramble=True, seed=seed)
+        return sampler.random(n) * (HI - LO) + LO
+
+    design = np.stack([sobol_design(_s, max(BUDGETS)) for _s in DESIGNS])
     slice_s2 = np.arange(LO, EXTRAP_HI + 1e-9, 1.0)
     window = lattice(*OPT_WINDOW[0], *OPT_WINDOW[1])
     # Validation runs that choose the training length: a fourth Sobol design, never the map
-    val = qmc.Sobol(2, scramble=True, seed=VAL_SEED).random(VAL_RUNS) * (HI - LO) + LO
+    val = sobol_design(VAL_SEED, VAL_RUNS)
     _parts = [grid, design.reshape(-1, 2), np.c_[np.full_like(slice_s2, SLICE_S1), slice_s2]]
     _parts += [window, val]
     _runs = simulate(np.concatenate(_parts))
@@ -700,25 +706,54 @@ def _(mo):
 
 @app.cell
 def _(np):
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
     class Var:
         """A value in the computation graph, its gradient, and how to send gradients back."""
 
         def __init__(self, value, parents=(), back=None):
-            self.value = np.asarray(value, dtype=np.float64)
+            self.value = np.asarray(value)
+            if self.value.dtype != np.float64:
+                self.value = finite_float64(self.value, "variable")
             self.grad = np.zeros_like(self.value)
             self.parents, self.back = parents, back
 
     def matmul(a, b):  # g @ b.T flows to a; a.T @ g flows to b
+        if a.value.ndim != 2 or b.value.ndim != 2:
+            raise ValueError("matmul requires two matrices")
         return Var(a.value @ b.value, (a, b), lambda g: (g @ b.value.T, a.value.T @ g))
 
     def add(a, b):  # b is a bias row broadcast over the batch: its gradient sums the rows
+        if a.value.ndim != 2 or b.value.shape != (a.value.shape[1],):
+            raise ValueError("expected a batch matrix and one bias per column")
         return Var(a.value + b.value, (a, b), lambda g: (g, g.sum(axis=0)))
 
     def relu(a):  # the gradient passes where the unit is on
         return Var(np.maximum(a.value, 0.0), (a,), lambda g: (g * (a.value > 0),))
 
     def mse(a, y):  # mean squared error against fixed targets of the same shape (no broadcasting)
-        assert a.value.shape == np.shape(y), (a.value.shape, np.shape(y))
+        if a.value.shape != np.shape(y):
+            raise ValueError("predictions and targets must have the same shape")
+        y = finite_float64(y, "targets")
         r = a.value - y
         return Var((r**2).mean(), (a,), lambda g: (g * 2.0 * r / r.size,))
 
@@ -736,19 +771,37 @@ def _(np):
         visit(out)
         return order
 
-    def backward(out):
-        out.grad = np.ones_like(out.value)
-        for v in reversed(topo_order(out)):  # users before inputs
+    def backward(out: Var) -> None:
+        """Fill ``grad`` for every Var that ``out`` depends on."""
+        order = topo_order(out)
+        for v in order:
+            v.grad.fill(0)
+        out.grad.fill(1)
+        for v in reversed(order):  # users before inputs
             if v.back:
                 for p, g in zip(v.parents, v.back(v.grad), strict=True):
-                    p.grad = p.grad + g
+                    p.grad += g
 
-    return Var, add, backward, matmul, mse, relu
+    return Var, add, backward, finite_float64, matmul, mse, relu
 
 
 @app.cell
 def _(
-    ADAM_EPS, BATCH, BETAS, HIDDEN, LR, STEPS, Var, add, backward, matmul, mse, np, pairwise, relu
+    ADAM_EPS,
+    BATCH,
+    BETAS,
+    HIDDEN,
+    LR,
+    STEPS,
+    Var,
+    add,
+    backward,
+    finite_float64,
+    matmul,
+    mse,
+    np,
+    pairwise,
+    relu,
 ):
     def init_params(seed, sizes, scheme="uniform"):
         """``[W1, b1, W2, b2, ...]``; weights ``(fan_in, fan_out)``.
@@ -790,7 +843,8 @@ def _(
         if n <= BATCH:
             while True:
                 yield slice(None)
-        assert n % BATCH == 0
+        if n % BATCH:
+            raise ValueError(f"{n} rows do not split into batches of {BATCH}")
         rng = np.random.default_rng((seed, 1))
         while True:
             yield from rng.permutation(n).reshape(-1, BATCH)
@@ -801,6 +855,12 @@ def _(
         ``probe(t, params)`` is called every 250 steps, at steps 10 and 50, and after the last
         (training curves and the snapshots of the training sheet).
         """
+        if steps <= 0 or not np.isfinite(lr) or lr <= 0:
+            raise ValueError("training requires positive steps and a finite positive rate")
+        if Z.ndim != 2 or Y.ndim != 2 or len(Z) != len(Y):
+            raise ValueError("training requires aligned input and target matrices")
+        Z = finite_float64(Z, "training inputs")
+        Y = finite_float64(Y, "training targets")
         params = init_params(seed, (Z.shape[1], *HIDDEN, Y.shape[1]), scheme)
         m = [np.zeros_like(p) for p in params]
         v = [np.zeros_like(p) for p in params]
@@ -1784,6 +1844,7 @@ def _(
     P_SERVICE,
     design,
     design_y,
+    finite_float64,
     gps,
     grid,
     grid_y,
@@ -1795,18 +1856,61 @@ def _(
     window,
     window_y,
 ):
-    def choose(pred, cand, margin=0.0):
-        """Least predicted leakage among candidates predicted to keep 24.6 m, less the margin."""
+    import math
+    from decimal import Decimal
+
+    def conformal_rank(n: int, alpha: float | Decimal) -> int:
+        """Return the one-based split-conformal rank, including out-of-range endpoints.
+
+        Compute the ceiling in decimal arithmetic so an exact integer rank cannot
+        move up by one due to the binary representation of the miscoverage level.
+        """
+        return math.ceil((n + 1) * (1 - Decimal(str(alpha))))
+
+    def feasible_index(pred: np.ndarray, margin: float = 0.0) -> int:
+        """Index the lowest leak whose predicted pressure clears the margin."""
+        if pred.ndim != 2 or pred.shape[1] != 2:
+            raise ValueError("expected leakage and pressure columns")
+        pred = finite_float64(pred, "predictions")
+        if not np.isfinite(margin) or margin < 0:
+            raise ValueError("margin must be nonnegative and finite")
         ok = pred[:, 1] - margin >= P_SERVICE
         if not ok.any():
             raise ValueError("no candidate is predicted feasible")
-        i = np.flatnonzero(ok)[np.argmin(pred[ok, 0])]
+        return int(np.flatnonzero(ok)[np.argmin(pred[ok, 0])])
+
+    def choose(pred: np.ndarray, cand: np.ndarray, margin: float = 0.0) -> tuple[float, float]:
+        """Return the valve settings that minimize predicted leakage subject to service."""
+        if pred.shape != cand.shape:
+            raise ValueError("expected one leakage and pressure pair per candidate")
+        cand = finite_float64(cand, "settings")
+        i = feasible_index(pred, margin)
         return float(cand[i, 0]), float(cand[i, 1])
+
+    def conformal_margin(residual: np.ndarray, alpha: float = ALPHA) -> float:
+        """Split-conformal one-sided margin: the ceil((n+1)(1-alpha))-th smallest residual.
+
+        Args:
+            residual: Held-out overpredictions (prediction minus truth), m.
+            alpha: Miscoverage level.
+
+        Returns:
+            The margin, m.
+
+        Raises:
+            ValueError: If there are too few held-out runs for ``alpha``.
+        """
+        if residual.ndim != 1 or not 0 < alpha < 1:
+            raise ValueError("expected a residual vector and 0 < alpha < 1")
+        residual = finite_float64(residual, "calibration residuals")
+        k = conformal_rank(len(residual), alpha)
+        if k > len(residual):
+            raise ValueError(f"{len(residual)} held-out runs are too few for alpha {alpha}")
+        return float(np.sort(residual)[k - 1])
 
     _cand = lattice(LO, HI, LO, HI)
     assert len(_cand) == 30_976
-    _feas = window_y[:, 1] >= P_SERVICE
-    _i = np.flatnonzero(_feas)[np.argmin(window_y[_feas, 0])]
+    _i = feasible_index(window_y)
     _best, _best_leak = window[_i], float(window_y[_i, 0])
     assert (
         OPT_WINDOW[0][0] < _best[0] < OPT_WINDOW[0][1]
@@ -1829,8 +1933,8 @@ def _(
     for _d in DESIGNS:
         _c = (_d + 1) % len(DESIGNS)
         for _n in BUDGETS:
-            _res = np.sort(nets[_d][_n](design[_c, :CAL_RUNS])[:, 1] - design_y[_c, :CAL_RUNS, 1])
-            _margins[_d, _n] = max(0.0, float(_res[int(np.ceil((CAL_RUNS + 1) * (1 - ALPHA))) - 1]))
+            _res = nets[_d][_n](design[_c, :CAL_RUNS])[:, 1] - design_y[_c, :CAL_RUNS, 1]
+            _margins[_d, _n] = max(0.0, conformal_margin(_res))
             _picks["margin", _d, _n] = choose(nets[_d][_n](_cand), _cand, _margins[_d, _n])
     _net, _margin = nets[0][1024], _margins[0, 1024]
     _mu, _sd = gps[0][1024](_cand, sd=True)
@@ -1888,7 +1992,9 @@ def _(mo):
     (three by only 1.7 mm; each pick re-checked at EPANET accuracy $10^{-4}$, 100 times the
     file's, which moves pressures by under 0.2 mm). A margin from 256 held-out runs of another
     design (split conformal, Lecture 11) is 0.02 m for five networks on 1,024 runs and covers
-    96.2% of the map (one-sided, nominal 95%), a guarantee over the box, not at the boundary. The
+    96.2% of the map (one-sided, nominal 95%). This is empirical coverage. The Sobol calibration
+    runs and the fixed map lack the exchangeability needed for the usual coverage guarantee.
+    Choosing a setting by optimization also changes which errors we encounter. The
     GP's 2-sd band covers 91.9% of the map both ways, and 95.1% for the one-sided bound its own
     pick uses (nominal 97.7%). With it they pick (36.0, 46.8) m: 23.61 m³/h at
     24.63 m, the best on the grid. With a margin of its own for every design and budget (0.01 to
@@ -1969,8 +2075,8 @@ def _(mo):
         {
             "Answer": mo.md(
                 r"""
-                Agreement is not accuracy. 150 mm is outside the runs, where every ramp keeps its
-                last slope and every member shares the same blind spot, as at 90 m in §5. Check
+                Agreement is not accuracy. 150 mm lies outside the runs. Networks can extrapolate
+                with similar slopes and share the same bias, as at 90 m in §5. Check
                 the training range first; outside it, run the model, and add runs there if such
                 storms matter.
                 """
@@ -1982,7 +2088,6 @@ def _(mo):
 
 @app.cell
 def _(SEED, T16, Z16, np, torch_adam, train):
-    # Gotcha, computed: once the loss reaches round-off, Adam divides noise by noise.
     _ours, _loss = train(Z16, T16, SEED, steps=20_000)
     _drift = max(float(np.abs(a - b).max()) for a, b in zip(_ours, torch_adam(20_000), strict=True))
     assert _loss < 1e-30 and _drift > 0.01
@@ -1997,10 +2102,10 @@ def _(mo):
     mo.md(r"""
     ## Gotchas worth flagging in a code review
 
-    - **Comparing trajectories after the loss is zero.** On 16 runs both our Adam and PyTorch's fit
-      exactly (loss below $10^{-30}$); after that, Adam divides round-off by round-off, and the two
-      runs' weights drift apart (the cell above). Compare optimizers while the loss is still large;
-      compare predictions, not weights, after.
+    - **Comparing optimizer trajectories.** The training loss on 16 runs falls below
+      $10^{-30}$ even though the final weights differ. Floating-point differences can
+      accumulate over many updates. Adam adds $\epsilon$ to its denominator even when
+      the second moment is tiny. Check the early updates, then compare held-out predictions.
     - **Zero biases with low-dimensional inputs.** Every first-layer kink starts through one point;
       with two inputs that wastes most units. PyTorch's default draws the biases at random too.
     - **Unscaled inputs.** Kinks near the origin, far from the data (§5). Standardize on the

@@ -196,24 +196,27 @@ def matmul(a, b):  # g @ b.T flows to a; a.T @ g flows to b
                lambda g: (g @ b.value.T, a.value.T @ g))
 
 def backward(out):
-    out.grad = np.ones_like(out.value)
-    for v in reversed(topo_order(out)):  # users before inputs
+    order = topo_order(out)
+    for v in order:
+        v.grad.fill(0)
+    out.grad.fill(1)
+    for v in reversed(order):
         if v.back:
-            for p, g in zip(v.parents, v.back(v.grad)):
-                p.grad = p.grad + g
+            for p, g in zip(v.parents, v.back(v.grad), strict=True):
+                p.grad += g
 ```
 
-A `Var` holds a value, its gradient, its parents, and `back`: how to send a gradient to
-each parent.
+Each `Var` sends gradients to its parents through
+`back`.
 
-**Predict:** against PyTorch's autograd, how many digits agree? Against finite differences?
+**Predict** how many digits agree with PyTorch and finite differences.
 
 ::: notes
 The other operations follow the same pattern: add passes g to both inputs, summing over the rows
 for a bias; relu passes g where its input was positive; the mean squared error sends
 2(y-hat - y)/size. topo_order lists every Var after the Vars it was computed from; walking it in
 reverse visits each Var after every Var that used it, so its gradient is complete before it
-passes it on. Take a show of hands.
+passes it on. Clear old gradients before each pass so repeated calls agree.
 :::
 
 ## Agrees with PyTorch
@@ -430,8 +433,9 @@ shortfall is the surrogate's, not the solver's. A pick on the boundary is short 
 surrogate overpredicts the pressure there, by however little: 7 of 24 were (4 of the networks'
 12, 3 of the GP's 12), by up to 0.09 m; three of them by only 1.7 mm. The margin is the 95%
 split-conformal quantile (Lecture 11) of the networks' overprediction on 256 runs they never saw
-(another design's); on the map it covers 96.2% of settings (one-sided, nominal 95%), a guarantee
-over the box, not at the boundary. The GP's 2-sd band covers 91.9% of the map both ways, and
+(another design's). Coverage on the map is 96.2% (one-sided, nominal 95%). The Sobol runs and
+fixed grid lack exchangeability. Neither grid coverage nor coverage at the optimized setting
+is guaranteed. The GP's 2-sd band covers 91.9% of the map both ways, and
 95.1% for the one-sided bound its own pick uses (nominal 97.7%). Here it is 0.02 m, and the pick is (36.0, 46.8) m: 23.61 m3/h at 24.63 m, the best on the
 grid. Every design and budget with its own margin, from 0.01 m at 1,024 runs to 2.15 m at 16:
 none of the 12 picks is short; the price is leakage, up to 1.35 m3/h above the best at 16 runs

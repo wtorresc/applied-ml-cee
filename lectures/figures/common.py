@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import sys
 import time
 import warnings
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, SupportsFloat
 
@@ -109,6 +111,15 @@ def require(path: Path, fetch_script: str, *then: str) -> Path:
             command += " /path/to/downloaded.zip"
         commands.append(f"`{command}`")
     raise FileNotFoundError(f"{path} not found. Run {', then '.join(commands)}")
+
+
+def conformal_rank(n: int, alpha: float | Decimal) -> int:
+    """Return the one-based split-conformal rank, including out-of-range endpoints.
+
+    Compute the ceiling in decimal arithmetic so an exact integer rank cannot
+    move up by one due to the binary representation of the miscoverage level.
+    """
+    return math.ceil((n + 1) * (1 - Decimal(str(alpha))))
 
 
 def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
