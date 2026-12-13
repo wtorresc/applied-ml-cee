@@ -33,6 +33,7 @@ import transformers
 from derive_sdnet2018 import DERIVED, RAW, TILES_CSV, feature_matrix, write_cache
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
+from torch_inference import prepare_for_inference
 
 MODEL = "openai/clip-vit-large-patch14-336"
 REVISION = "ce19dc912ca5cd21c8a653c79e251e808ccabcd1"
@@ -65,8 +66,7 @@ def features(paths: list[str]) -> np.ndarray:
     model = transformers.CLIPModel.from_pretrained(MODEL, revision=REVISION)
     if not isinstance(model, transformers.CLIPModel):
         raise TypeError("expected a CLIP model for the image encoder")
-    model.eval()
-    model.to(device=device)
+    prepare_for_inference(model, device)
     processor = transformers.CLIPImageProcessor.from_pretrained(MODEL, revision=REVISION)
     loader = DataLoader(Tiles(paths, processor), batch_size=128, num_workers=12, shuffle=False)
     out = []

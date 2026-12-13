@@ -26,6 +26,7 @@ import torch
 import torchvision
 from derive_sdnet2018 import DERIVED, MEAN, SIZE, STD, TILES_CSV, Tiles, feature_matrix, write_cache
 from torch.utils.data import DataLoader
+from torch_inference import prepare_for_inference
 from torchvision.models import ViT_B_16_Weights, vit_b_16
 
 FEATURES = DERIVED / "sdnet2018_vit_b_16.npy"
@@ -37,7 +38,7 @@ def features(paths: list[str]) -> np.ndarray:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = vit_b_16(weights=WEIGHTS)
     model.set_submodule("heads", torch.nn.Identity(), strict=True)
-    model = model.eval().to(device)
+    prepare_for_inference(model, device)
     loader = DataLoader(Tiles(paths), batch_size=256, num_workers=12, shuffle=False)
     out = []
     with torch.inference_mode():

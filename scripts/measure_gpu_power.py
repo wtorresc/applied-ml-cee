@@ -43,6 +43,7 @@ from pathlib import Path
 import torch
 import torchvision
 import transformers
+from torch_inference import prepare_for_inference
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "derived" / "gpu_power"
@@ -119,7 +120,9 @@ def training(seconds: float) -> dict[str, float]:
     return {"images_per_s": BATCH * steps / elapsed, "steps": steps}
 
 
-def load_qwen() -> tuple[transformers.PreTrainedTokenizerBase, transformers.PreTrainedModel]:
+def load_qwen() -> tuple[
+    transformers.PreTrainedTokenizerBase, transformers.Qwen3_5ForConditionalGeneration
+]:
     """Qwen3.5-2B in bfloat16 on the GPU, from the local Hugging Face cache only.
 
     Returns:
@@ -135,13 +138,16 @@ def load_qwen() -> tuple[transformers.PreTrainedTokenizerBase, transformers.PreT
     model = transformers.AutoModelForImageTextToText.from_pretrained(
         model_id, revision=revision, dtype=torch.bfloat16, local_files_only=True
     )
-    return tok, model.to("cuda").eval()
+    if not isinstance(model, transformers.Qwen3_5ForConditionalGeneration):
+        raise TypeError("expected the pinned Qwen3.5 generation model")
+    prepare_for_inference(model, torch.device("cuda"))
+    return tok, model
 
 
 def inference(
     seconds: float,
     tok: transformers.PreTrainedTokenizerBase,
-    model: transformers.PreTrainedModel,
+    model: transformers.Qwen3_5ForConditionalGeneration,
 ) -> dict[str, float]:
     """Greedy generation, 256 new tokens at a time, until ``seconds`` pass.
 
@@ -162,11 +168,19 @@ def inference(
         return_tensors="pt",
         enable_thinking=False,
     )
+    if not isinstance(enc, transformers.BatchEncoding):
+        raise TypeError("the chat template must return a token batch")
     ids = enc["input_ids"].to("cuda")
+    # Resolve the generation hook once, outside the timed loop.
+    generate = getattr(model, "generate", None)
+    if not callable(generate):
+        raise TypeError("the loaded checkpoint cannot generate tokens")
     tokens, t0 = 0, time.time()
     with torch.no_grad():
         while time.time() - t0 < seconds:
-            out = model.generate(ids, max_new_tokens=256, do_sample=False)
+            out = generate(ids, max_new_tokens=256, do_sample=False)
+            if not isinstance(out, torch.Tensor):
+                raise TypeError("generation must return a tensor of token IDs")
             tokens += out.shape[1] - ids.shape[1]
     torch.cuda.synchronize()
     return {"tokens_per_s": tokens / (time.time() - t0), "tokens": tokens}
