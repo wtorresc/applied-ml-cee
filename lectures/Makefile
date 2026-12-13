@@ -10,7 +10,7 @@
 #   make verify-cee_l21_graph_networks
 #                                   rerun one figure script into build/verify/ and diff its
 #                                   numbers.json against build/fig/'s (the stamp is not touched)
-#   make clean
+#   make clean                      remove ignored build products in this checkout
 #
 # Figures: figures/<stem>.py (matplotlib, run in the pixi env `aml-env`) and
 # figures/diagrams/<stem>/*.tex (TikZ, lualatex) -> build/fig/<stem>/*.png. Each figure script also writes
@@ -22,7 +22,7 @@ STEMS        := $(basename $(wildcard cee_*.md))
 PY           := PYTHONHASHSEED=0 pixi run -e aml-env python
 BUILD        := build
 TEMPLATE     := template/aml-reference.pptx
-ATKINSON_DIR := $(dir $(shell kpsewhich AtkinsonHyperlegibleNext-Regular.otf))
+ATKINSON_DIR = $(dir $(shell kpsewhich AtkinsonHyperlegibleNext-Regular.otf))
 
 PANDOC := pandoc --slide-level=2 --reference-doc=$(TEMPLATE) \
           -V monofont="Atkinson Hyperlegible Mono" --highlight-style=template/aml-code.theme \
@@ -192,5 +192,12 @@ $(BUILD)/fonts.conf:
 template:
 	$(PY) tools/make_template.py --out $(TEMPLATE)
 
+# This directory also holds published decks, results and transcripts. Limit
+# cleanup to files ignored by Git and never follow a caller-supplied path.
 clean:
-	rm -rf $(BUILD)
+ifneq ($(BUILD),build)
+	@echo "clean only operates on the default lectures/build directory" >&2
+	@exit 1
+endif
+	git ls-files --error-unmatch -- Makefile >/dev/null
+	git clean -fdX -- ./build/
