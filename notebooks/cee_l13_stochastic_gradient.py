@@ -129,6 +129,10 @@ def _():
         Raises:
             ValueError: If the best step is the smallest or the largest of the grid.
         """
+        if any(np.isnan(g) or g == -np.inf for g in scores.values()) or not any(
+            np.isfinite(g) for g in scores.values()
+        ):
+            raise ValueError(f"{what}: invalid scores or no finite result")
         grid = sorted(scores)
         best = min(grid, key=lambda k: scores[k])
         if best in (grid[0], grid[-1]):
@@ -232,8 +236,10 @@ def _(mo):
     Virginia 3802). `load` drops exactly those three and stops if a new release has others.
     Decks reported wider than 200 m are otherwise kept as published, a limitation.
 
-    **Decide:** how many decks to expect to drop in each state next cycle, for the budget.
-    Train on pairs starting in 2018 and 2020; test on 2022 → 2024.
+    **Compare optimizers.** Train on pairs starting in 2018 and 2020. Test on the
+    2022 → 2024 pairs. All estimates condition on the bridges with eligible follow-up
+    records and the observed time to inspection. Both become known after 2022.
+    A budget forecast would need a roster and planned intervals available at issue time.
     """)
     return
 
@@ -528,8 +534,37 @@ def _(mo):
 
 @app.cell
 def _(expit, np):
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def training_data(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Validate once per fit to keep full data scans out of minibatch updates."""
+        A = finite_float64(A, "training inputs")
+        y = finite_float64(y, "labels")
+        if A.ndim != 2 or y.shape != (len(A),) or not ((y == 0) | (y == 1)).all():
+            raise ValueError("expected a matrix and one binary label per row")
+        return A, y
+
     def loss(w: np.ndarray, A: np.ndarray, y: np.ndarray) -> float:
-        """Mean cross-entropy of a logistic model, computed stably with logaddexp.
+        """Mean cross-entropy of a logistic model, computed stably (log1p of exp, via logaddexp).
 
         Args:
             w: Weights, shape (D,).
@@ -539,11 +574,13 @@ def _(expit, np):
         Returns:
             The mean loss in nats.
         """
+        if y.shape != (len(A),) or w.shape != (A.shape[1],):
+            raise ValueError("expected a label per row and a weight per column")
         z = A @ w
         return float(np.mean(np.logaddexp(0.0, z) - y * z))
 
     def gradient(w: np.ndarray, A: np.ndarray, y: np.ndarray) -> np.ndarray:
-        """Gradient of ``loss``: A^T (p - y) / n.
+        """Gradient of ``loss``: the inputs weighted by the errors, A^T (p - y) / n.
 
         Args:
             w: Weights, shape (D,).
@@ -553,6 +590,8 @@ def _(expit, np):
         Returns:
             The gradient, shape (D,).
         """
+        if y.shape != (len(A),) or w.shape != (A.shape[1],):
+            raise ValueError("expected a label per row and a weight per column")
         return A.T @ (expit(A @ w) - y) / len(y)
 
     def hessian(w: np.ndarray, A: np.ndarray) -> np.ndarray:
@@ -571,11 +610,11 @@ def _(expit, np):
     def newton(
         A: np.ndarray, y: np.ndarray, tol: float = 1e-10, max_steps: int = 50
     ) -> tuple[np.ndarray, list[float]]:
-        """Newton's method from w = 0 (Lecture 6).
+        """Newton's method for the logistic loss (Lecture 6), from w = 0.
 
         Args:
-            A: Inputs with an intercept column.
-            y: Labels in {0, 1}.
+            A: Inputs with an intercept column, shape (n, D).
+            y: Labels in {0, 1}, shape (n,).
             tol: Stop when no weight moves by more than this.
             max_steps: Give up after this many steps.
 
@@ -583,8 +622,9 @@ def _(expit, np):
             The optimum and the loss before each step and after the last.
 
         Raises:
-            RuntimeError: If it has not converged after ``max_steps``.
+            RuntimeError: If the steps have not converged after ``max_steps``.
         """
+        A, y = training_data(A, y)
         w = np.zeros(A.shape[1])
         losses = [loss(w, A, y)]
         for _ in range(max_steps):
@@ -595,7 +635,7 @@ def _(expit, np):
                 return w, losses
         raise RuntimeError(f"Newton did not converge in {max_steps} steps")
 
-    return gradient, hessian, loss, newton
+    return gradient, hessian, loss, newton, training_data
 
 
 @app.cell
@@ -770,8 +810,13 @@ def _(mo):
 
 
 @app.cell
-def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
+def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np, training_data):
+    from collections.abc import Iterable, Sequence
+
     def sgd_pass(A, y, w, lr, rng, B=256):
+        A, y = training_data(A, y)
+        if B < 1 or len(A) < B:
+            raise ValueError("training requires at least one complete minibatch")
         visit = rng.permutation(len(A))  # a new order each pass
         for j in range(len(A) // B):
             rows = visit[j * B : (j + 1) * B]
@@ -790,21 +835,44 @@ def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
         order: str = "shuffle"  # or "file": FHWA's published order
         seed: int = SEED
 
-    def fit(A: np.ndarray, y: np.ndarray, run: Run, passes: float, checks) -> dict:
-        """Minibatch optimization of the logistic loss, keeping the weights at checkpoints.
+    def checkpoint_steps(
+        passes: float, checks: Iterable[float], per_pass: int
+    ) -> tuple[int, dict[int, list[float]]]:
+        """Round pass fractions to updates, retaining all labels that share an update."""
+        if not np.isfinite(passes) or round(passes * per_pass) < 1:
+            raise ValueError("passes must cover at least one update")
+        total = round(passes * per_pass)
+        at: dict[int, list[float]] = {}
+        for c in checks:
+            if not np.isfinite(c) or c <= 0 or c > passes:
+                raise ValueError("checkpoints must fall within the requested passes")
+            step = round(c * per_pass)
+            if step == 0:
+                raise ValueError("checkpoint precedes the first update")
+            at.setdefault(step, []).append(c)
+        return total, at
 
-        Each pass visits ``N // BATCH`` batches, shuffled anew each pass or in file order.
+    def fit(
+        A: np.ndarray, y: np.ndarray, run: Run, passes: float, checks: Iterable[float]
+    ) -> dict[float, np.ndarray]:
+        """Minibatch stochastic optimization of ``loss``, keeping the weights at checkpoints.
+
+        Each pass visits ``N // BATCH`` batches of ``BATCH`` rows (the last ``N % BATCH`` rows of
+        the visiting order are skipped), shuffled anew each pass or in file order.
 
         Args:
             A: Inputs with an intercept column, shape (N, D).
             y: Labels in {0, 1}, shape (N,).
-            run: The update rule, step size, and seed.
+            run: The update rule and step size.
             passes: How many passes over the rows.
             checks: Passes (fractions allowed) at which to keep the weights.
 
         Returns:
             Pass -> weights (the running mean if ``run.average``).
         """
+        if not np.isfinite(run.lr) or run.lr <= 0:
+            raise ValueError("step size must be finite and positive")
+        A, y = training_data(A, y)
         rng = np.random.default_rng(run.seed)
         N, D = A.shape
         if BATCH < 1 or N < BATCH:
@@ -813,11 +881,11 @@ def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
             raise ValueError(f"unknown visiting order {run.order!r}")
         per_pass = N // BATCH
         visit = np.arange(N)
-        at = {round(c * per_pass): c for c in checks if c <= passes}
+        total, at = checkpoint_steps(passes, checks, per_pass)
         w, m, v, w_bar = (np.zeros(D) for _ in range(4))
         b1, b2 = ADAM_BETAS
-        kept = {}
-        for s in range(round(passes * per_pass)):
+        kept: dict[float, np.ndarray] = {}
+        for s in range(total):
             j = s % per_pass
             if j == 0 and run.order == "shuffle":
                 visit = rng.permutation(N)
@@ -826,7 +894,7 @@ def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
             if run.kind == "sgd":
                 w -= run.lr * g
             elif run.kind == "momentum":
-                m = BETA * m + g
+                m = BETA * m + g  # heavy ball, as torch.optim.SGD(momentum=0.9)
                 w -= run.lr * m
             elif run.kind == "adam":
                 m = b1 * m + (1 - b1) * g
@@ -837,11 +905,13 @@ def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
                 raise ValueError(f"unknown update rule {run.kind!r}")
             if run.average:
                 w_bar += (w - w_bar) / (s + 1)
-            if s + 1 in at:
-                kept[at[s + 1]] = (w_bar if run.average else w).copy()
+            for mark in at.get(s + 1, ()):
+                kept[mark] = (w_bar if run.average else w).copy()
         return kept
 
-    def gradient_descent(A: np.ndarray, y: np.ndarray, lr: float, passes) -> dict:
+    def gradient_descent(
+        A: np.ndarray, y: np.ndarray, lr: float, passes: Sequence[int]
+    ) -> dict[int, np.ndarray]:
         """Full-batch gradient descent from w = 0; one step is one pass over the rows.
 
         Args:
@@ -853,6 +923,7 @@ def _(ADAM_BETAS, ADAM_EPS, BATCH, BETA, SEED, dataclass, expit, gradient, np):
         Returns:
             Step -> weights.
         """
+        A, y = training_data(A, y)
         w = np.zeros(A.shape[1])
         kept = {}
         for s in range(1, max(passes) + 1):
@@ -939,10 +1010,12 @@ def _(
     _sk_diff = np.abs(np.r_[_sk.intercept_, _sk.coef_.ravel()] - w_star).max()
     # 3. Our gradient, momentum, and Adam against autograd and torch.optim, same batches.
     _torch = {}
+    if BATCH < 1 or len(A) < BATCH:
+        raise ValueError("training requires at least one complete minibatch")
     _per_pass = len(A) // BATCH
     for _run in (Run("momentum", 0.1), Run("adam", 0.003)):
         (_w_ours,) = fit(A, y, _run, TORCH_STEPS / _per_pass, [TORCH_STEPS / _per_pass]).values()
-        _visit = np.random.default_rng(_run.seed).permutation(len(A))
+        _rng = np.random.default_rng(_run.seed)
         _p = torch.zeros(A.shape[1], dtype=torch.float64, requires_grad=True)
         _opt = (
             torch.optim.SGD([_p], lr=_run.lr, momentum=BETA)
@@ -950,12 +1023,17 @@ def _(
             else torch.optim.Adam([_p], lr=_run.lr, betas=ADAM_BETAS, eps=ADAM_EPS)
         )
         for _s in range(TORCH_STEPS):
-            _rows = _visit[_s * BATCH : (_s + 1) * BATCH]
+            _j = _s % _per_pass
+            if _j == 0:
+                _visit = _rng.permutation(len(A))
+            _rows = _visit[_j * BATCH : (_j + 1) * BATCH]
             _Ab, _yb = torch.from_numpy(A[_rows]), torch.from_numpy(y[_rows])
             _opt.zero_grad()
             _z = _Ab @ _p
             torch.mean(torch.nn.functional.softplus(_z) - _yb * _z).backward()
             if _s == 0:
+                if _p.grad is None:
+                    raise RuntimeError("PyTorch did not compute a gradient")
                 _g0 = gradient(np.zeros(A.shape[1]), A[_rows], y[_rows])
                 _torch["gradient"] = np.abs(_p.grad.numpy() - _g0).max()
             _opt.step()
@@ -1389,8 +1467,8 @@ def _(mo):
     errors); rows you cannot shuffle. Its home is millions of rows and weights with no Hessian:
     Lecture 14's networks.
 
-    **Vote: what do you send IDOT?** It is 2022; IDOT asks how many Illinois decks will lose a
-    rating point by their next inspection. **A.** One SGD pass: 2,655 (median of five seeds).
+    **Vote.** Which fit should IDOT use as its retrospective benchmark for the observed
+    inspection pairs? **A.** One SGD pass with a median of 2,655 across five seeds.
     **B.** One averaged-SGD pass: 2,601 (seed 5). **C.** Newton: 2,688 ± 33, with a note that
     the drop rate fell from 11.1% to 9.7% between the two training cycles. **D.** Averaged SGD
     in published order: 2,687, beside Newton's.
@@ -1448,16 +1526,52 @@ def _(mo):
                 give 2,632. D matches by luck, as Utah's 11 points show. At 108 weights Newton
                 is exact in seconds.
 
-                Then 2024 arrived: 2,359 decks dropped. Newton's forecast missed by 329: 7.4
-                times the chance spread of 44, and 6.0 times chance and its estimation error of
-                33 combined. Each cycle has dropped less (11.1%, 9.7%, 8.7%), nationally too:
-                Newton expects 10.1% of the test cycle's decks to drop, and 8.7% did. With an
-                exact optimizer, the error left is the drift of Lecture 11: spend the effort
-                there, not on more passes.
+                In 2024, 2,359 decks dropped. Newton's estimate exceeded the count by
+                329. The model gives a count SD of 44 for independent outcomes with different
+                probabilities. Combining this with the estimation SE of 33 in quadrature
+                gives a discrepancy of 6.0 nominal SDs. Shared shocks could change this scale.
+                National rates fell across cycles (11.1%, 9.7%, 8.7%). The national model
+                estimate was 10.1%. Model misspecification, timing and changes in the
+                population could all contribute.
                 """
             )
         }
     )
+    return
+
+
+@app.cell
+def _(CYCLE_MONTHS, ILLINOIS, design, expit, np, pd, t, train, w_star):
+    def fixed_interval_count(
+        t: pd.DataFrame, train: np.ndarray, w: np.ndarray, months: int
+    ) -> float:
+        """Predict Illinois drops for the same test pairs at a common inspection interval.
+
+        The training data, fitted weights and reference levels stay fixed. Eligibility
+        still depends on the later inventory, so this isolates sensitivity to timing.
+        """
+        if type(months) is not int or months <= 0:
+            raise ValueError("the inspection interval must be a positive number of months")
+        pairs = ~train & (t["state"].to_numpy() == ILLINOIS)
+        scenario = t.assign(months=t["months"].where(train, months))
+        inputs, _ = design(scenario, train, pairs)
+        return float(expit(inputs @ w).sum())
+
+    _count = fixed_interval_count(t, train, w_star, CYCLE_MONTHS)
+    assert round(_count) == 2160
+    print(f"Same Illinois pairs with 24 months between inspections, {_count:,.0f} expected drops")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    **How much does the inspection interval matter?** With the same weights and test
+    bridges, changing only the interval to 24 months moves the estimate from 2,688
+    to 2,160. That reverses the sign of the error against the 2,359 observed drops.
+    Actual outcomes reflect the original intervals. This comparison measures input
+    sensitivity and cannot establish what rescheduling inspections would cause.
+    """)
     return
 
 

@@ -32,7 +32,7 @@ Give the answers before moving on.
 - FHWA's inventory, 2018–2024: 476,144 bridges, 50 states, DC and Puerto Rico; 3 sentinel records dropped.
 - Did the deck lose a rating point by the next inspection? 10.4% did.
 - **Train:** 864,669 pairs (2018 → 20, 2020 → 22). **Test:** 434,373 (2022 → 24).
-- **Decide:** decks expected to drop, per state, for the next cycle's budget.
+- **Compare fits** on the same bridges and observed inspection intervals.
 :::
 ::: {.column}
 ![Bar chart of the share of decks that lost a rating point by the next inspection, by the rating at the first inspection, over 864,669 training pairs, the bar labels giving the pairs in thousands: rated 3 or less, 6% of 5,007 pairs; 4, 4% of 21,879; 5, 5% of 106,473; 6, 7% of 219,273; 7, 9% of 368,607; 8, 23% of 121,333; 9, 39% of 22,097.](cee_l13_stochastic_gradient/drop_by_rating.png)
@@ -45,10 +45,10 @@ Data: FHWA's National Bridge Inventory, all-states files for 2018, 2020, 2022, a
 highway bridges with a deck rating (Item 58) in both, culverts left out, a new inspection in
 between (71% of pairs are 24 months apart), and no reconstruction in between. Inputs: age and
 its square, years since the last reconstruction, ADT (log), percent trucks, length, deck width,
-months between inspections, and coded items: the deck rating now, deck type, wearing surface,
+actual months between inspections, and coded items: the deck rating now, deck type, wearing surface,
 membrane, deck protection, structure kind, owner, and state. With the intercept, 108 weights:
 the logistic regression of Lecture 6, now national. Decks rated 9 drop most often
-(39%): 9 is the top of the scale.
+(39%). Eligibility and elapsed months require the later record. This comparison is retrospective.
 Three 2018 records carry sentinel codes, not measurements, and are dropped: Ohio 2504235's ADT
 of 999,999 vehicles a day, and deck widths of 999.9 m on Minnesota 82527 and Virginia 3802.
 33 training pairs (53 in all) still
@@ -415,9 +415,9 @@ their weights wide standard errors; a weight near Newton's in those units can st
 state's forecast off by points.
 :::
 
-## Vote: what do you send IDOT?
+## Which fit should IDOT use?
 
-It is 2022. IDOT asks how many Illinois decks will lose a rating point by their next inspection.
+IDOT reviews the 2022–2024 inspection pairs. Which fit best estimates the expected count of drops?
 
 - **A.** One SGD pass: 2,655 (median of five seeds).
 - **B.** One averaged-SGD pass: 2,601 (seed 5).
@@ -434,29 +434,31 @@ five seeds) but 86 low on seed 5, 2.6 standard errors: its intercept and Illinoi
 not converged together. Restoring Illinois's weight alone to Newton's would overshoot to 3,387;
 restoring the intercept alone would drop it to 1,984; both together give 2,632. D matches by
 luck, as Utah's 11 points show. At 108 weights Newton is exact in seconds, and its note
-matters most, as the next slide shows.
+flags a change across cycles. All four estimates use the realized inspection intervals and
+the set of eligible pairs. For a budget at the start of 2022 we would have needed the
+roster and scheduled intervals available then.
 :::
 
-## Drift, not the optimizer, set the miss
+## Inspection timing changes the estimate
 
-- Forecast minus outcome: 329 decks, 6 times chance and estimation combined.
-- Each cycle has dropped less: 11.1%, 9.7%, 8.7%. With Newton, the drift is the error left.
+- National drop rates fell across cycles from 11.1% to 9.7% to 8.7%.
+- Keeping the same bridges and weights, a 24-month interval reverses the error.
 
 | Illinois, 2022 → 2024 | Decks |
 |:----------------------|------:|
-| Newton's forecast | 2,688 |
-| What happened | 2,359 |
-| Estimation, 1 SE; chance, 1 SD | ± 33; ± 44 |
-| One SGD pass, five seeds | 2,614–2,838 |
+| Newton, observed intervals | 2,688 |
+| Newton, 24 months for every pair | 2,160 |
+| Observed drops | 2,359 |
+| Estimation SE and outcome SD | ± 33 and ± 44 |
 
 ::: notes
-Chance: even with the right probabilities, the count of drops varies by about 44 (the binomial
-standard deviation); the miss is 7.4 times that alone, and 6.0 times chance and estimation
-combined. The drift is the shift of Lecture 11: the 2022 to 2024 cycle is not the 2018 to 2022
-cycles. It is national, not Illinois's: Newton expects 10.1% of the test cycle's decks to drop,
-and 8.7% did. Spend the effort where the error is: here on the drift, by recalibrating
-to the latest cycle and checking why ratings drop less (inspection practice, preservation
-programs), not on more passes.
+The first estimate exceeds the count by 329. The outcome SD of 44 assumes independent
+drops with deck-specific probabilities. Combining it in quadrature with the estimation SE
+of 33 puts the miss at 6.0 nominal SDs. Correlated outcomes could change that scale.
+Nationally the model estimates 10.1% against 8.7% observed. Drift, model error and
+inspection timing could all contribute. Changing the input measures sensitivity. Actual
+outcomes arose under the original schedule, so the comparison cannot tell us the effect of
+rescheduling. A prospective assessment must also define eligibility before follow-up.
 :::
 
 ## AdamW and one pass train LLMs

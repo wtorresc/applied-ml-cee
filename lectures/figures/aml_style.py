@@ -138,7 +138,18 @@ def box3d(
     ax.set_box_aspect(aspect, zoom=zoom)  # pyright: ignore[reportArgumentType]
 
 
-def point3d(ax: Axes3D, x: float, y: float, z: float, *, size: int, zorder: int) -> None:
+def point3d(
+    ax: Axes3D,
+    x: float,
+    y: float,
+    z: float,
+    *,
+    size: int,
+    zorder: int,
+    marker: str = "o",
+    color: str = "white",
+    edgecolor: str = INK,
+) -> None:
     """Mark a loss value on a 3D surface without rounding its height."""
     if not np.isfinite([x, y, z]).all():
         raise ValueError("a 3D marker needs finite coordinates")
@@ -148,8 +159,9 @@ def point3d(ax: Axes3D, x: float, y: float, z: float, *, size: int, zorder: int)
         [y],
         zs=z,  # pyright: ignore[reportArgumentType]
         s=size,
-        color="white",
-        edgecolor=INK,
+        marker=marker,
+        color=color,
+        edgecolor=edgecolor,
         zorder=zorder,
     )
 

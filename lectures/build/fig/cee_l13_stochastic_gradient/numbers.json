@@ -462,6 +462,7 @@
     }
   },
   "raw_units": {
+    "sgd_raw_above_start": 0,
     "raw": {
       "F_star": 0.2965396479193322,
       "start": 0.3966075326406131,
@@ -533,10 +534,10 @@
       "max_input": 226.4363996614883,
       "adt_weight": -0.0020925885524964633
     },
-    "sgd_raw_above_start": 0,
     "adam_raw_over_scaled": 31.360260561786724
   },
   "file_order": {
+    "ratio_sgd": 2.9958112358323468,
     "sgd": {
       "best": 0.3,
       "gap": 0.005219243254033223,
@@ -548,6 +549,7 @@
         "10.0": 2.5819117289229983
       }
     },
+    "ratio_average": 19.621538833646238,
     "average": {
       "best": 1.0,
       "gap": 0.00593271354540148,
@@ -773,9 +775,7 @@
     "corr_position": 0.11584627655281504,
     "corr_abs_position": 0.20921211714841462,
     "mean_abs_first_half": 2.2551675904951214,
-    "mean_abs_last_half": 2.6962366031120073,
-    "ratio_sgd": 2.9958112358323468,
-    "ratio_average": 19.621538833646238
+    "mean_abs_last_half": 2.6962366031120073
   },
   "coefficients": {
     "1": {
@@ -948,5 +948,9 @@
         0.07583631898950978
       ]
     }
+  },
+  "fixed_interval": {
+    "months": 24,
+    "illinois": 2160.4131111088145
   }
 }

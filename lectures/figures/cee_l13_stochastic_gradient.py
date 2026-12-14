@@ -15,6 +15,8 @@ logistic regression with 108 weights is fitted to 864,669 national transitions (
 and 2020 to 2022) and tested on the next cycle, 434,373 transitions from 2022 to 2024. Three
 2018 records carry sentinel values (an ADT of 999,999 and two deck widths of 999.9 m) and are
 dropped on loading; decks wider than 200 m are otherwise used as published.
+The optimizer comparison conditions on realized inspection intervals and the bridges with
+eligible pairs. The fixed-interval check changes timing on that same retrospective cohort.
 Newton's method gives the exact optimum (Lecture 6). Gradient descent, SGD, SGD with averaged
 iterates, momentum, and Adam are written from scratch, checked against scikit-learn and
 PyTorch, and compared with the optimum in passes over the data. The break-it test streams the
@@ -27,7 +29,7 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,6 +37,7 @@ import pandas as pd
 import torch
 from matplotlib.axes import Axes
 from matplotlib.patches import Rectangle
+from mpl_toolkits.mplot3d import Axes3D
 from scipy.special import expit
 from sklearn.linear_model import LogisticRegression
 from threadpoolctl import threadpool_limits
@@ -43,6 +46,7 @@ import aml_style
 import title_art
 from common import (
     DATA_DIR,
+    finite_float64,
     parse_out_dir,
     require,
     seed_all,
@@ -78,7 +82,7 @@ CHECKS: tuple[float, ...] = (1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 
 LONG = 10  # passes in the long runs
 GD_PASSES: tuple[int, ...] = (1, 2, 5, 10, 20, 50, 100)
 # Gradient descent's step sizes, in units of 1/L. Near the optimum it is stable below
-# 2 / lambda_max(H*), about 5.8/L here, so the grid is finer there (q4 review, L13-D4).
+# 2 / lambda_max(H*), about 5.8/L here, so the grid is finer there.
 GD_STEPS: tuple[float, ...] = (1.0, 2.0, 4.0, 5.0, 6.0, 8.0)
 TRACE_POINTS = 40  # checkpoints within the one file-order pass
 BETA = 0.9  # momentum
@@ -244,6 +248,29 @@ def design(
     return A, names
 
 
+def fixed_interval_count(t: pd.DataFrame, train: np.ndarray, w: np.ndarray, months: int) -> float:
+    """Predict Illinois drops for the same test pairs at a common inspection interval.
+
+    The training data, fitted weights and reference levels stay fixed. Eligibility
+    still depends on the later inventory, so this isolates sensitivity to timing.
+    """
+    if type(months) is not int or months <= 0:
+        raise ValueError("the inspection interval must be a positive number of months")
+    pairs = ~train & (t["state"].to_numpy() == ILLINOIS)
+    scenario = t.assign(months=t["months"].where(train, months))
+    inputs, _ = design(scenario, train, pairs)
+    return float(expit(inputs @ w).sum())
+
+
+def training_data(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate once per fit to keep full data scans out of minibatch updates."""
+    A = finite_float64(A, "training inputs")
+    y = finite_float64(y, "labels")
+    if A.ndim != 2 or y.shape != (len(A),) or not ((y == 0) | (y == 1)).all():
+        raise ValueError("expected a matrix and one binary label per row")
+    return A, y
+
+
 def loss(w: np.ndarray, A: np.ndarray, y: np.ndarray) -> float:
     """Mean cross-entropy of a logistic model, computed stably (log1p of exp, via logaddexp).
 
@@ -255,6 +282,8 @@ def loss(w: np.ndarray, A: np.ndarray, y: np.ndarray) -> float:
     Returns:
         The mean loss in nats.
     """
+    if y.shape != (len(A),) or w.shape != (A.shape[1],):
+        raise ValueError("expected a label per row and a weight per column")
     z = A @ w
     return float(np.mean(np.logaddexp(0.0, z) - y * z))
 
@@ -270,6 +299,8 @@ def gradient(w: np.ndarray, A: np.ndarray, y: np.ndarray) -> np.ndarray:
     Returns:
         The gradient, shape (D,).
     """
+    if y.shape != (len(A),) or w.shape != (A.shape[1],):
+        raise ValueError("expected a label per row and a weight per column")
     return A.T @ (expit(A @ w) - y) / len(y)
 
 
@@ -304,6 +335,7 @@ def newton(
     Raises:
         RuntimeError: If the steps have not converged after ``max_steps``.
     """
+    A, y = training_data(A, y)
     w = np.zeros(A.shape[1])
     losses = [loss(w, A, y)]
     for _ in range(max_steps):
@@ -339,6 +371,24 @@ class Run:
         return "average" if self.average else self.kind
 
 
+def checkpoint_steps(
+    passes: float, checks: Iterable[float], per_pass: int
+) -> tuple[int, dict[int, list[float]]]:
+    """Round pass fractions to updates, retaining all labels that share an update."""
+    if not np.isfinite(passes) or round(passes * per_pass) < 1:
+        raise ValueError("passes must cover at least one update")
+    total = round(passes * per_pass)
+    at: dict[int, list[float]] = {}
+    for c in checks:
+        if not np.isfinite(c) or c <= 0 or c > passes:
+            raise ValueError("checkpoints must fall within the requested passes")
+        step = round(c * per_pass)
+        if step == 0:
+            raise ValueError("checkpoint precedes the first update")
+        at.setdefault(step, []).append(c)
+    return total, at
+
+
 def fit(
     A: np.ndarray, y: np.ndarray, run: Run, passes: float, checks: Iterable[float]
 ) -> dict[float, np.ndarray]:
@@ -357,6 +407,9 @@ def fit(
     Returns:
         Pass -> weights (the running mean if ``run.average``).
     """
+    if not np.isfinite(run.lr) or run.lr <= 0:
+        raise ValueError("step size must be finite and positive")
+    A, y = training_data(A, y)
     rng = np.random.default_rng(run.seed)
     N, D = A.shape
     if BATCH < 1 or N < BATCH:
@@ -365,8 +418,7 @@ def fit(
         raise ValueError(f"unknown visiting order {run.order!r}")
     per_pass = N // BATCH
     visit = np.arange(N)
-    total = round(passes * per_pass)
-    at = {round(c * per_pass): c for c in checks if c <= passes}
+    total, at = checkpoint_steps(passes, checks, per_pass)
     w, m, v, w_bar = (np.zeros(D) for _ in range(4))
     b1, b2 = ADAM_BETAS
     kept: dict[float, np.ndarray] = {}
@@ -390,8 +442,8 @@ def fit(
             raise ValueError(f"unknown update rule {run.kind!r}")
         if run.average:
             w_bar += (w - w_bar) / (s + 1)
-        if s + 1 in at:
-            kept[at[s + 1]] = (w_bar if run.average else w).copy()
+        for mark in at.get(s + 1, ()):
+            kept[mark] = (w_bar if run.average else w).copy()
     return kept
 
 
@@ -409,6 +461,7 @@ def gradient_descent(
     Returns:
         Step -> weights.
     """
+    A, y = training_data(A, y)
     w = np.zeros(A.shape[1])
     kept = {}
     for s in range(1, max(passes) + 1):
@@ -481,13 +534,17 @@ def check_torch(A: np.ndarray, y: np.ndarray) -> dict[str, float]:
         Largest absolute difference in the first batch's gradient, and in the weights after
         the steps, for momentum and for Adam.
     """
+    A, y = training_data(A, y)
+    if BATCH < 1 or len(A) < BATCH:
+        raise ValueError("training requires at least one complete minibatch")
+    per_pass = len(A) // BATCH
     torch.manual_seed(SEED)
     out: dict[str, float] = {}
     for run in (Run("momentum", 0.1), Run("adam", 0.003)):
-        ours = fit(A, y, run, TORCH_STEPS / (len(A) // BATCH), [TORCH_STEPS / (len(A) // BATCH)])
+        ours = fit(A, y, run, TORCH_STEPS / per_pass, [TORCH_STEPS / per_pass])
         (w_ours,) = ours.values()
         rng = np.random.default_rng(run.seed)
-        visit = rng.permutation(len(A))  # the same rows fit() visits in its first pass
+        visit = np.arange(len(A))
         p = torch.zeros(A.shape[1], dtype=torch.float64, requires_grad=True)
         opt = (
             torch.optim.SGD([p], lr=run.lr, momentum=BETA)
@@ -495,12 +552,17 @@ def check_torch(A: np.ndarray, y: np.ndarray) -> dict[str, float]:
             else torch.optim.Adam([p], lr=run.lr, betas=ADAM_BETAS, eps=ADAM_EPS)
         )
         for s in range(TORCH_STEPS):
-            rows = visit[s * BATCH : (s + 1) * BATCH]
+            j = s % per_pass
+            if j == 0:
+                visit = rng.permutation(len(A))
+            rows = visit[j * BATCH : (j + 1) * BATCH]
             Ab, yb = torch.from_numpy(A[rows]), torch.from_numpy(y[rows])
             opt.zero_grad()
             z = Ab @ p
             torch.mean(torch.nn.functional.softplus(z) - yb * z).backward()
             if s == 0:
+                if p.grad is None:
+                    raise RuntimeError("PyTorch did not compute a gradient")
                 g0 = gradient(np.zeros(A.shape[1]), A[rows], y[rows])
                 out["gradient"] = float(np.abs(p.grad.numpy() - g0).max())
             opt.step()
@@ -512,13 +574,16 @@ def check_torch(A: np.ndarray, y: np.ndarray) -> dict[str, float]:
 # The setting, the attempt, and the first step
 
 
-def setting(t: pd.DataFrame, train: np.ndarray, names: list[str]) -> dict[str, object]:
+def setting(
+    t: pd.DataFrame, train: np.ndarray, names: list[str], drop_by_state: dict[str, float]
+) -> dict[str, object]:
     """Counts for the setting slide.
 
     Args:
         t: Transitions from ``load`` (sentinel rows already dropped).
         train: Boolean mask of the training rows.
         names: The design's column names.
+        drop_by_state: Training drop shares for each state.
 
     Returns:
         Counts, drop shares, and the data limitations the notes state.
@@ -537,13 +602,15 @@ def setting(t: pd.DataFrame, train: np.ndarray, names: list[str]) -> dict[str, o
         "drop_train": float(t.loc[train, "drop"].mean()),
         "drop_test": float(t.loc[~train, "drop"].mean()),
         "drop_by_cycle": {
-            int(k): float(v) for k, v in t.groupby("nbi_year")["drop"].mean().items()
+            int(k): float(v)
+            for k, v in t.groupby("nbi_year")["drop"]
+            .mean()
+            .reset_index()
+            .itertuples(index=False, name=None)
         },
         "steps_per_pass": int(train.sum()) // BATCH,
         "months_24": float((t.loc[train, "months"] == CYCLE_MONTHS).mean()),
-        "drop_by_state": {
-            str(k): float(v) for k, v in t[train].groupby("state")["drop"].mean().items()
-        },
+        "drop_by_state": drop_by_state,
         "rows_by_state": {str(k): int(v) for k, v in rows.items()},
         "smallest_states": [str(k) for k in rows.nsmallest(5).index],
         "smallest_share": float(rows.min() / train.sum()),
@@ -572,8 +639,10 @@ def drop_by_rating_figure(t: pd.DataFrame, train: np.ndarray, out_dir: Path) -> 
     x = np.arange(len(g))
     ax.bar(x, 100 * g["mean"], color=aml_style.PALETTE[0], width=0.7)
     for xi, (share, n) in zip(x, g.itertuples(index=False), strict=True):
-        ax.text(xi, 100 * share + 0.6, f"{100 * share:.0f}%", ha="center", fontsize=12)
-        ax.text(xi, -3.2, f"{n / 1000:.0f}k", ha="center", fontsize=11, color=aml_style.MUTED)
+        ax.text(float(xi), 100 * share + 0.6, f"{100 * share:.0f}%", ha="center", fontsize=12)
+        ax.text(
+            float(xi), -3.2, f"{n / 1000:.0f}k", ha="center", fontsize=11, color=aml_style.MUTED
+        )
     # The row label goes at the right end: at the left it ran into the y axis's 0.
     ax.text(x[-1] + 0.75, -3.2, "n", ha="center", fontsize=11, color=aml_style.MUTED,
             style="italic")  # fmt: skip
@@ -672,6 +741,10 @@ def choose_step(scores: Mapping[float, float], what: str) -> float:
     Raises:
         ValueError: If the best step is the smallest or the largest of the grid.
     """
+    if any(np.isnan(g) or g == -np.inf for g in scores.values()) or not any(
+        np.isfinite(g) for g in scores.values()
+    ):
+        raise ValueError(f"{what}: invalid scores or no finite result")
     grid = sorted(scores)
     best = min(grid, key=lambda k: scores[k])
     if best in (grid[0], grid[-1]):
@@ -748,9 +821,21 @@ def sweep(fits: Fits, method: str, seeds: Iterable[int]) -> dict[float, list[tup
     }
 
 
+class SweepSummary(TypedDict):
+    """Selection scores and independent report-seed results for one optimizer."""
+
+    steps: dict[str, float]
+    best: float
+    median: float
+    lo: float
+    hi: float
+    illinois: list[float]
+    illinois_median: float
+
+
 def best_runs(
     fits: Fits,
-) -> tuple[dict[str, Run], dict[str, dict[str, object]], dict[str, dict[float, list[float]]]]:
+) -> tuple[dict[str, Run], dict[str, SweepSummary], dict[str, dict[float, list[float]]]]:
     """Each method's step size: smallest median one-pass gap on ``SELECT_SEEDS``.
 
     Every method gets the same protocol: its whole grid of steps on the selection seeds, then
@@ -768,7 +853,8 @@ def best_runs(
         ValueError: If a method's best step is at the edge of its grid.
     """
     sweeps = {method: sweep(fits, method, SELECT_SEEDS) for method in STEPS}
-    runs, table = {}, {}
+    runs = {}
+    table: dict[str, SweepSummary] = {}
     for method, sw in sweeps.items():
         med = {lr: float(np.median([g for g, _ in r])) for lr, r in sw.items()}
         lr = choose_step(med, method)
@@ -999,11 +1085,13 @@ def raw_units(t: pd.DataFrame, train: np.ndarray, runs: dict[str, Run]) -> dict[
     """
     y = t.loc[train, "drop"].to_numpy(float)
     out: dict[str, object] = {}
+    adam_gaps: dict[str, float] = {}
     for label, scale in (("raw", False), ("scaled", True)):
         A, _ = design(t, train, train, raw=True, scale=scale)
         w_star, _ = newton(A, y)
         fits = Fits(A, y, w_star, loss(w_star, A, y), A[:0])  # no forecast needed
-        grids = {"sgd": RAW_STEPS, "adam": RAW_ADAM}
+        start = float(np.log(2) - fits.F_star)
+        grids: dict[str, Sequence[float]] = {"sgd": RAW_STEPS, "adam": RAW_ADAM}
         if scale:
             grids = {"sgd": (runs["sgd"].lr,), "adam": (runs["adam"].lr,)}
         res: dict[str, object] = {}
@@ -1016,26 +1104,28 @@ def raw_units(t: pd.DataFrame, train: np.ndarray, runs: dict[str, Run]) -> dict[
                 med = {lr: float(np.median(v)) for lr, v in per_seed.items()}
                 lr = choose_step(med, f"{label} {kind}") if len(grid) > 1 else grid[0]
                 rest = [one_pass_gap(fits, Run(kind, lr, seed=s)) for s in REPORT_SEEDS]
-                res[kind] = float(np.median(rest))
+                median = float(np.median(rest))
+                res[kind] = median
+                if kind == "adam":
+                    adam_gaps[label] = median
                 res[f"{kind}_lr"] = lr
                 res[f"{kind}_steps"] = {
                     f"{k:g}": (v if np.isfinite(v) else None) for k, v in med.items()
                 }
                 if not scale:
                     seeds = per_seed[lr] + rest  # selection then report seeds: 0-9
+                    if kind == "sgd":
+                        out["sgd_raw_above_start"] = int(np.sum(np.asarray(seeds) > start))
                     res[f"{kind}_seeds"] = [(v if np.isfinite(v) else None) for v in seeds]
         out[label] = {
             "F_star": fits.F_star,
-            "start": float(np.log(2) - fits.F_star),  # the gap at w = 0
+            "start": start,  # the gap at w = 0
             **res,
             "max_input": float(np.abs(A).max()),
             "adt_weight": float(w_star[NUMERIC.index("log_adt") + 1]),  # ADT, linear here
         }
         del A, fits
-    raw, scaled = out["raw"], out["scaled"]
-    seeds = np.array([np.inf if v is None else v for v in raw["sgd_seeds"]])
-    out["sgd_raw_above_start"] = int((seeds > raw["start"]).sum())
-    out["adam_raw_over_scaled"] = raw["adam"] / scaled["adam"]
+    out["adam_raw_over_scaled"] = adam_gaps["raw"] / adam_gaps["scaled"]
     return out
 
 
@@ -1061,8 +1151,9 @@ def file_order(
     test: tuple[np.ndarray, np.ndarray, np.ndarray],
     exact_by_state: pd.Series,
     drop_by_state: Mapping[str, float],
+    sweep_table: Mapping[str, SweepSummary],
     out_dir: Path,
-) -> tuple[dict[str, object], pd.Series]:
+) -> tuple[dict[str, object], pd.Series, float]:
     """The break-it test: one pass in FHWA's published order against one shuffled pass.
 
     The published-order step is chosen on the very pass it reports (it is deterministic),
@@ -1075,17 +1166,19 @@ def file_order(
         test: Test-cycle inputs, labels, and state codes.
         exact_by_state: Newton's expected share of drops per state (test cycle).
         drop_by_state: Each state's training drop share.
+        sweep_table: Shuffled results for the gap ratios.
         out_dir: The figure directory.
 
     Returns:
         The numbers for the slides, and each state's forecast error after the shuffled
-        averaged pass (points, Newton's subtracted).
+        averaged pass (points, Newton's subtracted), and the file-order Illinois forecast.
 
     Raises:
         ValueError: If a published-order best step is at the edge of its grid.
     """
     A_te, _, state_te = test
     out: dict[str, object] = {}
+    rates: dict[str, float] = {}
     for method in ("sgd", "average"):
         kind = "sgd"
         gaps = {}
@@ -1093,6 +1186,8 @@ def file_order(
             (w,) = fit(fits.A, fits.y, Run(kind, lr, method == "average", "file"), 1, [1]).values()
             gaps[lr] = fits.gap(w)
         best = choose_step(gaps, f"published order, {method}")
+        rates[method] = best
+        out[f"ratio_{method}"] = gaps[best] / sweep_table[method]["median"]
         out[method] = {
             "best": best,
             "gap": gaps[best],
@@ -1101,7 +1196,7 @@ def file_order(
     # Trajectories at each order's best step, averaged SGD.
     marks = [k / TRACE_POINTS for k in range(1, TRACE_POINTS + 1)]
     shuffled = fit(fits.A, fits.y, runs["average"], 1, marks)
-    in_file = fit(fits.A, fits.y, Run("sgd", out["average"]["best"], True, "file"), 1, marks)
+    in_file = fit(fits.A, fits.y, Run("sgd", rates["average"], True, "file"), 1, marks)
     per_pass = len(fits.A) // BATCH
     trace = {
         "pass": marks,
@@ -1117,7 +1212,7 @@ def file_order(
     f_file, by_file = forecasts(in_file[1], A_te, state_te)
     err_shuf = 100 * (by_shuf - exact_by_state)
     err_file = 100 * (by_file - exact_by_state)
-    # What the published-order errors follow (q4 review, L13-D2): each state's training drop
+    # What the published-order errors follow: each state's training drop
     # share minus the national one, or the state's place in the file (codes sort as the file).
     order = list(err_file.index)
     national = float(fits.y.mean())
@@ -1141,7 +1236,7 @@ def file_order(
         "mean_abs_last_half": float(err_file[order[half:]].abs().mean()),
     }
     order_figure(trace, err_shuf, err_file, out_dir)
-    return out, err_shuf
+    return out, err_shuf, f_file["illinois"]
 
 
 def order_figure(trace: dict, err_shuf: pd.Series, err_file: pd.Series, out_dir: Path) -> None:
@@ -1226,7 +1321,7 @@ def coefficients(
     out["states_median_z"] = float(np.median(np.abs((w1[st] - fits.w_star[st]) / se[st])))
     other = [j for j in range(len(names)) if j not in st and j != 0]
     out["others_median_z"] = float(np.median(np.abs((w1[other] - fits.w_star[other]) / se[other])))
-    # The flattest direction's states (q4 review, L13-D1): where their weights and forecasts sit.
+    # The flattest direction's states: where their weights and forecasts sit.
     z_st = pd.Series(np.abs((w1[st] - fits.w_star[st]) / se[st]), [names[j] for j in st])
     z_rank = z_st.rank(ascending=False, method="min")
     err_rank = err_shuffled.abs().rank(ascending=False, method="min")
@@ -1257,6 +1352,7 @@ def budget(
     names: list[str],
     sgd_forecasts: Sequence[float],
     file_forecast: float,
+    expected_one_pass: float,
 ) -> dict[str, object]:
     """Error budget for Illinois's 2022 -> 2024 forecast: what each source of error is worth.
 
@@ -1268,6 +1364,7 @@ def budget(
         names: The design's column names.
         sgd_forecasts: Illinois forecasts of one plain SGD pass, report seeds.
         file_forecast: Illinois forecast of one averaged pass in published order.
+        expected_one_pass: Illinois forecast from the independent one-pass run.
 
     Returns:
         Newton's forecast, the outcome, its standard error and the chance spread, the miss in
@@ -1281,6 +1378,8 @@ def budget(
     exact, actual = float(p.sum()), float(y_te[il].sum())
     se, sd = float(np.sqrt(g @ cov @ g)), float(np.sqrt((p * (1 - p)).sum()))
     one_pass = fits.illinois(w_average)
+    if abs(one_pass - expected_one_pass) > 1e-6:
+        raise ValueError("the averaged pass differs between the long and one-pass runs")
     restored = {}
     il_col = names.index(f"state={ILLINOIS}")
     for key, cols in (("illinois_weight", [il_col]), ("intercept", [0]), ("both", [0, il_col])):
@@ -1538,7 +1637,7 @@ def batches_figure(pair: Pair, w_star: np.ndarray, out_dir: Path) -> dict[str, o
 
 
 def _surface_with_paths(
-    ax: Axes,
+    ax: Axes3D,
     pair: Pair,
     box: tuple[float, float, float, float],
     paths: list[tuple],
@@ -1564,10 +1663,13 @@ def _surface_with_paths(
         z = np.where(inside, np.minimum(pair.loss(*path.T), cap) + lift, np.nan)
         P = np.where(inside[:, None], path, np.nan)
         ax.plot(P[:, 0], P[:, 1], z, color=color, lw=1.6, ls="-", label=label, zorder=5)
-        ax.scatter(*P[-1], z[-1], s=30, color=color, edgecolor="white", zorder=6)
+        if inside[-1]:
+            aml_style.point3d(
+                ax, P[-1, 0], P[-1, 1], z[-1], size=30, color=color, edgecolor="white", zorder=6
+            )
     ax.set_xlabel("$w_0$", labelpad=6)
     ax.set_ylabel("$w_1$", labelpad=6)
-    ax.set_zticks([])
+    ax.zaxis.set_ticks([])
 
 
 def ravine_figure(pairs: dict[str, Pair], out_dir: Path) -> dict[str, object]:
@@ -1592,8 +1694,9 @@ def ravine_figure(pairs: dict[str, Pair], out_dir: Path) -> dict[str, object]:
         path = gd_path(pair, lr, RAVINE_STEPS)
         gap = pair.loss(*path.T) - pair.loss(*w_star)
         reach = int(np.argmax(gap < 1e-3)) if (gap < 1e-3).any() else None
+        condition = pair.kappa(w_star)
         out[name] = {
-            "kappa": pair.kappa(w_star),
+            "kappa": condition,
             "lr": lr,
             "w_star": [float(v) for v in w_star],
             "w_end": [float(v) for v in path[-1]],
@@ -1606,8 +1709,9 @@ def ravine_figure(pairs: dict[str, Pair], out_dir: Path) -> dict[str, object]:
                             cap=RAVINE_CAP)  # fmt: skip
         z = np.minimum(pair.loss(*path.T), RAVINE_CAP)
         ax.plot(path[:, 0], path[:, 1], z, "o", ms=3, color=aml_style.PALETTE[1], zorder=6)
-        ax.scatter(*w_star, pair.loss(*w_star), marker="*", s=160, color="white",
-                   edgecolor=aml_style.INK, zorder=7)  # fmt: skip
+        aml_style.point3d(
+            ax, w_star[0], w_star[1], float(pair.loss(*w_star)), marker="*", size=160, zorder=7
+        )
         # Shrunk so w1's label stays inside the axes box, which the tight crop keeps; the long,
         # narrow decades box needs more.
         aml_style.box3d(ax, (b[1] - b[0], b[3] - b[2], 1.0), zoom=RAVINE_ZOOM[name])
@@ -1615,7 +1719,7 @@ def ravine_figure(pairs: dict[str, Pair], out_dir: Path) -> dict[str, object]:
         ax.set_ylabel("$w_1$", labelpad=6)
         ax.set(xticks=[-2, -1, 0], yticks=RAVINE_W1_TICKS[name])
         steps = f"{RAVINE_STEPS} steps" if reach is None else f"there in {reach} steps"
-        ax.set_title(f"{titles[name]}: $\\kappa$ = {out[name]['kappa']:.2g}, {steps}",
+        ax.set_title(f"{titles[name]}: $\\kappa$ = {condition:.2g}, {steps}",
                      loc="left", fontsize=12.5)  # fmt: skip
         aml_style.style3d(ax, **RAVINE_VIEW[name])
     aml_style.save(fig, out_dir, "ravine3d")
@@ -1654,8 +1758,7 @@ def steps_figure(pair: Pair, w_star: np.ndarray, out_dir: Path) -> dict[str, obj
             "max_gap_last100": float(gap[-100:].max()),
         }
     _surface_with_paths(ax3, pair, box, paths)
-    ax3.scatter(*w_star, F_star, marker="*", s=160, color="white", edgecolor=aml_style.INK,
-                zorder=7)  # fmt: skip
+    aml_style.point3d(ax3, w_star[0], w_star[1], F_star, marker="*", size=160, zorder=7)
     aml_style.box3d(ax3, zoom=1.15)
     aml_style.style3d(ax3, elev=42, azim=-120)
     ax2.set(yscale="log", xlabel="SGD step (256 decks each)", ylabel="loss above the optimum")
@@ -1804,13 +1907,28 @@ def kappa(H: np.ndarray) -> float:
     return float(ev.max() / ev.min())
 
 
+class NewtonStats(TypedDict):
+    """Convergence and conditioning at the fitted optimum."""
+
+    steps: int
+    gaps: list[float]
+    kappa: float
+    kappa_codes_scaled: float
+    kappa_codes_standardized: float
+    L: float
+    safe_step: float
+    lambda_max: float
+    lambda_max_over_L: float
+    flattest: list[str]
+
+
 def exact_fit(
     A: np.ndarray, y: np.ndarray, names: list[str]
-) -> tuple[np.ndarray, dict[str, object], np.ndarray]:
+) -> tuple[np.ndarray, NewtonStats, np.ndarray]:
     """Newton's optimum, its Hessian, the condition number, and the smoothness constant L.
 
     The condition number is also given with the 0/1 code columns rescaled, through the
-    Hessian alone: inputs A M have the Hessian M^T H M in their own weights (q4 review, L13-D6).
+    Hessian alone: inputs A M have the Hessian M^T H M in their own weights.
 
     Args:
         A: Training inputs with an intercept column.
@@ -1872,19 +1990,19 @@ def main() -> None:
     after_one = {m: forecasts(fit(A, y, r, 1, [1])[1], A_te, test[2])[0] for m, r in runs.items()}
     bridge = (t.loc[train, "state"] + "|" + t.loc[train, "structure"]).to_numpy()
     cov = clustered_covariance(fits, bridge, H)
-    setting_nums = setting(t, train, names)
-    file_res, err_shuffled = file_order(
+    drop_by_state = {str(k): float(v) for k, v in t[train].groupby("state")["drop"].mean().items()}
+    setting_nums = setting(t, train, names, drop_by_state)
+    file_res, err_shuffled, file_forecast = file_order(
         fits,
         runs,
         state[train],
         test=test,
         exact_by_state=exact_by_state,
-        drop_by_state=setting_nums["drop_by_state"],
+        drop_by_state=drop_by_state,
+        sweep_table=sweep_table,
         out_dir=out_dir,
     )
     curves, kept_average, gd_table = long_runs(fits, runs, newton_nums["L"])
-    for m in ("sgd", "average"):
-        file_res[f"ratio_{m}"] = file_res[m]["gap"] / sweep_table[m]["median"]
     fl = floors(fits, H, cov)
     gd_table["vs_average_1"] = curves["gd"][max(GD_PASSES)] / curves["average"][1]
     band = [g for m in ("sgd", "momentum", "adam") for c, g in curves[m].items()
@@ -1925,13 +2043,16 @@ def main() -> None:
         w_average=kept_average[1],
         names=names,
         sgd_forecasts=sweep_table["sgd"]["illinois"],
-        file_forecast=file_res["file"]["illinois"],
+        file_forecast=file_forecast,
+        expected_one_pass=after_one["average"]["illinois"],
     )
-    if abs(numbers["budget"]["one_pass"] - after_one["average"]["illinois"]) > 1e-6:
-        raise ValueError("the averaged pass's weights differ between the long and one-pass runs")
     convergence_figure(curves, numbers["newton"]["gaps"], fl, gd_table["best"], out_dir)
     step_size_figure(sweep_gaps, out_dir)
     numbers["two_weight"] = two_weight_pictures(t, train, out_dir)
+    numbers["fixed_interval"] = {
+        "months": CYCLE_MONTHS,
+        "illinois": fixed_interval_count(t, train, w_star, CYCLE_MONTHS),
+    }
     aml_style.thumbnails(out_dir, ("batch_arrows", "ravine3d", "steps3d", "file_order"))
     write_numbers(numbers, out_dir)
     print(write_tex(numbers, out_dir))
