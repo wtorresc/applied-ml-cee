@@ -171,18 +171,18 @@ describe pavements depends on whether the model predicts pavements: Break it che
 ```python
 def best_split(X, y, min_leaf=1):
     best, n = (-1, 0.0, 0.0), len(y)
-    sse0 = ((y - y.mean()) ** 2).sum()
+    centered = y - y.mean()
     for j in range(X.shape[1]):
         o = np.argsort(X[:, j], kind="stable")
-        xs, s, s2 = X[o, j], np.cumsum(y[o]), np.cumsum(y[o] ** 2)
+        xs, s = X[o, j], np.cumsum(centered[o])
         for i in range(min_leaf, n - min_leaf + 1):
             if xs[i - 1] == xs[i]:
                 continue  # no threshold between equals
-            sse_l = s2[i - 1] - s[i - 1] ** 2 / i
-            sse_r = s2[-1] - s2[i - 1] - (s[-1] - s[i - 1]) ** 2 / (n - i)
-            gain = sse0 - sse_l - sse_r
-            if gain > best[2] + 1e-12:
-                best = (j, (xs[i - 1] + xs[i]) / 2, gain)
+            gap = s[i - 1] / i - (s[-1] - s[i - 1]) / (n - i)
+            gain = i * (n - i) / n * gap**2
+            if gain > best[2]:
+                t = xs[i - 1] / 2 + xs[i] / 2
+                best = j, t if xs[i - 1] <= t < xs[i] else xs[i - 1], gain
     return best
 ```
 

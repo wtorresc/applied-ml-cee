@@ -16,9 +16,8 @@ The question: which factors drive how fast a pavement gets rough, and can a mode
 national sections tell a state DOT? The lecture's answer is a caution: the trees fit, the
 explanations look like engineering, and across held-out states the forest and boosting, each
 tuned by an inner cross-validation over the training states, do no better than the mean. The
-designed SPS-1 experiment, compared within sites, recovers the effect of asphalt thickness.
-The nested cross-validation makes this the slowest step: the script takes about 50 minutes on
-4 CPU cores (48 min in the deep-clean queue, 2026-11-21).
+SPS-1 comparison estimates the within-site association with asphalt thickness. Nested
+cross-validation dominates the runtime. Each forest sums tree predictions in a fixed order.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ import itertools
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,7 +34,6 @@ import pandas as pd
 from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle
 from scipy.stats import t as student_t
-from sklearn.base import clone
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import (
     GradientBoostingRegressor,
@@ -51,6 +49,7 @@ import aml_style
 import title_art
 from common import (
     DATA_DIR,
+    finite_float64,
     parse_out_dir,
     require,
     rmse,
@@ -64,7 +63,7 @@ from common import (
 CSV: Final[Path] = DATA_DIR / "derived" / "ltpp_iri_sections.csv"
 SEED: Final[int] = 0
 FOLDS: Final[int] = 5
-N_JOBS: Final[int] = 4  # worker processes for the forests: a shared machine (brief, 2026-11-20)
+N_JOBS: Final[int] = 1  # Sum tree predictions in a fixed order during model selection.
 FEATURES: Final[tuple[str, ...]] = (
     "ac_in",
     "granular_base_in",
@@ -94,7 +93,16 @@ BOOT: Final[int] = 500
 TREES: Final[int] = 500  # trees in the lecture's forest
 MAX_FEATURES: Final[int] = 3  # inputs tried at each split: p/3 for regression (Breiman, 2001)
 FOREST_LEAF: Final[int] = 3  # the lecture's forest: at least 3 sections in every leaf
-SMALL_TREE: Final[dict[str, int]] = {"max_depth": 3, "min_samples_leaf": 5}  # the depth-3 tree
+
+
+class TreeSettings(TypedDict):
+    """Shape constraints shared by the single tree and the bag."""
+
+    max_depth: int
+    min_samples_leaf: int
+
+
+SMALL_TREE: Final[TreeSettings] = {"max_depth": 3, "min_samples_leaf": 5}  # the depth-3 tree
 # Boosting: shrinkage 0.03, trees of depth 3; scikit-learn's default leaf size, set explicitly.
 BOOST_RATE: Final[float] = 0.03
 BOOST_DEPTH: Final[int] = 3
@@ -112,7 +120,7 @@ LEAF_LADDER: Final[tuple[int, ...]] = (160, 80, 40, 20, 10, 5, 3, 2, 1)  # min_s
 LEAF_START: Final[tuple[int, ...]] = (40, 20, 10, 5, 3)
 INNER_FOLDS: Final[int] = 5
 # Other assignments of sites and states to the five folds (GroupKFold shuffled by these seeds),
-# for the spread of the tuned models' R^2 (q2 L08-D2: one partition is one draw).
+# for the spread of the tuned models' R^2.
 PARTITION_SEEDS: Final[tuple[int, ...]] = (1, 2, 3, 4)
 BAG_TREES: Final[int] = 300  # the terraces figure's bag of depth-3 trees
 # The within-site regression: the rate on the three layer thicknesses.
@@ -183,9 +191,8 @@ def boosting(rounds: int = BOOST_ROUNDS) -> HistGradientBoostingRegressor | Dumm
         learning_rate=BOOST_RATE,
         max_depth=BOOST_DEPTH,
         min_samples_leaf=BOOST_LEAF,
-        early_stopping=False,  # "auto" is off anyway below 10,000 rows (at most 288 here)
         random_state=SEED,
-    )
+    ).set_params(early_stopping=False)
 
 
 def full_tree() -> DecisionTreeRegressor:
@@ -197,21 +204,67 @@ def full_tree() -> DecisionTreeRegressor:
     return DecisionTreeRegressor(max_depth=None, min_samples_leaf=1, random_state=SEED)
 
 
-def models() -> dict[str, Regressor]:
+def models() -> dict[str, Callable[[], Regressor]]:
     """The lecture's untuned models, at fixed settings.
 
     Returns:
-        The models by name; "mean" predicts the training mean. "random forest" is the lecture's
+        Model builders by name. "mean" predicts the training mean. "random forest" is the lecture's
         forest (leaves of at least 3) and "boosting" runs 200 rounds: the break-it rows.
     """
     return {
-        "mean": DummyRegressor(strategy="mean"),
-        "linear": LinearRegression(),
-        "tree, depth 3": DecisionTreeRegressor(**SMALL_TREE, random_state=SEED),
-        "tree, full depth": full_tree(),
-        "random forest": forest(),
-        "boosting": boosting(),
+        "mean": lambda: DummyRegressor(strategy="mean"),
+        "linear": LinearRegression,
+        "tree, depth 3": lambda: DecisionTreeRegressor(**SMALL_TREE, random_state=SEED),
+        "tree, full depth": full_tree,
+        "random forest": forest,
+        "boosting": boosting,
     }
+
+
+def validate_folds(splits: Splits, n: int, groups: np.ndarray | None = None) -> None:
+    """Check a full cross-validation partition before fitting any models.
+
+    Args:
+        splits: Pairs of train and test indices.
+        n: Number of rows in the dataset.
+        groups: Optional unit to hold out together, one label per row.
+
+    Raises:
+        ValueError: If rows repeat, go missing or cross a holdout boundary.
+    """
+    if not splits or n < 2:
+        raise ValueError("cross-validation needs at least two rows and a partition")
+    if groups is not None and (groups.shape != (n,) or pd.isna(groups).any()):
+        raise ValueError("each row needs a group")
+    seen = np.zeros(n, dtype=bool)
+    for train, test in splits:
+        for rows in (train, test):
+            if (
+                rows.ndim != 1
+                or rows.dtype.kind not in "iu"
+                or not rows.size
+                or np.any(rows < 0)
+                or np.any(rows >= n)
+                or np.unique(rows).size != rows.size
+            ):
+                raise ValueError("expected distinct in-range integer row indices")
+        if train.size + test.size != n or np.intersect1d(train, test).size:
+            raise ValueError("train and test rows must partition the data")
+        if groups is not None and np.intersect1d(groups[train], groups[test]).size:
+            raise ValueError("a held-out group occurs in training")
+        if seen[test].any():
+            raise ValueError("a test row occurs in multiple folds")
+        seen[test] = True
+    if not seen.all():
+        raise ValueError("the test folds do not cover every row")
+
+
+def fold_predictions(model: Regressor, X: np.ndarray) -> np.ndarray:
+    """Require one finite prediction per test row before assigning to a fold."""
+    values = finite_float64(np.asarray(model.predict(X)), "predictions")
+    if values.shape != (len(X),):
+        raise ValueError("expected one prediction per row")
+    return values
 
 
 def oof(make: Callable[[], Regressor], X: np.ndarray, y: np.ndarray, splits: Splits) -> np.ndarray:
@@ -226,11 +279,10 @@ def oof(make: Callable[[], Regressor], X: np.ndarray, y: np.ndarray, splits: Spl
     Returns:
         The predictions, shape ``(n,)``.
     """
-    pred = np.full(len(y), np.nan)
+    validate_folds(splits, len(y))
+    pred = np.empty(len(y))
     for tr, te in splits:
-        pred[te] = make().fit(X[tr], y[tr]).predict(X[te])
-    if np.isnan(pred).any():
-        raise ValueError("the test folds do not cover every row")
+        pred[te] = fold_predictions(make().fit(X[tr], y[tr]), X[te])
     return pred
 
 
@@ -245,7 +297,7 @@ def cv_rmse(X: np.ndarray, y: np.ndarray, splits: Splits) -> dict[str, float]:
     Returns:
         The RMSE by model name (m/km/yr).
     """
-    return {name: rmse(oof(lambda m=m: clone(m), X, y, splits), y) for name, m in models().items()}
+    return {name: rmse(oof(make, X, y, splits), y) for name, make in models().items()}
 
 
 def bracket(
@@ -279,11 +331,15 @@ def bracket(
             means that no amount of fitting beat the mean on the inner folds, and it is
             reported as such.
     """
+    if not start or len(set(ladder)) != len(ladder):
+        raise ValueError("expected a nonempty start and distinct rungs")
     lo, hi = ladder.index(start[0]), ladder.index(start[-1])
     if list(ladder[lo : hi + 1]) != list(start):
         raise ValueError(f"start {start} is not consecutive rungs of {ladder}")
     scores = {v: score(v) for v in start}
     while True:
+        if not all(math.isfinite(v) for v in scores.values()):
+            raise ValueError("inner scores must be finite")
         best = min(ladder[lo : hi + 1], key=lambda v: scores[v])  # first minimum: the simpler
         if best == ladder[lo] and lo > 0:
             lo -= 1
@@ -298,6 +354,15 @@ def bracket(
     return best, scores
 
 
+def held_out_groups(scheme: str, d: pd.DataFrame) -> np.ndarray | None:
+    """Get the grouping labels for one of the three evaluation questions."""
+    if scheme == "random sections":
+        return None
+    if scheme not in HELD_OUT:
+        raise ValueError(f"unknown holdout scheme: {scheme}")
+    return d["site" if scheme == "sites held out" else "STATE_CODE"].to_numpy()
+
+
 def inner_splits(scheme: str, X: np.ndarray, groups: pd.DataFrame) -> Splits:
     """The inner folds within one outer training set, by the outer scheme's unit.
 
@@ -309,10 +374,10 @@ def inner_splits(scheme: str, X: np.ndarray, groups: pd.DataFrame) -> Splits:
     Returns:
         Five folds: random sections, or whole sites, or whole states (the training states only).
     """
-    if scheme == "random sections":
+    labels = held_out_groups(scheme, groups)
+    if labels is None:
         return list(KFold(INNER_FOLDS, shuffle=True, random_state=SEED).split(X))
-    unit = "site" if scheme == "sites held out" else "STATE_CODE"
-    return list(GroupKFold(INNER_FOLDS).split(X, groups=groups[unit].to_numpy()))
+    return list(GroupKFold(INNER_FOLDS).split(X, groups=labels))
 
 
 def nested(
@@ -332,7 +397,8 @@ def nested(
     """
     make, ladder, start, last_is_limit = TUNED[model]
     X, y = d[list(FEATURES)].to_numpy(), d["iri_rate"].to_numpy()
-    pred, kept = np.full(len(y), np.nan), []
+    validate_folds(splits, len(y), held_out_groups(scheme, d))
+    pred, kept = np.empty(len(y)), []
     for tr, te in splits:
         Xt, yt = X[tr], y[tr]
         inner = inner_splits(scheme, Xt, d.iloc[tr])
@@ -342,7 +408,7 @@ def nested(
 
         best, _ = bracket(score, ladder, start, last_is_limit=last_is_limit)
         kept.append(int(best))
-        pred[te] = make(best).fit(Xt, yt).predict(X[te])
+        pred[te] = fold_predictions(make(best).fit(Xt, yt), X[te])
     return pred, kept
 
 
@@ -359,9 +425,9 @@ def outer_splits(scheme: str, d: pd.DataFrame, seed: int | None = None) -> Split
         The (train, test) row indices of each fold.
     """
     X = d[list(FEATURES)].to_numpy()
-    if scheme == "random sections":
+    unit = held_out_groups(scheme, d)
+    if unit is None:
         return list(KFold(FOLDS, shuffle=True, random_state=SEED).split(X))
-    unit = d["site" if scheme == "sites held out" else "STATE_CODE"].to_numpy()
     kw = {} if seed is None else {"shuffle": True, "random_state": seed}
     return list(GroupKFold(FOLDS, **kw).split(X, groups=unit))
 
@@ -388,23 +454,47 @@ def best_split(X: np.ndarray, y: np.ndarray, min_leaf: int = 1) -> tuple[int, fl
     Returns:
         Feature index, threshold, and the reduction in SSE (feature -1 if no split helps).
     """
+    X = finite_float64(X, "inputs")
+    y = finite_float64(y, "targets")
+    if X.ndim != 2 or y.shape != (len(X),):
+        raise ValueError("expected a matrix and one target per row")
+    if type(min_leaf) is not int or min_leaf < 1:
+        raise ValueError("min_leaf must be a positive integer")
+    # The between-child sum of squares avoids subtracting large sums of squares.
     best, n = (-1, 0.0, 0.0), len(y)
-    sse0 = ((y - y.mean()) ** 2).sum()
+    centered = y - y.mean()
     for j in range(X.shape[1]):
         o = np.argsort(X[:, j], kind="stable")
-        xs, s, s2 = X[o, j], np.cumsum(y[o]), np.cumsum(y[o] ** 2)
+        xs, s = X[o, j], np.cumsum(centered[o])
         for i in range(min_leaf, n - min_leaf + 1):
             if xs[i - 1] == xs[i]:
                 continue  # no threshold between equals
-            sse_l = s2[i - 1] - s[i - 1] ** 2 / i
-            sse_r = s2[-1] - s2[i - 1] - (s[-1] - s[i - 1]) ** 2 / (n - i)
-            gain = sse0 - sse_l - sse_r
-            if gain > best[2] + 1e-12:
-                best = (j, (xs[i - 1] + xs[i]) / 2, gain)
+            gap = s[i - 1] / i - (s[-1] - s[i - 1]) / (n - i)
+            gain = i * (n - i) / n * gap**2
+            if gain > best[2]:
+                t = xs[i - 1] / 2 + xs[i] / 2
+                best = (j, t if xs[i - 1] <= t < xs[i] else xs[i - 1], gain)
     return best
 
 
-def grow(X: np.ndarray, y: np.ndarray, depth: int, min_leaf: int = 1) -> dict[str, object]:
+class Leaf(TypedDict):
+    """A terminal prediction and the number of rows behind it."""
+
+    leaf: float
+    n: int
+
+
+class Branch(TypedDict):
+    """A binary split at a nonterminal node."""
+
+    feature: int
+    threshold: float
+    n: int
+    left: Leaf | Branch
+    right: Leaf | Branch
+
+
+def grow(X: np.ndarray, y: np.ndarray, depth: int, min_leaf: int = 1) -> Leaf | Branch:
     """A regression tree grown greedily to ``depth`` (CART).
 
     Args:
@@ -417,6 +507,9 @@ def grow(X: np.ndarray, y: np.ndarray, depth: int, min_leaf: int = 1) -> dict[st
         The tree as nested dicts: a leaf holds its mean (``leaf``) and size (``n``); a node holds
         ``feature``, ``threshold``, ``n``, and its ``left`` and ``right`` subtrees.
     """
+    if type(depth) is not int or depth < 0:
+        raise ValueError("depth must be a nonnegative integer")
+    y = finite_float64(y, "targets")
     j, t, gain = best_split(X, y, min_leaf)
     if depth == 0 or j < 0 or gain <= 0:
         return {"leaf": float(y.mean()), "n": len(y)}
@@ -430,7 +523,7 @@ def grow(X: np.ndarray, y: np.ndarray, depth: int, min_leaf: int = 1) -> dict[st
     }
 
 
-def predict_tree(node: dict[str, object], X: np.ndarray) -> np.ndarray:
+def predict_tree(node: Leaf | Branch, X: np.ndarray) -> np.ndarray:
     """Predictions of a tree from :func:`grow`.
 
     Args:
@@ -440,12 +533,17 @@ def predict_tree(node: dict[str, object], X: np.ndarray) -> np.ndarray:
     Returns:
         The predictions, shape ``(n,)``.
     """
+    if X.ndim != 2:
+        raise ValueError("expected a matrix of input rows")
+    if not len(X):
+        return np.empty(0)
+    X = finite_float64(X, "inputs")
     if "leaf" in node:
         return np.full(len(X), node["leaf"], dtype=float)
-    go_left = X[:, node["feature"]] <= node["threshold"]  # type: ignore[index]
+    go_left = X[:, node["feature"]] <= node["threshold"]
     out = np.empty(len(X))
-    out[go_left] = predict_tree(node["left"], X[go_left])  # type: ignore[arg-type]
-    out[~go_left] = predict_tree(node["right"], X[~go_left])  # type: ignore[arg-type]
+    out[go_left] = predict_tree(node["left"], X[go_left])
+    out[~go_left] = predict_tree(node["right"], X[~go_left])
     return out
 
 
@@ -465,6 +563,10 @@ def shapley(
     Returns:
         v(empty set), the baseline, and the d Shapley values.
     """
+    x = finite_float64(x, "explained row")
+    background = finite_float64(background, "background")
+    if background.ndim != 2 or x.shape != (background.shape[1],):
+        raise ValueError("expected a row and background with matching features")
     d = len(x)
     rows, keys = [], []
     for k in range(d + 1):
@@ -473,7 +575,10 @@ def shapley(
             Z[:, list(S)] = x[list(S)]
             rows.append(Z)
             keys.append(S)
-    preds = f(np.vstack(rows)).reshape(len(keys), len(background)).mean(axis=1)
+    values = finite_float64(f(np.vstack(rows)), "predictions")
+    if values.shape != (len(keys) * len(background),):
+        raise ValueError("expected one prediction per background row and subset")
+    preds = values.reshape(len(keys), len(background)).mean(axis=1)
     value = dict(zip(keys, preds, strict=True))
     phi = np.zeros(d)
     for j in range(d):
@@ -503,7 +608,10 @@ def summary(d: pd.DataFrame) -> dict[str, object]:
         "sites": int(d["site"].nunique()),
         "by_experiment": {
             f"{g}-{e}": int(n)
-            for (g, e), n in d.groupby(["GPS_SPS", "EXPERIMENT_NO"]).size().items()
+            for g, e, n in d.groupby(["GPS_SPS", "EXPERIMENT_NO"])
+            .size()
+            .reset_index(name="count")
+            .itertuples(index=False, name=None)
         },
         "visits": int(d["visits"].sum()),
         "rate_mean": rnd(d["iri_rate"].mean(), 4),
@@ -525,13 +633,13 @@ def attempt(d: pd.DataFrame) -> dict[str, object]:
     s = d[d["site"] == ATTEMPT_SITE].sort_values(["ac_in", "SHRP_ID"])
     rows = [
         {
-            "id": r.SHRP_ID,
-            "ac_in": rnd(r.ac_in, 1),
-            "treated_base_in": rnd(r.treated_base_in, 1),
-            "granular_base_in": rnd(r.granular_base_in, 1),
-            "rate": rnd(r.iri_rate, 3),
+            "id": r["SHRP_ID"],
+            "ac_in": rnd(r["ac_in"], 1),
+            "treated_base_in": rnd(r["treated_base_in"], 1),
+            "granular_base_in": rnd(r["granular_base_in"], 1),
+            "rate": rnd(r["iri_rate"], 3),
         }
-        for r in s.itertuples()
+        for r in s.to_dict("records")
     ]
     return {
         "site": ATTEMPT_SITE,
@@ -725,14 +833,14 @@ def importance(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     for tr, te in splits:
         rf = forest().fit(X[tr], y[tr])
         tr_fold.append(
-            permutation_importance(
-                rf, X[tr], y[tr], n_repeats=10, random_state=SEED
-            ).importances_mean
+            permutation_importance(rf, X[tr], y[tr], n_repeats=10, random_state=SEED)[
+                "importances_mean"
+            ]
         )
         te_fold.append(
-            permutation_importance(
-                rf, X[te], y[te], n_repeats=10, random_state=SEED
-            ).importances_mean
+            permutation_importance(rf, X[te], y[te], n_repeats=10, random_state=SEED)[
+                "importances_mean"
+            ]
         )
     tr_imp, te_imp = np.mean(tr_fold, axis=0), np.mean(te_fold, axis=0)
     order = np.argsort(-tr_imp)
@@ -937,7 +1045,9 @@ def verify(d: pd.DataFrame) -> dict[str, object]:
     diff = float(np.max(np.abs(predict_tree(ours, X) - ref.predict(X))))
     if diff >= 1e-12:
         raise ValueError(f"CART from scratch differs from scikit-learn by {diff}")
-    j, t = int(ours["feature"]), float(ours["threshold"])  # type: ignore[arg-type]
+    if "leaf" in ours:
+        raise ValueError("expected a root split for these sections")
+    j, t = ours["feature"], ours["threshold"]
     return {
         "max_abs_diff": float(f"{diff:.0e}") if diff > 0 else 0.0,
         "root_feature": NAMES[FEATURES[j]],
@@ -974,7 +1084,22 @@ def overfit(d: pd.DataFrame) -> tuple[dict[str, object], dict[str, float]]:
     return numbers, train
 
 
-def trace(d: pd.DataFrame) -> dict[str, object]:
+class Trace(TypedDict):
+    """Rounded contributions for publication and full precision for plotting."""
+
+    section: str
+    actual: float
+    pred: float
+    base: float
+    top: list[dict[str, str | float]]
+    rest: float
+    inputs: dict[str, float]
+    train_sections: int
+    train_states: int
+    _raw: dict
+
+
+def trace(d: pd.DataFrame) -> Trace:
     """The forest's prediction for one section and its exact Shapley values.
 
     Args:
@@ -1022,7 +1147,7 @@ def trace(d: pd.DataFrame) -> dict[str, object]:
     }
 
 
-def write_tex(tr: dict[str, object], out_dir: Path) -> Path:
+def write_tex(tr: Trace, out_dir: Path) -> Path:
     """Write the trace as LaTeX macros for the TikZ diagram, from the unrounded values.
 
     The section and state counts are those of the traced forest's training set (Kansas held
@@ -1036,8 +1161,6 @@ def write_tex(tr: dict[str, object], out_dir: Path) -> Path:
         The path of ``numbers.tex``.
     """
     raw = tr["_raw"]
-    if not isinstance(raw, dict):
-        raise TypeError("the trace has no unrounded values")
     macros = {
         "NSec": tex_num(tr["train_sections"]),
         "NStates": tex_num(tr["train_states"]),
@@ -1275,7 +1398,7 @@ def partition_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
 def terraces_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     """One depth-3 tree against the average of 300 such trees, in 3D: terraces against steps.
 
-    Like for like (q2 L08-D4): the bag's trees are grown exactly as the single tree (depth 3,
+    The bag's trees are grown exactly as the single tree (depth 3,
     at least 5 sections in a leaf), each on a bootstrap sample of the 360 sections, with both
     inputs tried at every split (bagging: with two inputs there is little to sample).
 
@@ -1292,8 +1415,8 @@ def terraces_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
         n_estimators=BAG_TREES, max_features=1.0, bootstrap=True, **SMALL_TREE,
         random_state=SEED, n_jobs=N_JOBS,
     ).fit(X, y)  # fmt: skip
-    f, i = np.meshgrid(np.linspace(*np.quantile(X[:, 0], [0.01, 0.99]), 71),
-                       np.linspace(*np.quantile(X[:, 1], [0.01, 0.99]), 71))  # fmt: skip
+    lo, hi = np.quantile(X, [0.01, 0.99], axis=0)
+    f, i = np.meshgrid(np.linspace(lo[0], hi[0], 71), np.linspace(lo[1], hi[1], 71))
     grid = np.column_stack([f.ravel(), i.ravel()])
     fig = plt.figure(figsize=aml_style.FULL)
     panels = (
@@ -1314,10 +1437,12 @@ def terraces_figure(d: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     fig.text(0.5, -0.06, "predicted IRI growth (m/km/yr), trained on all 360 sections", ha="center",
              fontsize=12, color=aml_style.MUTED)  # fmt: skip
     aml_style.save(fig, out_dir, "terraces")
-    return {
+    result: dict[str, object] = {
         name: {"peak": rnd(z.max(), 3), "levels": int(len(np.unique(np.round(z, 6))))}
         for name, z in surfaces.items()
-    } | {"bag_trees": BAG_TREES, "grid": int(f.size)}
+    }
+    result.update(bag_trees=BAG_TREES, grid=int(f.size))
+    return result
 
 
 def boosting_figure(d: pd.DataFrame, out_dir: Path) -> None:
@@ -1343,7 +1468,7 @@ def boosting_figure(d: pd.DataFrame, out_dir: Path) -> None:
     aml_style.save(fig, out_dir, "boosting")
 
 
-def waterfall_figure(tr: dict[str, object], out_dir: Path) -> None:
+def waterfall_figure(tr: Trace, out_dir: Path) -> None:
     """Exact Shapley values for Kansas 0105: from the average prediction to this one.
 
     Args:
@@ -1351,8 +1476,6 @@ def waterfall_figure(tr: dict[str, object], out_dir: Path) -> None:
         out_dir: The figure directory.
     """
     raw = tr["_raw"]
-    if not isinstance(raw, dict):
-        raise TypeError("the trace has no unrounded values")
     phi, base, pred, actual = raw["phi"], raw["base"], raw["pred"], raw["actual"]
     order = np.argsort(-np.abs(phi))
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
