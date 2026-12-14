@@ -22,7 +22,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -39,7 +39,16 @@ import aml_style
 import title_art
 from bridges import POOR, load_bridges
 from buildings import Portfolio, build_portfolio, load_bdg2
-from common import parse_out_dir, rmse, rnd, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    finite_float64,
+    parse_out_dir,
+    rmse,
+    rnd,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 from concrete import (
     FC,
     RAW_INPUTS,
@@ -146,12 +155,15 @@ def val_rmse(X: np.ndarray, y: np.ndarray, d: np.ndarray, k: int = K, folds: int
     Returns:
         RMSE of the out-of-fold predictions, MPa.
     """
+    if y.shape != (len(X),) or d.shape != y.shape:
+        raise ValueError("expected one strength and design ID per row")
+    y = finite_float64(y, "strength")
     pred = np.empty(len(y))
     for fit, val in GroupKFold(folds).split(X, y, groups=d):
         sc = StandardScaler().fit(X[fit])  # fit rows only
         knn = KNeighborsRegressor(k).fit(sc.transform(X[fit]), y[fit])
         pred[val] = knn.predict(sc.transform(X[val]))
-    return float(np.sqrt(np.mean((pred - y) ** 2)))  # written out, as on the slide
+    return rmse(pred, y)
 
 
 def search_one_split(
@@ -175,6 +187,8 @@ def search_one_split(
     """
     rng = np.random.default_rng(halves_seed)
     designs = np.unique(d[te])
+    if len(designs) < 2 or np.isin(d[tr], designs).any():
+        raise ValueError("each test half needs a design disjoint from training")
     rng.shuffle(designs)
     in_half1 = np.isin(d[te], designs[: len(designs) // 2])
     out = {name: np.empty(len(SUBSETS)) for name in ("val", "test", "half1", "half2")}
@@ -206,12 +220,22 @@ def search_all_splits(
     Returns:
         ``val``, ``test``, ``half1``, ``half2``: RMSE per split and input set, ``(REPEATS, 255)``.
     """
-    runs = Parallel(n_jobs=min(len(splits), N_JOBS))(
+    if not splits:
+        raise ValueError("expected at least one grouped split")
+    results = Parallel(n_jobs=min(len(splits), N_JOBS))(
         delayed(search_one_split)(X, y, d, tr, te, halves_seed=SEED + s)
         for s, (tr, te) in enumerate(splits)
     )
-    out = {name: np.stack([r[name] for r in runs]) for name in runs[0]}
-    assert all(v.shape == (len(splits), len(SUBSETS)) for v in out.values())
+    if results is None:
+        raise RuntimeError("the feature search returned no results")
+    runs = []
+    for run in results:
+        if run is None:
+            raise RuntimeError("missing feature search result")
+        runs.append(run)
+    out = {name: np.stack([r[name] for r in runs]) for name in ("val", "test", "half1", "half2")}
+    if any(v.shape != (len(splits), len(SUBSETS)) for v in out.values()):
+        raise ValueError("incomplete feature search")
     return out
 
 
@@ -438,7 +462,7 @@ def verify_listing(df: pd.DataFrame, X: np.ndarray, y: np.ndarray) -> dict[str, 
         Xc = X[:, list(cols)][tr]
         pipe = make_pipeline(StandardScaler(), KNeighborsRegressor(n_neighbors=K))
         ref = cross_val_predict(pipe, Xc, y[tr], groups=d[tr], cv=GroupKFold(FOLDS))
-        ref_rmse = rmse(ref, y[tr])
+        ref_rmse = rmse(np.asarray(ref), y[tr])
         worst = max(worst, abs(val_rmse(Xc, y[tr], d[tr]) - ref_rmse))
     if worst > 1e-12:
         raise ValueError(f"val_rmse differs from cross_val_predict by {worst} MPa")
@@ -579,7 +603,7 @@ class NewMaterial:
     delivered: float
     pred: np.ndarray
     away: np.ndarray
-    numbers: dict[str, object]
+    numbers: dict[str, float]
 
 
 def new_material(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, out_dir: Path) -> NewMaterial:
@@ -607,8 +631,10 @@ def new_material(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, out_dir: Path) 
     delivered = rmse(pred, y[away])
     mean_away = rmse(np.full(len(away), y[home].mean()), y[away])
     sc = StandardScaler().fit(X[home])
+    if not isinstance(sc.scale_, np.ndarray):
+        raise RuntimeError("missing training scales")
     fly_col = INPUTS.index("fly_ash")
-    out: dict[str, object] = {
+    out: dict[str, float] = {
         "home_tests": int(len(home)),
         "home_designs": int(len(np.unique(d[home]))),
         "away_tests": int(len(away)),
@@ -624,7 +650,7 @@ def new_material(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, out_dir: Path) 
     return NewMaterial(float(np.mean(promised)), delivered, pred, away, out)
 
 
-def new_material_figure(out: dict[str, object], mean_away: float, out_dir: Path) -> None:
+def new_material_figure(out: dict[str, float], mean_away: float, out_dir: Path) -> None:
     """Dot plot: validation's promise without fly ash against the error on fly-ash mixes.
 
     Args:
@@ -634,7 +660,7 @@ def new_material_figure(out: dict[str, object], mean_away: float, out_dir: Path)
     """
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     labels = ["validation:\nno fly ash", "new: mixes\nwith fly ash"]
-    vals = [float(out["promised"]), float(out["delivered"])]
+    vals = [out["promised"], out["delivered"]]
     pos = np.array([1, 0])
     ax.errorbar(
         vals[0],
@@ -692,7 +718,8 @@ def pooled_28d(
         y28.append(y[te][at28])
         rows28.append(te[at28])
     p, t, rows = np.concatenate(p28), np.concatenate(y28), np.concatenate(rows28)
-    assert p.shape == t.shape == rows.shape, (p.shape, t.shape, rows.shape)
+    if p.shape != t.shape or p.shape != rows.shape:
+        raise ValueError("28-day predictions, strengths and rows must align")
     return p, t, rows
 
 
@@ -758,7 +785,7 @@ def vote_mix(
     Returns:
         The chosen test and the slide's arithmetic.
     """
-    later = set(df["design"].iloc[list(LATER_EXAMPLE_ROWS)])
+    later = set(df["design"].to_numpy()[list(LATER_EXAMPLE_ROWS)])
     cand = pd.DataFrame(
         {
             "row": away,
@@ -770,12 +797,15 @@ def vote_mix(
     )
     cand = cand[(cand["age"] == 28) & ~cand["design"].isin(later)]
     cand = cand[(cand["pred"] - promised >= FC) & (cand["y"] < FC)]
-    assert len(cand), "no fly-ash test fits the vote's rule"
-    pick = cand.loc[((cand["pred"] - cand["y"]) - fly_rmse).abs().idxmin()]
-    r = df.iloc[int(pick["row"])]
+    if cand.empty:
+        raise ValueError("no fly-ash test fits the vote's rule")
+    winner = ((cand["pred"] - cand["y"]) - fly_rmse).abs().idxmin()
+    row = int(cand.at[winner, "row"])
+    pick = cand.loc[winner]
+    r = df.iloc[row]
     binder = float(r["cement"] + r["slag"] + r["fly_ash"])
     return {
-        "row": int(pick["row"]),
+        "row": row,
         "candidates": int(len(cand)),
         "pred": rnd(pick["pred"], 1),
         "y": rnd(pick["y"], 1),
@@ -830,14 +860,16 @@ def trace_design(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, honest: float) 
     """
     tr, te = grouped_splits(df)[0]
     pred, nbrs = knn_predict(X, y, tr, te)
-    later = set(df["design"].iloc[list(LATER_EXAMPLE_ROWS)])
+    later = set(df["design"].to_numpy()[list(LATER_EXAMPLE_ROWS)])
     d, age = df["design"].to_numpy(), df["age"].to_numpy()
     ok = (age[te] == 28) & ~np.isin(d[te], list(later)) & (pred >= FC) & (y[te] < FC)
     cand = np.flatnonzero(ok)
+    if not len(cand):
+        raise ValueError("no held-out design meets the example criteria")
     i = int(cand[np.argmin(np.abs((pred[cand] - y[te][cand]) - honest))])
     row = int(te[i])
     sc = StandardScaler().fit(X[tr])
-    z = sc.transform(X[[row]])[0]
+    z = np.asarray(sc.transform(X[[row]]))[0]
     r = df.iloc[row]
     binder = float(r["cement"] + r["slag"] + r["fly_ash"])
     nb = nbrs[i]
@@ -851,7 +883,7 @@ def trace_design(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, honest: float) 
         "wb": rnd(float(r["water"]) / binder, 2),
         "neighbor_strengths": [rnd(v, 1) for v in y[nb]],
         "neighbor_wb": [rnd(v, 2) for v in df["water"].to_numpy()[nb] / nb_binder],
-        "neighbor_ages": [int(a) for a in age[nb]],
+        "neighbor_ages": age[nb].astype(np.int64, casting="same_value").tolist(),
         "pred": rnd(pred[i], 1),
         "y": rnd(y[row], 1),
         "error": rnd(pred[i] - y[row], 1),
@@ -874,12 +906,20 @@ def trace_design(df: pd.DataFrame, X: np.ndarray, y: np.ndarray, honest: float) 
 # Tour of the datasets
 
 
+class DatasetCounts(TypedDict):
+    """Summary statistics for the three datasets used in the course tour."""
+
+    concrete: dict[str, float]
+    nbi: dict[str, int]
+    bdg2: dict[str, int]
+
+
 def tour(
     df: pd.DataFrame,
     nbi: pd.DataFrame,
     data: tuple[np.ndarray, np.ndarray, pd.DatetimeIndex, pd.DataFrame],
     portfolio: Portfolio,
-) -> dict[str, object]:
+) -> DatasetCounts:
     """Counts for the three datasets, read through the shared loaders.
 
     Bridges: ``bridges.load_bridges``, the bridge-year records with every input present, as
@@ -895,20 +935,21 @@ def tour(
     Returns:
         The counts per dataset.
     """
-    concrete = {
+    ages = df["age"].to_numpy().astype(np.int64, casting="same_value")
+    concrete: dict[str, float] = {
         "tests": int(len(df)),
         "mixes": int(df["mix"].nunique()),
         "designs": int(df["design"].nunique()),
         "ages": int(df["age"].nunique()),
-        "age_min": int(df["age"].min()),
-        "age_max": int(df["age"].max()),
+        "age_min": int(ages.min()),
+        "age_max": int(ages.max()),
         "tests_28d": int((df["age"] == 28).sum()),
         "strength_min": rnd(df["strength"].min(), 1),
         "strength_max": rnd(df["strength"].max(), 1),
     }
 
     per_year = nbi.groupby("nbi_year")["structure"].nunique()
-    bridges = {
+    bridges: dict[str, int] = {
         "records": int(len(nbi)),
         "bridges": int(nbi["structure"].nunique()),
         "counties": int(nbi["county"].nunique()),
@@ -917,7 +958,8 @@ def tour(
         "per_year_min": int(per_year.min()),
         "per_year_max": int(per_year.max()),
     }
-    assert (bridges["records"], bridges["bridges"]) == (131_851, 23_464), bridges
+    if (bridges["records"], bridges["bridges"]) != (131_851, 23_464):
+        raise ValueError(f"unexpected bridge counts: {bridges}")
 
     kwh, names, dates, meta = data
     buildings = {
@@ -930,7 +972,8 @@ def tour(
         "lecture4_buildings": int(len(portfolio.name)),
         "lecture4_sites": int(len(set(portfolio.site))),
     }
-    assert (buildings["lecture4_buildings"], buildings["lecture4_sites"]) == (1159, 15)
+    if (buildings["lecture4_buildings"], buildings["lecture4_sites"]) != (1159, 15):
+        raise ValueError(f"unexpected portfolio: {buildings}")
     return {"concrete": concrete, "nbi": bridges, "bdg2": buildings}
 
 
@@ -1021,7 +1064,7 @@ def margin_figure(
     landed = t[near]
     if landed.min() < BIN_START_MPA:
         raise ValueError(f"a strength in the band, {landed.min():.1f} MPa, is below the bins")
-    bins = np.arange(BIN_START_MPA, landed.max() + BIN_MPA, BIN_MPA)
+    bins = np.arange(BIN_START_MPA, landed.max() + BIN_MPA, BIN_MPA).tolist()
     if np.histogram(landed, bins=bins)[0].sum() != near.sum():
         raise ValueError("the margin histogram leaves out predictions in the band")
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
@@ -1177,6 +1220,10 @@ def expected_min(m: int, mean: float, sd: float) -> float:
     Returns:
         E[min], from the density of the minimum, m phi(x) S(x)^(m-1), S the survival function.
     """
+    if type(m) is not int or m < 1:
+        raise ValueError("expected a positive count of scores")
+    if sd < 0 or not np.isfinite([mean, sd]).all():
+        raise ValueError("expected finite parameters and nonnegative spread")
 
     def density_moment(x: float) -> float:
         """The integrand x f(x) of E[min] in standard units.
@@ -1187,7 +1234,7 @@ def expected_min(m: int, mean: float, sd: float) -> float:
         Returns:
             x times the density of the minimum of ``m`` standard normal scores at x.
         """
-        return x * m * stats.norm.pdf(x) * stats.norm.sf(x) ** (m - 1)
+        return float(x * m * stats.norm.pdf(x) * stats.norm.sf(x) ** (m - 1))
 
     return mean + sd * integrate.quad(density_moment, -12, 12, limit=200)[0]
 
@@ -1276,7 +1323,7 @@ def costs_figure(p: np.ndarray, t: np.ndarray, honest: float, out_dir: Path) -> 
 # Macros for the diagrams
 
 
-def tex_macros(trace: Trace, concrete: dict[str, object]) -> dict[str, str]:
+def tex_macros(trace: Trace, concrete: dict[str, float]) -> dict[str, str]:
     """The traced design and the concrete counts as LaTeX macros for the TikZ diagrams.
 
     Args:
@@ -1330,7 +1377,8 @@ def concrete_numbers(df: pd.DataFrame, out_dir: Path) -> tuple[dict[str, object]
     """
     X = df[list(INPUTS)].to_numpy(np.float64)
     y = df["strength"].to_numpy()
-    assert X.shape == (1030, 8), X.shape
+    if X.shape != (1030, 8):
+        raise ValueError(f"unexpected concrete data shape: {X.shape}")
     search = search_all_splits(X, y, df["design"].to_numpy(), grouped_splits(df))
     att = attempt_numbers(df, X, y, search)
     bf = baseline_and_floor(df)

@@ -461,25 +461,62 @@ def _(
         assert idx.shape == (len(te), K), idx.shape
         return knn.predict(Z_te), tr[idx]
 
-    def rmse(a: np.ndarray, b: np.ndarray) -> float:
-        """Root-mean-square difference of two arrays of one shape.
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
 
         Args:
-            a: Predictions.
-            b: Measured values, the same shape as ``a``.
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
 
         Returns:
-            The RMSE, in the units of ``b``.
+            A finite float64 array of the original shape.
 
         Raises:
-            ValueError: If the shapes differ (broadcasting would silently compare the wrong
-                pairs).
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
         """
-        if np.shape(a) != np.shape(b):
-            raise ValueError(f"shapes differ: {np.shape(a)} against {np.shape(b)}")
-        return float(np.sqrt(np.mean((a - b) ** 2)))
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
 
-    return grouped_splits, knn_predict, random_splits, rmse
+    def rmse(a: np.ndarray, b: np.ndarray) -> float:
+        """Root-mean-square difference of two arrays of the same shape.
+
+        Args:
+            a: Predictions (or any array).
+            b: Targets, the same shape as ``a``.
+
+        Returns:
+            sqrt(mean((a - b)^2)).
+
+        Raises:
+            TypeError: If the inputs are not real numeric arrays.
+            ValueError: If shapes differ, inputs are empty or non-finite, or integer
+                values would lose precision when converted for subtraction.
+            FloatingPointError: If arithmetic overflows.
+        """
+        x, y = np.asarray(a), np.asarray(b)
+        if x.shape != y.shape:
+            raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+        if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+            raise TypeError("RMSE requires real numbers")
+        if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("RMSE requires nonempty, finite inputs")
+        # Promote before subtraction. Unsigned differences and integer squares
+        # can wrap without a warning. Preserve the precision of trained models.
+        dtype = np.result_type(x, y, np.float32)
+        if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+            dtype = np.result_type(dtype, np.float64)
+        with np.errstate(over="raise", invalid="raise"):
+            left = x.astype(dtype, casting="same_value", copy=False)
+            right = y.astype(dtype, casting="same_value", copy=False)
+            error = left - right
+            return float(np.sqrt(np.mean(np.square(error))))
+
+    return grouped_splits, knn_predict, random_splits, rmse, finite_float64
 
 
 @app.cell
@@ -564,6 +601,8 @@ def _(
     _age = df["age"].to_numpy()
     _ok = (_age[_te] == 28) & ~np.isin(d[_te], list(_later)) & (_pred >= FC) & (y[_te] < FC)
     _cand = np.flatnonzero(_ok)
+    if not len(_cand):
+        raise ValueError("no held-out design meets the example criteria")
     _i = int(_cand[np.argmin(np.abs((_pred[_cand] - y[_te][_cand]) - round(honest_28, 1)))])
     _row = int(_te[_i])
     _z = StandardScaler().fit(X[_tr]).transform(X[[_row]])[0]
@@ -697,17 +736,20 @@ def _(mo):
 
 
 @app.cell
-def _(FOLDS, GroupKFold, KNeighborsRegressor, StandardScaler, np):
+def _(FOLDS, GroupKFold, KNeighborsRegressor, StandardScaler, np, rmse, finite_float64):
     def val_rmse(
         X: np.ndarray, y: np.ndarray, d: np.ndarray, k: int = 5, folds: int = FOLDS
     ) -> float:
         """RMSE over folds of whole designs; scaler fit inside."""
+        if y.shape != (len(X),) or d.shape != y.shape:
+            raise ValueError("expected one strength and design ID per row")
+        y = finite_float64(y, "strength")
         pred = np.empty(len(y))
         for fit, val in GroupKFold(folds).split(X, y, groups=d):
             sc = StandardScaler().fit(X[fit])  # fit rows only
             knn = KNeighborsRegressor(k).fit(sc.transform(X[fit]), y[fit])
             pred[val] = knn.predict(sc.transform(X[val]))
-        return float(np.sqrt(np.mean((pred - y) ** 2)))
+        return rmse(pred, y)
 
     return (val_rmse,)
 
@@ -780,6 +822,8 @@ def _(N_JOBS, Parallel, SEED, X, d, delayed, knn_predict, np, rmse, splits, subs
         """
         rng = np.random.default_rng(halves_seed)
         designs = np.unique(d[te])
+        if len(designs) < 2 or np.isin(d[tr], designs).any():
+            raise ValueError("each test half needs a design disjoint from training")
         rng.shuffle(designs)
         in_half1 = np.isin(d[te], designs[: len(designs) // 2])
         out = {name: np.empty(len(subsets)) for name in ("val", "test", "half1", "half2")}
@@ -1248,8 +1292,11 @@ def _(FC, LATER_EXAMPLE_ROWS, away, d, delivered, df, pd, pred_away, promised, y
     )
     _cand = _cand[(_cand["age"] == 28) & ~_cand["design"].isin(set(d[LATER_EXAMPLE_ROWS]))]
     _cand = _cand[(_cand["pred"] - round(promised, 1) >= FC) & (_cand["y"] < FC)]
-    _pick = _cand.loc[((_cand["pred"] - _cand["y"]) - delivered).abs().idxmin()]
-    _row = int(_pick["row"])
+    if _cand.empty:
+        raise ValueError("no fly-ash test fits the vote's rule")
+    _winner = ((_cand["pred"] - _cand["y"]) - delivered).abs().idxmin()
+    _row = int(_cand.at[_winner, "row"])
+    _pick = _cand.loc[_winner]
     _pred = round(float(_pick["pred"]), 1)
     # Slide "Vote: would you sign this mix?" and its notes.
     assert (_row, len(_cand)) == (922, 8)
