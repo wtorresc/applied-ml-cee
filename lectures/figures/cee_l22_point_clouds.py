@@ -48,14 +48,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from matplotlib.axes import Axes
 from matplotlib.patches import Polygon
+from mpl_toolkits.mplot3d import Axes3D
 from registration import CAPS, icp, kabsch
-from scipy.spatial import ConvexHull, cKDTree
+from scipy.spatial import ConvexHull, KDTree
 from scipy.spatial.transform import Rotation
 from sklearn.ensemble import HistGradientBoostingClassifier
 from torch import nn
@@ -63,7 +64,7 @@ from torch import nn
 import aml_style
 import craslab
 import title_art
-from common import parse_out_dir, seed_all, write_run_numbers
+from common import finite_float64, parse_out_dir, seed_all, write_run_numbers
 
 SEED = 22
 VOXEL = 0.03  # m: one point per voxel for labelling
@@ -153,6 +154,12 @@ class Cloud:
     room: np.ndarray
     eig: np.ndarray | None = None
 
+    def covariance_features(self) -> np.ndarray:
+        """Require six features per point for the models that use local geometry."""
+        if self.eig is None or self.eig.shape != (len(self.xyz), 6):
+            raise ValueError("compute six covariance features per point with with_eig()")
+        return self.eig
+
     def take(self, idx: np.ndarray) -> Cloud:
         """The points ``idx`` (their covariance features are not recomputed)."""
         eig = None if self.eig is None else self.eig[idx]
@@ -165,18 +172,18 @@ class Cloud:
 
 def voxel_first(xyz: np.ndarray, size: float) -> np.ndarray:
     """Indices of one point per voxel of side ``size`` (the first in file order), sorted."""
-    key = np.floor(xyz / size).astype(np.int64)
+    xyz = finite_float64(xyz, "point coordinates")
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(size) or size <= 0:
+        raise ValueError("expected 3D points and a positive finite voxel size")
+    with np.errstate(over="raise"):
+        key = np.floor(xyz / size).astype(np.int64, casting="same_value")
     _, first = np.unique(key, axis=0, return_index=True)
     return np.sort(first)
 
 
 def prepare(d: dict[str, np.ndarray], voxel: float | None) -> Cloud:
     """The sample, thinned to one point per voxel of side ``voxel`` (``None``: every point)."""
-    keep = (
-        np.arange(len(d["label"]))
-        if voxel is None
-        else voxel_first(d["xyz"].astype(np.float64), voxel)
-    )
+    keep = np.arange(len(d["label"])) if voxel is None else voxel_first(d["xyz"], voxel)
     xyz = d["xyz"][keep].astype(np.float64)
     feat = np.column_stack(
         [
@@ -194,14 +201,41 @@ def prepare(d: dict[str, np.ndarray], voxel: float | None) -> Cloud:
 def confusion(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
     """Confusion counts over the labelled points, rows true, columns predicted."""
     k = len(craslab.TARGETS)
-    m = y >= 0
-    return np.bincount(y[m] * k + pred[m], minlength=k * k).reshape(k, k)
+    if (
+        y.ndim != 1
+        or pred.shape != y.shape
+        or y.dtype.kind not in "iu"
+        or pred.dtype.kind not in "iu"
+    ):
+        raise ValueError("expected matching vectors of integer point labels")
+    if np.any(y < craslab.IGNORE) or np.any(y >= k):
+        raise ValueError("invalid reference class")
+    m = y != craslab.IGNORE
+    predicted = pred[m]
+    if np.any(predicted < 0) or np.any(predicted >= k):
+        raise ValueError("invalid prediction for a labelled point")
+    bins = y[m].astype(np.intp) * k + predicted.astype(np.intp)
+    return np.bincount(bins, minlength=k * k).reshape(k, k)
 
 
-def scores(cm: np.ndarray) -> dict[str, object]:
+class Scores(TypedDict):
+    """Point classification results for a fixed set of classes."""
+
+    iou: dict[str, float]
+    miou: float
+    accuracy: float
+
+
+def scores(cm: np.ndarray) -> Scores:
     """Per-class IoU (Lecture 16), their mean, and accuracy, from confusion counts."""
+    k = len(craslab.TARGETS)
+    if cm.shape != (k, k) or cm.dtype.kind not in "iu" or np.any(cm < 0) or not cm.any():
+        raise ValueError("expected nonnegative confusion counts with at least one labelled point")
+    cm = finite_float64(cm, "confusion counts")
     inter = np.diag(cm)
-    iou = inter / np.maximum(cm.sum(0) + cm.sum(1) - inter, 1)
+    union = cm.sum(0) + cm.sum(1) - inter
+    # Keep the same six classes in every room. An absent class contributes zero.
+    iou = np.divide(inter, union, out=np.zeros(k), where=union > 0)
     return {
         "iou": dict(zip(craslab.TARGETS, iou.tolist(), strict=True)),
         "miou": float(iou.mean()),
@@ -210,6 +244,11 @@ def scores(cm: np.ndarray) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------- baselines
+
+
+def point_index(xyz: np.ndarray) -> KDTree:
+    """Preserve the original leaf size and hence tie order at equidistant points."""
+    return KDTree(xyz, leafsize=16)
 
 
 def eigen_features(xyz: np.ndarray, k: int = K_EIG) -> np.ndarray:
@@ -222,7 +261,16 @@ def eigen_features(xyz: np.ndarray, k: int = K_EIG) -> np.ndarray:
     Returns:
         Features, shape (n, 6).
     """
-    _, nb = cKDTree(xyz).query(xyz, k=k, workers=-1)  # (n, k)
+    xyz = finite_float64(xyz, "point coordinates")
+    if (
+        xyz.ndim != 2
+        or xyz.shape[1] != 3
+        or not isinstance(k, (int, np.integer))
+        or not 3 <= k <= len(xyz)
+    ):
+        raise ValueError("expected at least three 3D neighbours and no more than the scan size")
+    _, nb = point_index(xyz).query(xyz, k=k, workers=-1)  # (n, k)
+    nb = np.asarray(nb)
     out = np.empty((len(xyz), 6))
     step = 200_000
     for s in range(0, len(xyz), step):
@@ -245,7 +293,7 @@ def eigen_features(xyz: np.ndarray, k: int = K_EIG) -> np.ndarray:
 
 def tree_inputs(c: Cloud) -> np.ndarray:
     """The trees' inputs: height, the six covariance features, colour, intensity."""
-    return np.column_stack([c.feat[:, 2], c.eig, c.feat[:, 3:]])
+    return np.column_stack([c.feat[:, 2], c.covariance_features(), c.feat[:, 3:]])
 
 
 def height_lookup(train: Cloud, test: Cloud) -> np.ndarray:
@@ -270,7 +318,7 @@ def fit_trees(
     (stratified, drawn with ``SEED``) and stops after 10 rounds without a lower loss on them.
 
     Args:
-        x: Inputs, (n, 15).
+        x: Height, six covariance features, RGB and intensity, shape (n, 11).
         y: Targets, (n,), ``craslab.IGNORE`` for unlabelled points.
         rng: The labelling stage's generator; it makes the old ``TREE_DRAW`` draw (unused).
 
@@ -284,7 +332,8 @@ def fit_trees(
         learning_rate=0.1,
         max_iter=TREE_ROUNDS,
         max_leaf_nodes=31,
-        early_stopping=True,
+        # The estimator accepts booleans as well as "auto", despite the str annotation.
+        early_stopping=True,  # pyright: ignore[reportArgumentType]
         validation_fraction=0.1,
         n_iter_no_change=10,
         random_state=SEED,
@@ -362,11 +411,18 @@ def blocks(c: Cloud, mask: np.ndarray, stride: float, min_points: int = 1) -> li
 
     With ``stride = BLOCK`` the columns tile the points: each point is in exactly one.
     """
+    if mask.shape != (len(c.xyz),) or mask.dtype != bool or not mask.any():
+        raise ValueError("expected a nonempty point selection with one boolean per point")
+    if not np.isfinite(stride) or stride <= 0 or min_points < 1:
+        raise ValueError("expected a positive stride and minimum point count")
+    ratio = BLOCK / stride
+    if not ratio.is_integer() or ratio < 1:
+        raise ValueError("stride must divide the column width")
+    n_over = int(ratio)
     idx = np.flatnonzero(mask)
     p = c.xyz[idx, :2]
     lo = p.min(0)
-    cells = np.floor((p - lo) / stride).astype(np.int64)  # the cell each point starts in
-    n_over = int(round(BLOCK / stride))  # columns overlapping a cell, per axis
+    cells = np.floor((p - lo) / stride).astype(np.int64, casting="same_value")
     out = []
     for cx in range(cells[:, 0].max() + 1):
         for cy in range(cells[:, 1].max() + 1):
@@ -389,9 +445,18 @@ def columns(
 
     With ``n_in = 13`` the six covariance features follow the seven of ``Cloud.feat``.
     """
-    f = c.feat if n_in == 7 else np.hstack([c.feat, c.eig.astype(np.float32)])
-    x = np.stack([f[p] for p in picks])  # (B, NPTS, n_in)
-    assert x.shape[2] == n_in, x.shape
+    if n_in not in (7, 13) or not bl or len(bl) != len(picks):
+        raise ValueError("expected 7 or 13 inputs and one selection per block")
+    # Gather the batch before reducing precision. A scan can have millions of points.
+    indices = np.stack(picks)
+    if indices.ndim != 2 or indices.dtype.kind not in "iu" or not indices.size:
+        raise ValueError("expected a nonempty matrix of integer point indices")
+    if np.any(indices < 0) or np.any(indices >= len(c.xyz)):
+        raise ValueError("point index outside the scan")
+    x = c.feat[indices]
+    if n_in == 13:
+        local = c.covariance_features()[indices].astype(np.float32)
+        x = np.concatenate((x, local), axis=-1)
     x[:, :, :2] -= np.stack([b.centre for b in bl])[:, None].astype(np.float32)
     return torch.from_numpy(x).to(device)
 
@@ -408,14 +473,16 @@ def augment(x: torch.Tensor, rng: np.random.Generator) -> torch.Tensor:
 
 def train_pointnet(
     c: Cloud, train_blocks: list[Block], *, global_feature: bool, n_in: int, device: str
-) -> tuple[PointNet, dict[str, object]]:
+) -> tuple[PointNet, dict[str, float]]:
     """Train from scratch: AdamW, cosine schedule over ``EPOCHS``, random points each epoch."""
     torch.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
     model = PointNet(n_in=n_in, global_feature=global_feature).to(device)
     opt = torch.optim.AdamW(model.parameters(), LR, weight_decay=WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, EPOCHS)
-    curve = []
+    if not train_blocks or EPOCHS < 1:
+        raise ValueError("training requires blocks and at least one epoch")
+    final_loss = 0.0
     t0 = time.perf_counter()
     for _ in range(EPOCHS):
         model.train()
@@ -431,15 +498,15 @@ def train_pointnet(
                 y.reshape(-1),
                 ignore_index=craslab.IGNORE,
             )
+            if not torch.isfinite(loss):
+                raise FloatingPointError("nonfinite training loss, check block labels")
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             total, n = total + loss.item(), n + 1
         sched.step()
-        curve.append(total / n)
-    info = {"curve": curve, "seconds": time.perf_counter() - t0}
-    info["parameters"] = sum(p.numel() for p in model.parameters())
-    return model, info
+        final_loss = total / n
+    return model, {"seconds": time.perf_counter() - t0, "final_loss": final_loss}
 
 
 @torch.no_grad()
@@ -449,7 +516,8 @@ def predict_pointnet(
     """Label every point of the tiling columns ``bl``.
 
     Each column's points, shuffled, go through in sets of ``NPTS``, the last set filled up with
-    repeats of its own column's points.
+    repeats of its own column's points. If a point appears in two sets, use the final
+    set's prediction. Its neighbours can change the global feature.
 
     Returns:
         Predicted target per point of ``c`` (-1 where no column covers it).
@@ -464,7 +532,10 @@ def predict_pointnet(
         sets = pad.reshape(-1, NPTS)
         x = columns(c, [b] * len(sets), list(sets), device, model.n_in)
         out = model(x).argmax(-1).cpu().numpy()
-        pred[sets.ravel()] = out.ravel()
+        # A point sampled again in the final set can have a different global feature.
+        # Keep the last prediction explicitly, with one assignment per original point.
+        ids, reverse = np.unique(pad[::-1], return_index=True)
+        pred[ids] = out.ravel()[::-1][reverse]
     return pred
 
 
@@ -519,9 +590,9 @@ def registration_checks(scan: np.ndarray) -> dict[str, float]:
     p = scan[rng.choice(len(scan), 1000, replace=False)]
     r, t = kabsch(p, p @ r0.T + t0)
     pc = p - p.mean(0)
-    r_sp, _ = Rotation.align_vectors(pc @ r0.T, pc)  # SciPy: R minimising |a - R b|
+    r_sp = Rotation.align_vectors(pc @ r0.T, pc)[0]  # SciPy: R minimising |a - R b|
     moved = scan @ r0.T + t0
-    r_i, t_i, hist = icp(scan, cKDTree(moved), moved, np.eye(3), np.zeros(3))
+    r_i, t_i, hist = icp(scan, point_index(moved), moved, np.eye(3), np.zeros(3))
     return {
         "kabsch_vs_scipy": float(np.abs(r - r_sp.as_matrix()).max()),
         "kabsch_vs_truth": float(max(np.abs(r - r0).max(), np.abs(t - t0).max())),
@@ -550,8 +621,18 @@ def coarse_start(scan: np.ndarray, bim: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------- figures
 
 
-def _scatter3(ax: Axes, p: np.ndarray, color: object, s: float = 1.0, alpha: float = 0.6) -> None:
-    ax.scatter(p[:, 0], p[:, 1], p[:, 2], c=color, s=s, alpha=alpha, linewidths=0, depthshade=False)
+def _scatter3(ax: Axes3D, p: np.ndarray, color: str, size: float) -> None:
+    """Plot continuous heights even though Matplotlib annotates zs and s as integers."""
+    ax.scatter(
+        p[:, 0],
+        p[:, 1],
+        zs=p[:, 2],  # pyright: ignore[reportArgumentType]
+        c=color,
+        s=size,  # pyright: ignore[reportArgumentType]
+        alpha=0.6,
+        linewidths=0,
+        depthshade=False,
+    )
 
 
 def picture(
@@ -576,7 +657,7 @@ def picture(
         ax.set_zlabel("height, m")
         if name == "picture_3":
             for k, nm in enumerate(craslab.TARGETS):
-                ax.scatter([], [], [], c=CLASS_COLORS[k], s=30, label=nm)
+                ax.scatter([], [], c=CLASS_COLORS[k], s=30, label=nm)
             ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), frameon=False, fontsize=10)
         aml_style.save(fig, out_dir, name)
 
@@ -835,9 +916,19 @@ def title_art_figure(out_dir: Path) -> None:
 # ---------------------------------------------------------------- stages
 
 
-def fold(
-    c: Cloud, xt: np.ndarray, r: int, rng: np.random.Generator, device: str
-) -> dict[str, object]:
+class FoldResult(TypedDict):
+    """Outputs of one held-out room, including the network used for the illustration."""
+
+    preds: dict[str, np.ndarray]
+    sparse: dict[str, np.ndarray]
+    training: dict[str, dict[str, float]]
+    tree_rounds: int
+    sizes: dict[str, list[int]]
+    model: PointNet
+    test_bl: list[Block]
+
+
+def fold(c: Cloud, xt: np.ndarray, r: int, rng: np.random.Generator, device: str) -> FoldResult:
     """One leave-one-room-out fold: room ``r`` labelled by every method, trained on the others.
 
     Then the sparser-scan test: ``SPARSE`` of the room's points, their covariance features
@@ -867,12 +958,11 @@ def fold(
     models: dict[str, PointNet] = {}
     training = {}
     for name, (glob, n_in) in NETS.items():
-        models[name], info = train_pointnet(
+        models[name], training[name] = train_pointnet(
             c, train_bl, global_feature=glob, n_in=n_in, device=device
         )
         preds[name] = predict_pointnet(models[name], c, test_bl, device)[te]
         assert (preds[name] >= 0).all()
-        training[name] = {"seconds": info["seconds"], "final_loss": info["curve"][-1]}
     thin = np.sort(rng.choice(np.flatnonzero(te), int(SPARSE * te.sum()), replace=False))
     ct = c.take(thin).with_eig()
     ct_bl = blocks(ct, np.ones(len(thin), bool), BLOCK)
@@ -1112,7 +1202,7 @@ def registration_stage(c_full: Cloud, pn_pred: np.ndarray, c: Cloud, out_dir: Pa
     t0 = time.perf_counter()
     els = craslab.bim_elements()
     bim = bim_cloud(els, BIM_SPACING, SEED)
-    tree = cKDTree(bim["xyz"])
+    tree = point_index(bim["xyz"])
     n_bim = len(bim["xyz"])
     log(f"  model meshed: {len(els)} elements, {n_bim:,} points ({time.perf_counter() - t0:.0f} s)")
     out: dict[str, object] = {"elements": len(els), "bim_points": len(bim["xyz"])}
@@ -1185,7 +1275,7 @@ def pn_pred_on(target: Cloud, source: Cloud, pred: np.ndarray) -> np.ndarray:
 
     Each point takes the label of the nearest point of ``source``.
     """
-    _, idx = cKDTree(source.xyz).query(target.xyz, workers=-1)
+    _, idx = point_index(source.xyz).query(target.xyz, workers=-1)
     return pred[idx]
 
 
@@ -1213,7 +1303,7 @@ def compare_stage(
     """
     t0 = time.perf_counter()
     scan = c_full.xyz @ r.T + t  # the whole 2% sample, in the model's frame
-    scan_tree = cKDTree(scan)
+    scan_tree = point_index(scan)
     rng = np.random.default_rng(SEED)
     cov: dict[str, list[float]] = {}
     rows = []
@@ -1228,7 +1318,7 @@ def compare_stage(
         )
     log(f"  coverage ({time.perf_counter() - t0:.0f} s)")
     fine = bim_cloud(els, DEV_SPACING, SEED + 1)
-    near, idx = cKDTree(fine["xyz"]).query(scan, workers=-1)
+    near, idx = point_index(fine["xyz"]).query(scan, workers=-1)
     dev = np.abs(
         np.einsum("ij,ij->i", scan - fine["xyz"][idx], fine["normal"][idx])
     )  # to the plane

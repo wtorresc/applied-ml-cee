@@ -97,7 +97,7 @@ def _():
     import numpy as np
     import torch
     from matplotlib.patches import Polygon
-    from scipy.spatial import ConvexHull, cKDTree
+    from scipy.spatial import ConvexHull, KDTree
     from scipy.spatial.transform import Rotation
     from sklearn.ensemble import HistGradientBoostingClassifier
     from torch import nn
@@ -169,6 +169,10 @@ def _():
         "IfcWindow": "window",
         "IfcStairFlight": "stair",
     }
+
+    def point_index(xyz: np.ndarray) -> KDTree:
+        """Preserve the original leaf size and hence tie order at equidistant points."""
+        return KDTree(xyz, leafsize=16)
 
     # The setting, chosen here or by the environment variable L22_SETTING, whatever the device:
     # - "slides": the five folds, 100 epochs each: every number on the slides;
@@ -309,7 +313,7 @@ def _():
         VERTICAL,
         VOXEL,
         WEIGHT_DECAY,
-        cKDTree,
+        point_index,
         copy,
         dataclass,
         ifcopenshell,
@@ -491,6 +495,10 @@ def _(ROOT, json, np):
         lut[0] = IGNORE
         for name in TARGETS[:-1]:
             lut[CLASSES.index(name)] = TARGETS.index(name)
+        if label.ndim != 1 or label.dtype.kind not in "iu":
+            raise ValueError("expected a vector of integer label codes")
+        if np.any(label < 0) or np.any(label >= len(lut)):
+            raise ValueError("unknown scan label code")
         return lut[label]
 
     def room_of(xyz: np.ndarray) -> np.ndarray:
@@ -562,7 +570,7 @@ def _(ROOT, json, np):
 
 
 @app.cell
-def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of):
+def _(BLOCK, FLOOR_Z, IGNORE, K_EIG, TARGETS, point_index, dataclass, np, room_of, target_of):
     @dataclass(frozen=True)
     class Cloud:
         """The thinned scan.
@@ -582,6 +590,12 @@ def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of
         room: np.ndarray
         eig: np.ndarray | None = None
 
+        def covariance_features(self) -> np.ndarray:
+            """Require six features per point for the models that use local geometry."""
+            if self.eig is None or self.eig.shape != (len(self.xyz), 6):
+                raise ValueError("compute six covariance features per point with with_eig()")
+            return self.eig
+
         def take(self, idx: np.ndarray) -> "Cloud":
             """The points ``idx`` (their covariance features are not recomputed)."""
             eig = None if self.eig is None else self.eig[idx]
@@ -591,19 +605,40 @@ def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of
             """The same points, with covariance features computed among themselves."""
             return Cloud(self.xyz, self.feat, self.y, self.room, eigen_features(self.xyz))
 
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
     def voxel_first(xyz: np.ndarray, size: float) -> np.ndarray:
         """Indices of one point per voxel of side ``size`` (the first in file order), sorted."""
-        key = np.floor(xyz / size).astype(np.int64)
+        xyz = finite_float64(xyz, "point coordinates")
+        if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(size) or size <= 0:
+            raise ValueError("expected 3D points and a positive finite voxel size")
+        with np.errstate(over="raise"):
+            key = np.floor(xyz / size).astype(np.int64, casting="same_value")
         _, first = np.unique(key, axis=0, return_index=True)
         return np.sort(first)
 
     def prepare(d: dict[str, np.ndarray], voxel: float | None) -> Cloud:
         """The sample, thinned to one point per voxel of side ``voxel`` (``None``: every point)."""
-        keep = (
-            np.arange(len(d["label"]))
-            if voxel is None
-            else voxel_first(d["xyz"].astype(np.float64), voxel)
-        )
+        keep = np.arange(len(d["label"])) if voxel is None else voxel_first(d["xyz"], voxel)
         xyz = d["xyz"][keep].astype(np.float64)
         feat = np.column_stack(
             [
@@ -622,19 +657,29 @@ def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of
 
         With the eigenvalues l1 >= l2 >= l3 of the neighbourhood's covariance and n the
         eigenvector of l3 (the local normal): linearity (l1 - l2)/l1, planarity (l2 - l3)/l1,
-        scattering l3/l1, verticality 1 - |n_z|, size sqrt(l1), and the neighbourhood's height
-        range.
+        scattering l3/l1, verticality 1 - |n_z|, size sqrt(l1), and the neighbourhood's height range.
 
         Returns:
             Features, shape (n, 6).
         """
-        _, nb = cKDTree(xyz).query(xyz, k=k, workers=-1)  # (n, k)
+        xyz = finite_float64(xyz, "point coordinates")
+        if (
+            xyz.ndim != 2
+            or xyz.shape[1] != 3
+            or not isinstance(k, (int, np.integer))
+            or not 3 <= k <= len(xyz)
+        ):
+            raise ValueError("expected at least three 3D neighbours and no more than the scan size")
+        _, nb = point_index(xyz).query(xyz, k=k, workers=-1)  # (n, k)
+        nb = np.asarray(nb)
         out = np.empty((len(xyz), 6))
         step = 200_000
         for s in range(0, len(xyz), step):
             p = xyz[nb[s : s + step]]  # (b, k, 3)
             c = p - p.mean(1, keepdims=True)
-            w, v = np.linalg.eigh(np.einsum("bki,bkj->bij", c, c) / k)  # ascending
+            w, v = np.linalg.eigh(
+                np.einsum("bki,bkj->bij", c, c) / k
+            )  # ascending; (b, 3), (b, 3, 3)
             l3, l2, l1 = w[:, 0], w[:, 1], w[:, 2] + 1e-12
             out[s : s + step] = np.column_stack(
                 [
@@ -650,18 +695,39 @@ def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of
 
     def tree_inputs(c: Cloud) -> np.ndarray:
         """The trees' inputs: height, the six covariance features, colour, intensity."""
-        return np.column_stack([c.feat[:, 2], c.eig, c.feat[:, 3:]])
+        return np.column_stack([c.feat[:, 2], c.covariance_features(), c.feat[:, 3:]])
 
     def confusion(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
         """Confusion counts over the labelled points, rows true, columns predicted."""
         k = len(TARGETS)
-        m = y >= 0
-        return np.bincount(y[m] * k + pred[m], minlength=k * k).reshape(k, k)
+        if (
+            y.ndim != 1
+            or pred.shape != y.shape
+            or y.dtype.kind not in "iu"
+            or pred.dtype.kind not in "iu"
+        ):
+            raise ValueError("expected matching vectors of integer point labels")
+        if np.any(y < IGNORE) or np.any(y >= k):
+            raise ValueError("invalid reference class")
+        m = y != IGNORE
+        predicted = pred[m]
+        if np.any(predicted < 0) or np.any(predicted >= k):
+            raise ValueError("invalid prediction for a labelled point")
+        bins = y[m].astype(np.intp) * k + predicted.astype(np.intp)
+        return np.bincount(bins, minlength=k * k).reshape(k, k)
 
     def scores(cm: np.ndarray) -> dict[str, object]:
         """Per-class IoU (Lecture 16), their mean, and accuracy, from confusion counts."""
+        k = len(TARGETS)
+        if cm.shape != (k, k) or cm.dtype.kind not in "iu" or np.any(cm < 0) or not cm.any():
+            raise ValueError(
+                "expected nonnegative confusion counts with at least one labelled point"
+            )
+        cm = finite_float64(cm, "confusion counts")
         inter = np.diag(cm)
-        iou = inter / np.maximum(cm.sum(0) + cm.sum(1) - inter, 1)
+        union = cm.sum(0) + cm.sum(1) - inter
+        # Keep the same six classes in every room. An absent class contributes zero.
+        iou = np.divide(inter, union, out=np.zeros(k), where=union > 0)
         return {
             "iou": dict(zip(TARGETS, iou.tolist(), strict=True)),
             "miou": float(iou.mean()),
@@ -680,11 +746,18 @@ def _(BLOCK, FLOOR_Z, K_EIG, TARGETS, cKDTree, dataclass, np, room_of, target_of
 
         With ``stride = BLOCK`` the columns tile the points: each point is in exactly one.
         """
+        if mask.shape != (len(c.xyz),) or mask.dtype != bool or not mask.any():
+            raise ValueError("expected a nonempty point selection with one boolean per point")
+        if not np.isfinite(stride) or stride <= 0 or min_points < 1:
+            raise ValueError("expected a positive stride and minimum point count")
+        ratio = BLOCK / stride
+        if not ratio.is_integer() or ratio < 1:
+            raise ValueError("stride must divide the column width")
+        n_over = int(ratio)
         idx = np.flatnonzero(mask)
         p = c.xyz[idx, :2]
         lo = p.min(0)
-        cells = np.floor((p - lo) / stride).astype(np.int64)  # the cell each point starts in
-        n_over = int(round(BLOCK / stride))  # columns overlapping a cell, per axis
+        cells = np.floor((p - lo) / stride).astype(np.int64, casting="same_value")
         out = []
         for cx in range(cells[:, 0].max() + 1):
             for cy in range(cells[:, 1].max() + 1):
@@ -1137,11 +1210,11 @@ def _(mo):
 
 
 @app.cell
-def _(K_EIG, SEED, TARGETS, c, cKDTree, mo, np, pick):
+def _(K_EIG, SEED, TARGETS, c, point_index, mo, np, pick):
     # The vectorized features against np.cov and eigh, one point at a time, for 20 points
     _rng = np.random.default_rng(SEED)
     _some = _rng.choice(len(c.y), 20, replace=False)
-    _, _nb = cKDTree(c.xyz).query(c.xyz[_some], k=K_EIG, workers=-1)
+    _, _nb = point_index(c.xyz).query(c.xyz[_some], k=K_EIG, workers=-1)
     for _i, _j in enumerate(_some):
         _w, _v = np.linalg.eigh(np.cov(c.xyz[_nb[_i]].T, bias=True))
         _l3, _l2, _l1 = _w
@@ -1200,7 +1273,7 @@ def _(HEIGHT_BIN, HistGradientBoostingClassifier, SEED, TARGETS, TREE_DRAW, TREE
         on them.
 
         Args:
-            x: Inputs, (n, 15).
+            x: Height, six covariance features, RGB and intensity, shape (n, 11).
             y: Targets, (n,), -1 for unlabelled points.
             rng: The labelling's generator; it makes the old ``TREE_DRAW`` draw (unused).
 
@@ -1262,7 +1335,7 @@ def _(mo):
 
 
 @app.cell
-def _(CAPS, ICP_ITERS, KNOWN_SHIFT, KNOWN_TURN, Rotation, SEED, cKDTree, np):
+def _(CAPS, ICP_ITERS, KNOWN_SHIFT, KNOWN_TURN, Rotation, SEED, point_index, np):
     def kabsch(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The rotation and shift that best move points ``p`` onto ``q`` (least squares, SVD).
 
@@ -1353,7 +1426,7 @@ def _(CAPS, ICP_ITERS, KNOWN_SHIFT, KNOWN_TURN, Rotation, SEED, cKDTree, np):
         pc = p - p.mean(0)
         r_sp, _ = Rotation.align_vectors(pc @ r0.T, pc)  # SciPy: R minimising |a - R b|
         moved = scan @ r0.T + t0
-        r_i, t_i, hist = icp(scan, cKDTree(moved), moved, np.eye(3), np.zeros(3))
+        r_i, t_i, hist = icp(scan, point_index(moved), moved, np.eye(3), np.zeros(3))
         return {
             "kabsch_vs_scipy": float(np.abs(r - r_sp.as_matrix()).max()),
             "kabsch_vs_truth": float(max(np.abs(r - r0).max(), np.abs(t - t0).max())),
@@ -1396,25 +1469,31 @@ def _(mo):
 
     ### Leave one room out
 
-    Each of the five rooms is labelled by models trained on the other four: what a new building
-    asks of them. The network reads columns of 1.5 m: in training, columns every 0.75 m (they
-    overlap; columns of fewer than 200 points are skipped), with 4,096 of each column's points
-    drawn afresh every epoch, each column turned by a random angle about the vertical and
-    mirrored half the time (walls run every way in a new building). In testing the columns tile
-    the room, so each point is labelled once; a column's points go through in sets of 4,096, the
-    last set filled with repeats of its own points. Training: AdamW (rate 0.001, weight decay
-    0.01), batches of 16 columns, a cosine schedule to zero over 100 epochs, cross-entropy over
-    the labelled points; the final network is used (no early stopping). The trees learn from
-    every labelled point of the four training rooms, as the networks do, and stop early on a
-    held-out tenth of them.
+    We hold out one room at a time and train on labelled points in the other four.
+    The training columns are 1.5 m wide and spaced 0.75 m apart. We skip columns
+    with fewer than 200 points. Each epoch we draw 4,096 points per column, rotate
+    the column about the vertical axis and mirror it with probability one half.
 
-    PointNet's settings were fixed before these runs, on one earlier run that held out room 110
-    and validated on room 111 (the figure script's record). Both rooms are test rooms here, so
-    their scores reuse the rooms that chose the settings: a small reuse, stated rather than
-    hidden.
+    Test columns tile the room. We divide each column into sets of 4,096 points and
+    fill the last set with points sampled from that column. When a point appears in
+    more than one set, we keep its last prediction and score it once.
 
-    The scores: intersection over union per class (Lecture 16), pooled over the five held-out
-    rooms (the confusion counts summed, then the IoU), and their mean.
+    The networks use AdamW (learning rate 0.001, weight decay 0.01), batches of 16
+    columns, a cosine schedule to zero and cross-entropy on labelled points. We use
+    the final epoch, 100 for the full run or 2 for the reduced exercise. The trees
+    reserve a tenth of the labelled training points for early stopping.
+
+    For each class we sum confusion counts over the held-out rooms before taking
+    intersection over union (Lecture 16). The room averages keep all six classes.
+    A class absent from both truth and predictions contributes zero.
+
+    **What the split tests.** In earlier development we held out room 110 and
+    validated on room 111. Both appear in the comparison, so we lack an independent
+    test of those model choices. The covariance features also use geometry across
+    room boundaries. In the full scan after thinning, 26,919 of 1,577,190 points
+    (1.71%) have at least one point from another room among their 24 neighbours.
+    This measures how well we can label more rooms in this building. Testing
+    transfer to another building would require a separate scan.
     """)
     return
 
@@ -1439,9 +1518,18 @@ def _(
 
         With ``n_in = 13`` the six covariance features follow the seven of ``Cloud.feat``.
         """
-        f = c.feat if n_in == 7 else np.hstack([c.feat, c.eig.astype(np.float32)])
-        x = np.stack([f[p] for p in picks])  # (B, NPTS, n_in)
-        assert x.shape[2] == n_in, x.shape
+        if n_in not in (7, 13) or not bl or len(bl) != len(picks):
+            raise ValueError("expected 7 or 13 inputs and one selection per block")
+        # Gather the batch before reducing precision. A scan can have millions of points.
+        indices = np.stack(picks)
+        if indices.ndim != 2 or indices.dtype.kind not in "iu" or not indices.size:
+            raise ValueError("expected a nonempty matrix of integer point indices")
+        if np.any(indices < 0) or np.any(indices >= len(c.xyz)):
+            raise ValueError("point index outside the scan")
+        x = c.feat[indices]
+        if n_in == 13:
+            local = c.covariance_features()[indices].astype(np.float32)
+            x = np.concatenate((x, local), axis=-1)
         x[:, :, :2] -= np.stack([b.centre for b in bl])[:, None].astype(np.float32)
         return torch.from_numpy(x).to(device)
 
@@ -1481,6 +1569,8 @@ def _(
                 loss = nn.functional.cross_entropy(
                     model(x).reshape(-1, len(TARGETS)), y.reshape(-1), ignore_index=-1
                 )
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("nonfinite training loss, check block labels")
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
@@ -1488,7 +1578,6 @@ def _(
             sched.step()
             curve.append(total / n)
         info = {"curve": curve, "seconds": time.perf_counter() - t0}
-        info["parameters"] = sum(p.numel() for p in model.parameters())
         return model, info
 
     def predict_pointnet(model, c, bl: list, device: str, seed: int = SEED) -> np.ndarray:
@@ -1511,7 +1600,9 @@ def _(
                 sets = pad.reshape(-1, NPTS)
                 x = columns(c, [b] * len(sets), list(sets), device, model.n_in)
                 out = model(x).argmax(-1).cpu().numpy()
-                pred[sets.ravel()] = out.ravel()
+                # Keep the last prediction when a point occurs in two different sets.
+                ids, reverse = np.unique(pad[::-1], return_index=True)
+                pred[ids] = out.ravel()[::-1][reverse]
         return pred
 
     def pointnet_checks(model, c, b, device: str) -> dict[str, object]:
@@ -1578,7 +1669,7 @@ def _(
     _pooled = {_n: np.zeros((6, 6), np.int64) for _n in method_names}
     _sparse = {_n: np.zeros((6, 6), np.int64) for _n in learned}
     per_room = {_n: {} for _n in method_names}  # mean IoU per held-out room
-    train_info = {_n: {} for _n in NETS}  # per room: loss curve, seconds, weights
+    train_info = {_n: {} for _n in NETS}  # per room: loss curve and seconds
     tree_iters = {}
     _sizes = {"test": [], "sparse": [], "train": []}  # points per column
     pn_pred = np.full(len(c.y), -1)  # PointNet's out-of-room labels, every point
@@ -2228,11 +2319,11 @@ def _(BIM_TYPES, IFC, dataclass, ifcopenshell, np, os):
 
 
 @app.cell
-def _(BIM_SPACING, IFC_NAMES, SEED, bim_cloud, bim_elements, cKDTree, np, time):
+def _(BIM_SPACING, IFC_NAMES, SEED, bim_cloud, bim_elements, point_index, np, time):
     _t0 = time.perf_counter()
     els = bim_elements()
     bim = bim_cloud(els, BIM_SPACING, SEED)
-    bim_tree = cKDTree(bim["xyz"])
+    bim_tree = point_index(bim["xyz"])
     _types = {}
     for _e in els:
         _types[IFC_NAMES[_e.ifc_type]] = _types.get(IFC_NAMES[_e.ifc_type], 0) + 1
@@ -2335,7 +2426,7 @@ def _(
     VERTICAL,
     bim_cloud,
     c_full,
-    cKDTree,
+    point_index,
     els,
     np,
     r_ref,
@@ -2347,7 +2438,7 @@ def _(
     # Scan vs model: each element's coverage, each scan point's distance to the model
     _t0 = time.perf_counter()
     scan_model = c_full.xyz @ r_ref.T + t_ref  # the whole 2% sample, in the model's frame
-    _scan_tree = cKDTree(scan_model)
+    _scan_tree = point_index(scan_model)
     _rng = np.random.default_rng(SEED)
     cov = {}
     rows = []
@@ -2361,7 +2452,7 @@ def _(
             {"type": _kind, "name": _e.name, "coverage": _share, "area": len(_p) * BIM_SPACING**2}
         )
     _fine = bim_cloud(els, DEV_SPACING, SEED + 1)
-    _near, _idx = cKDTree(_fine["xyz"]).query(scan_model, workers=-1)
+    _near, _idx = point_index(_fine["xyz"]).query(scan_model, workers=-1)
     dev = np.abs(np.einsum("ij,ij->i", scan_model - _fine["xyz"][_idx], _fine["normal"][_idx]))
     # Each element's points: the scan points whose nearest model surface (within 0.30 m) is on
     # that element. A wall is judged by its labelled points, the wall, door, and window points
@@ -2615,7 +2706,7 @@ def _(
     SPARSE,
     TREE_TOL,
     c,
-    cKDTree,
+    point_index,
     density,
     mo,
     np,
@@ -2627,8 +2718,8 @@ def _(
     # 2. A sparser scan. The 24 nearest neighbours now span a wider patch: by how much?
     _te = np.flatnonzero(c.room == ROOMS.index("110"))
     _thin = sparse_thin["110"]
-    _r_full = cKDTree(c.xyz[_te]).query(c.xyz[_te], k=K_EIG, workers=-1)[0][:, -1]
-    _r_thin = cKDTree(c.xyz[_thin]).query(c.xyz[_thin], k=K_EIG, workers=-1)[0][:, -1]
+    _r_full = point_index(c.xyz[_te]).query(c.xyz[_te], k=K_EIG, workers=-1)[0][:, -1]
+    _r_thin = point_index(c.xyz[_thin]).query(c.xyz[_thin], k=K_EIG, workers=-1)[0][:, -1]
     span_ratio = float(np.median(_r_thin) / np.median(_r_full))
     print(f"room 110: {len(_thin):,} of {len(_te):,} points kept; median distance to the 24th "
           f"neighbour {np.median(_r_full):.3f} -> {np.median(_r_thin):.3f} m (x{span_ratio:.2f}; "
@@ -2804,7 +2895,7 @@ def _(
     bim,
     bim_tree,
     c,
-    cKDTree,
+    point_index,
     icp,
     mo,
     motion_error,
@@ -2822,7 +2913,7 @@ def _(
 ):
     def pn_pred_on(target, source, pred: np.ndarray) -> np.ndarray:
         """PointNet's labels carried to another thinning: each point takes its nearest's label."""
-        _, idx = cKDTree(source.xyz).query(target.xyz, workers=-1)
+        _, idx = point_index(source.xyz).query(target.xyz, workers=-1)
         return pred[idx]
 
     # 4. No cap: every point (clutter too), and the labelled structure only, 10-cm voxels
@@ -3360,12 +3451,14 @@ def _(labelling_minutes, mo):
       elements as its threads finish; the seeded surface points are drawn element by element,
       so an unsorted list gives a different model cloud every run. Sort by the file's order
       first (`bim_elements`).
-    - **One room's points never in another's training.** Columns overlap in training; the test
-      room's points must be cut out before the columns are made, not after.
+    - **Hold out labels before making training columns.** Overlapping columns must exclude
+      test points. The covariance calculation still uses the full scan's geometry.
     - **Columns centred, then turned.** x and y are relative to the column's centre before the
       random turn; turning raw coordinates would swing the column about the building's origin.
-    - **Label every test point once.** Testing tiles the room (stride = column side); a column's
-      points go through in sets of 4,096, the last filled with repeats, which change no maximum.
+    - **Score each test point once.** Within a single set, repeating a point leaves the
+      maximum unchanged. Filling a short final set from other sets can introduce new points
+      to that set and change its global feature. For a point in two sets we keep its last
+      prediction, as in the original run.
     - **Score the labelled points only.** "Unassigned" points (`IGNORE`) are left out of the
       loss (`ignore_index`) and of the confusion counts.
     - **Covariance features belong to a density.** Recompute them on the thinned scan, and

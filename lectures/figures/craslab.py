@@ -111,6 +111,10 @@ def target_of(label: np.ndarray) -> np.ndarray:
     lut[0] = IGNORE
     for name in TARGETS[:-1]:
         lut[CLASSES.index(name)] = TARGETS.index(name)
+    if label.ndim != 1 or label.dtype.kind not in "iu":
+        raise ValueError("expected a vector of integer label codes")
+    if np.any(label < 0) or np.any(label >= len(lut)):
+        raise ValueError("unknown scan label code")
     return lut[label]
 
 
