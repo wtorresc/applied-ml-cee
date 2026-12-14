@@ -31,7 +31,15 @@ from sklearn.linear_model import QuantileRegressor
 
 import aml_style
 import title_art
-from common import parse_out_dir, rnd, seed_all, tex_num, write_numbers, write_tex_macros
+from common import (
+    finite_float64,
+    parse_out_dir,
+    rnd,
+    seed_all,
+    tex_num,
+    write_numbers,
+    write_tex_macros,
+)
 from concrete import (
     FC,
     GROUP_NAMES,
@@ -65,6 +73,21 @@ LABEL: Final[dict[str, str]] = {
 # The two models (the code slide's listing is fit_quantile)
 
 
+def regression_data(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate paired input rows and strengths before fitting."""
+    X = finite_float64(X, "inputs")
+    y = finite_float64(y, "strengths")
+    if X.ndim != 2 or y.shape != (len(X),):
+        raise ValueError("expected a matrix and one strength per row")
+    return X, y
+
+
+def check_level(tau: float) -> None:
+    """Require an interior quantile for fitting and scoring."""
+    if not 0 < tau < 1:
+        raise ValueError("the quantile level must lie in (0, 1)")
+
+
 def design_matrix(Z: np.ndarray) -> np.ndarray:
     """``[1 Z]``."""
     return np.column_stack([np.ones(len(Z)), Z])
@@ -78,11 +101,14 @@ def fit_mean(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
         y: Targets, shape ``(n,)``.
 
     Returns:
-        The weights, shape ``(d + 1,)``, and the residual SD with ``d + 1`` degrees of freedom
-        removed.
+        Weights and the residual standard deviation using the fitted rank.
     """
-    w = np.linalg.lstsq(A, y, rcond=None)[0]
-    return w, float(np.std(y - A @ w, ddof=A.shape[1]))
+    A, y = regression_data(A, y)
+    w, _, rank, _ = np.linalg.lstsq(A, y, rcond=None)
+    if len(y) <= rank:
+        raise ValueError("residual spread needs positive residual degrees of freedom")
+    residual = y - A @ w
+    return w, float(np.sqrt(residual @ residual / (len(y) - rank)))
 
 
 def fit_quantile(Z: np.ndarray, y: np.ndarray, tau: float) -> np.ndarray:
@@ -102,6 +128,8 @@ def fit_quantile(Z: np.ndarray, y: np.ndarray, tau: float) -> np.ndarray:
     Raises:
         RuntimeError: If the solver fails.
     """
+    check_level(tau)
+    Z, y = regression_data(Z, y)
     A = design_matrix(Z)
     n, d = A.shape
     c = np.concatenate([np.zeros(d), np.full(n, tau), np.full(n, 1 - tau)])
@@ -115,8 +143,14 @@ def fit_quantile(Z: np.ndarray, y: np.ndarray, tau: float) -> np.ndarray:
 
 def pinball_each(y: np.ndarray, q: np.ndarray, tau: float) -> np.ndarray:
     """Pinball (quantile) loss of each predicted quantile ``q``."""
-    r = y - q
-    return np.maximum(tau * r, (tau - 1) * r)
+    check_level(tau)
+    y = finite_float64(y, "strengths")
+    q = finite_float64(q, "predicted quantiles")
+    if y.shape != q.shape:
+        raise ValueError("expected a predicted quantile for each strength")
+    with np.errstate(over="raise", invalid="raise"):
+        r = y - q
+        return np.maximum(tau * r, (tau - 1) * r)
 
 
 def pinball(y: np.ndarray, q: np.ndarray, tau: float) -> float:
@@ -307,6 +341,8 @@ def design_bootstrap(h: pd.DataFrame) -> dict[str, object]:
     Raises:
         ValueError: If a resample has no prediction in a band.
     """
+    if h.empty or h["design"].isna().any():
+        raise ValueError("bootstrap requires a design for every observation")
     g = pd.factorize(h["design"])[0]
     G = int(g.max()) + 1
     W = np.random.default_rng(SEED).multinomial(G, np.full(G, 1 / G), size=BOOT).astype(float)
@@ -337,24 +373,28 @@ def design_bootstrap(h: pd.DataFrame) -> dict[str, object]:
         }
     each = {mth: pinball_each(y, h[mth].to_numpy(), TAU) for mth in METHODS}
     gap = each["mean − 1.645σ"] - each["quantile regression"]
-    out["pinball_gap"] = {"normal_minus_qr": rnd(gap.mean(), 3), "ci95": ci(boot(gap, every), 1, 3)}
+    gaps: dict[str, object] = {
+        "normal_minus_qr": rnd(gap.mean(), 3),
+        "ci95": ci(boot(gap, every), 1, 3),
+    }
     # Slide "No model is calibrated too": the constant against each model.
     for key, mth in (
         ("none_minus_normal", "mean − 1.645σ"),
         ("none_minus_qr", "quantile regression"),
     ):
         d = each["no model"] - each[mth]
-        out["pinball_gap"][key] = {
+        gaps[key] = {
             "gap": rnd(d.mean(), 2),
             "ci95": ci(boot(d, every), 1, 2),
             "ratio": rnd(each["no model"].mean() / each[mth].mean(), 2),
         }
+    out["pinball_gap"] = gaps
     return out
 
 
 def reliability(
     df: pd.DataFrame, fits: list[SplitFit], out_dir: Path
-) -> tuple[dict[str, object], float]:
+) -> tuple[dict[str, dict[str, float]], float]:
     """Nominal against observed share below, at seven quantile levels, held-out designs.
 
     The 5% fits come from ``fits``; the other levels are fitted here.
@@ -494,7 +534,7 @@ def crossing(df: pd.DataFrame) -> tuple[dict[str, object], dict[float, np.ndarra
     q = {t: A @ fit_quantile(Z, y, t) for t in (0.05, 0.10, 0.50)}
     cross = q[0.05] > q[0.10]
     low = q[0.50] < BANDS[0][1]
-    lev = np.einsum("ij,jk,ik->i", A, np.linalg.pinv(A.T @ A), A)
+    lev = np.einsum("ij,ji->i", A, np.linalg.pinv(A))
     high = lev > np.quantile(lev, 0.9)
     numbers = {
         "tests": len(y),
@@ -523,6 +563,10 @@ def cement_for_fc(cem: np.ndarray, curve: np.ndarray, name: str) -> float:
         ValueError: If the curve does not rise with cement, or does not reach ``FC`` inside the
             grid (``np.interp`` would clamp to the grid's end silently).
     """
+    cem = finite_float64(cem, "cement grid")
+    curve = finite_float64(curve, "strength curve")
+    if cem.ndim != 1 or cem.size < 2 or cem.shape != curve.shape or np.any(np.diff(cem) <= 0):
+        raise ValueError("expected a strength per point on an increasing cement grid")
     if not np.all(np.diff(curve) > 0):
         raise ValueError(f"the {name} curve should rise with cement")
     if not curve[0] <= FC <= curve[-1]:
@@ -571,7 +615,7 @@ def decision(df: pd.DataFrame, fits: list[SplitFit], out_dir: Path) -> dict[str,
     Raises:
         ValueError: If the two 5% curves of the first split never cross on the grid.
     """
-    base = df.loc[[PROPOSED_ROW]]
+    base = df.iloc[[PROPOSED_ROW]]
     cem = np.linspace(*CEMENT_GRID)
     fam = pd.concat([base] * len(cem), ignore_index=True)
     fam["cement"] = cem
@@ -589,13 +633,14 @@ def decision(df: pd.DataFrame, fits: list[SplitFit], out_dir: Path) -> dict[str,
     changes = np.flatnonzero(np.diff(np.sign(gap)) != 0)
     if len(changes) == 0:
         raise ValueError("the two 5% curves do not cross between the grid's ends")
-    cross = float(cem[changes[0]])
+    i = int(changes[0])
+    cross = float(cem[i] - gap[i] * (cem[i + 1] - cem[i]) / (gap[i + 1] - gap[i]))
     mean_at_qr = float(np.interp(c["qr"], cem, curves["mean"]))
     table = pd.DataFrame(every)
     extra = table["qr"] - table["normal"]
     return {
         "curves_cross_at": round(cross),
-        "margin_normal": round(-norm.ppf(TAU) * fits[0].sd, 1),
+        "margin_normal": rnd(-norm.ppf(TAU) * fits[0].sd, 1),
         "cement": {k: round(v) for k, v in c.items()},
         "wc": {k: round(water / round(v), 2) for k, v in c.items()},
         "qr_margin_at_c": round(float(np.interp(c["qr"], cem, curves["mean"] - curves["qr"])), 1),
@@ -676,8 +721,8 @@ def trace(df: pd.DataFrame, fit: SplitFit) -> tuple[dict[str, object], dict[str,
     }
     numbers = {
         **{k: rnd(v, 2) for k, v in raw.items()},
-        "cement": float(df.loc[PROPOSED_ROW, "cement"]),
-        "water": float(df.loc[PROPOSED_ROW, "water"]),
+        "cement": float(df["cement"].to_numpy()[PROPOSED_ROW]),
+        "water": float(df["water"].to_numpy()[PROPOSED_ROW]),
         "train_tests": len(fit.tr),
     }
     return numbers, {**raw, "cement": numbers["cement"], "water": numbers["water"]}
@@ -868,7 +913,8 @@ def sheets_figure(df: pd.DataFrame, fit: SplitFit, out_dir: Path) -> dict[str, o
     """
     Z = mix_groups(df)
     wb = np.linspace(*SHEET_WB, SHEET_N)
-    la = np.linspace(*np.log(SHEET_AGE_DAYS), SHEET_N)
+    start, end = np.log(SHEET_AGE_DAYS)
+    la = np.linspace(start, end, SHEET_N)
     W, L = np.meshgrid(wb, la)
     G = np.repeat(Z[[PROPOSED_ROW]], W.size, axis=0)
     G[:, GROUP_NAMES.index("w/b")], G[:, GROUP_NAMES.index("ln age")] = W.ravel(), L.ravel()
@@ -910,7 +956,7 @@ def sharpness_figure(h: pd.DataFrame, out_dir: Path) -> dict[str, object]:
     """
     q = h["quantile regression"].to_numpy()
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
-    bins = np.arange(-20, 75, 2.5)
+    bins = np.arange(-20, 75, 2.5).tolist()
     ax.hist(h["quantile regression"], bins=bins, color=aml_style.PALETTE[0], alpha=0.8,
             label="quantile regression")  # fmt: skip
     ax.hist(h["no model"], bins=bins, color=aml_style.PALETTE[1], alpha=0.85, hatch="//",

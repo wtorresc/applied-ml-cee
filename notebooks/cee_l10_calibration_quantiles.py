@@ -218,10 +218,51 @@ def _(GroupShuffleSplit, Path, REPEATS, SEED, TEST_SIZE, np, pd):
         assert z.shape == (len(frame), 6), z.shape
         return z
 
-    def fit_mean(A_: np.ndarray, y_: np.ndarray) -> tuple[np.ndarray, float]:
-        """Lecture 5's mean model: least-squares weights and the SD of its training residuals."""
-        w = np.linalg.lstsq(A_, y_, rcond=None)[0]
-        return w, float(np.std(y_ - A_ @ w, ddof=A_.shape[1]))
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def regression_data(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Validate paired input rows and strengths before fitting."""
+        X = finite_float64(X, "inputs")
+        y = finite_float64(y, "strengths")
+        if X.ndim != 2 or y.shape != (len(X),):
+            raise ValueError("expected a matrix and one strength per row")
+        return X, y
+
+    def fit_mean(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
+        """Lecture 5's mean model: least squares and the SD of its training residuals.
+
+        Args:
+            A: Design matrix ``[1 Z]``, shape ``(n, d + 1)``.
+            y: Targets, shape ``(n,)``.
+
+        Returns:
+            Weights and the residual standard deviation using the fitted rank.
+        """
+        A, y = regression_data(A, y)
+        w, _, rank, _ = np.linalg.lstsq(A, y, rcond=None)
+        if len(y) <= rank:
+            raise ValueError("residual spread needs positive residual degrees of freedom")
+        residual = y - A @ w
+        return w, float(np.sqrt(residual @ residual / (len(y) - rank)))
 
     df = load_concrete()
     y = df["strength"].to_numpy()
@@ -233,7 +274,7 @@ def _(GroupShuffleSplit, Path, REPEATS, SEED, TEST_SIZE, np, pd):
         )
     )
     assert df["design"].nunique() == 315 and len(splits) == 30
-    return A, Z, df, fit_mean, mix_groups, splits, y
+    return A, Z, df, finite_float64, fit_mean, mix_groups, regression_data, splits, y
 
 
 @app.cell
@@ -325,38 +366,61 @@ def _(mo):
 
 
 @app.cell
-def _(linprog, np):
-    def fit_quantile(Z_: np.ndarray, y_: np.ndarray, tau: float) -> np.ndarray:
+def _(finite_float64, linprog, np, regression_data):
+    def check_level(tau: float) -> None:
+        """Require an interior quantile for fitting and scoring."""
+        if not 0 < tau < 1:
+            raise ValueError("the quantile level must lie in (0, 1)")
+
+    def design_matrix(Z: np.ndarray) -> np.ndarray:
+        """``[1 Z]``."""
+        return np.column_stack([np.ones(len(Z)), Z])
+
+    def pinball_each(y: np.ndarray, q: np.ndarray, tau: float) -> np.ndarray:
+        """Pinball (quantile) loss of each predicted quantile ``q``."""
+        check_level(tau)
+        y = finite_float64(y, "strengths")
+        q = finite_float64(q, "predicted quantiles")
+        if y.shape != q.shape:
+            raise ValueError("expected a predicted quantile for each strength")
+        with np.errstate(over="raise", invalid="raise"):
+            r = y - q
+            return np.maximum(tau * r, (tau - 1) * r)
+
+    def fit_quantile(Z: np.ndarray, y: np.ndarray, tau: float) -> np.ndarray:
         """Linear quantile regression as a linear program (pinball loss, no penalty).
 
+        Minimize sum(tau * u_plus + (1 - tau) * u_minus) subject to A w + u_plus - u_minus = y,
+        u_plus, u_minus >= 0, where A = [1 Z].
+
         Args:
-            Z_: Features, shape ``(n, d)``.
-            y_: Targets, shape ``(n,)``.
+            Z: Features, shape ``(n, d)``.
+            y: Targets, shape ``(n,)``.
             tau: Quantile level in (0, 1).
 
         Returns:
-            Weights ``[w0, w]``.
+            Weights ``[w0, w]``, shape ``(d + 1,)``.
 
         Raises:
             RuntimeError: If the solver fails.
         """
-        A_ = np.column_stack([np.ones(len(Z_)), Z_])
-        n, d = A_.shape
-        # variables: w (free), u+ >= 0, u- >= 0 with A w + u+ - u- = y
+        check_level(tau)
+        Z, y = regression_data(Z, y)
+        A = design_matrix(Z)
+        n, d = A.shape
         c = np.concatenate([np.zeros(d), np.full(n, tau), np.full(n, 1 - tau)])
-        A_eq = np.hstack([A_, np.eye(n), -np.eye(n)])
+        A_eq = np.hstack([A, np.eye(n), -np.eye(n)])  # A w + u+ - u- = y
         bounds = [(None, None)] * d + [(0, None)] * (2 * n)
-        res = linprog(c, A_eq=A_eq, b_eq=y_, bounds=bounds, method="highs")
+        res = linprog(c, A_eq=A_eq, b_eq=y, bounds=bounds, method="highs")
         if res.status != 0:
-            raise RuntimeError(res.message)
+            raise RuntimeError(f"linprog failed: {res.message}")
         return res.x[:d]
 
-    def pinball(y_: np.ndarray, q: np.ndarray, tau: float) -> float:
-        """Mean pinball loss of predicted quantiles ``q``."""
-        r = y_ - q
-        return float(np.mean(np.maximum(tau * r, (tau - 1) * r)))
+    def pinball(y: np.ndarray, q: np.ndarray, tau: float) -> float:
+        """Mean pinball (quantile) loss of predicted quantiles ``q``."""
+        return float(np.mean(pinball_each(y, q, tau)))
 
-    return fit_quantile, pinball
+    return fit_quantile, pinball, pinball_each
 
 
 @app.cell
@@ -460,7 +524,7 @@ def _(A, PROPOSED_ROW, TAU, Z, df, fit_mean, fit_quantile, norm, splits, y):
     # The diagram's inset: 39.77 - 1.645 x 7.34 = 27.70; the 5% line, 28.88; measured, 38.21.
     assert _trace == (39.77, 7.34, 27.7, 28.88, 38.21), _trace
     assert round(39.77 - 1.645 * 7.34, 2) == 27.70
-    assert df.loc[PROPOSED_ROW, ["cement", "water", "age"]].tolist() == [375.0, 186.0, 28.0]
+    assert df.iloc[PROPOSED_ROW][["cement", "water", "age"]].tolist() == [375.0, 186.0, 28.0]
     print("mix P: mean, sd, mean - 1.645 sd, quantile line, measured =", _trace)
     return
 
@@ -606,11 +670,13 @@ def _(BANDS, MARKERS, PALETTE, held_q, plt):
 
 
 @app.cell
-def _(BANDS, SEED, TAU, df, held_q, np, pd):
+def _(BANDS, SEED, TAU, df, held_q, np, pd, pinball_each):
     # 95% intervals that resample whole designs: every held-out prediction of a design (its
     # tests, in every split that held it out) moves together. 2,000 resamples, seed 0,
     # percentile intervals; designs numbered by first appearance, as the figure script does.
     _g = pd.factorize(df["design"].to_numpy()[held_q["row"].to_numpy()])[0]
+    if np.any(_g < 0):
+        raise ValueError("each held-out row needs a design identifier")
     _G = int(_g.max()) + 1
     _W = np.random.default_rng(SEED).multinomial(_G, np.full(_G, 1 / _G), size=2000)
     _W = _W.astype(float)
@@ -646,9 +712,9 @@ def _(BANDS, SEED, TAU, df, held_q, np, pd):
     assert _ci_band[("quantile regression", "below 30")] == [4.7, 10.7]
     assert _ci_band[("mean − 1.645σ", "30 to 50")] == [2.0, 5.0]
     assert _ci_band[("quantile regression", "30 to 50")] == [2.2, 5.7]
-    _rn = _y - held_q["mean − 1.645σ"].to_numpy()
-    _rq = _y - held_q["quantile regression"].to_numpy()
-    _gap = np.maximum(TAU * _rn, (TAU - 1) * _rn) - np.maximum(TAU * _rq, (TAU - 1) * _rq)
+    _ln = pinball_each(_y, held_q["mean − 1.645σ"].to_numpy(), TAU)
+    _lq = pinball_each(_y, held_q["quantile regression"].to_numpy(), TAU)
+    _gap = _ln - _lq
     _ci_gap = _ci(_boot(_gap, np.ones(len(_y), dtype=bool)), 1, 3)
     # Slide "Calibrated overall, unsafe when strong": 13.5% (6.8% to 21.5%) and 6.4% (2.7% to
     # 11.1%); slide "Sharp and calibrated beats calibrated": the pinball gap 0.023, 95% interval
@@ -661,11 +727,9 @@ def _(BANDS, SEED, TAU, df, held_q, np, pd):
     # Slide "No model is calibrated too": the constant loses 0.63 (0.53 to 0.73) more than
     # mean - 1.645 sigma and 0.65 (0.54 to 0.75) more than quantile regression, 1.82 and 1.88
     # times their losses: "nearly twice", and separated from both.
-    _rc = _y - held_q["no model"].to_numpy()
-    _lc = np.maximum(TAU * _rc, (TAU - 1) * _rc)
+    _lc = pinball_each(_y, held_q["no model"].to_numpy(), TAU)
     _vs_const = {}
-    for _name, _r in (("mean − 1.645σ", _rn), ("quantile regression", _rq)):
-        _lm = np.maximum(TAU * _r, (TAU - 1) * _r)
+    for _name, _lm in (("mean − 1.645σ", _ln), ("quantile regression", _lq)):
         _vs_const[_name] = (
             round(float((_lc - _lm).mean()), 2),
             _ci(_boot(_lc - _lm, np.ones(len(_y), dtype=bool)), 1, 2),
@@ -691,7 +755,7 @@ def _(A, Z, fit_quantile, np, y):
     _cross = _q05 > _q10
     # "Near the edge of the data": 31 of the 32 have a predicted median below 30 MPa (34% of
     # all tests do), and 16 are among the tenth of tests with the highest leverage.
-    _lev = np.einsum("ij,jk,ik->i", A, np.linalg.pinv(A.T @ A), A)
+    _lev = np.einsum("ij,ji->i", A, np.linalg.pinv(A))
     _high = _lev > np.quantile(_lev, 0.9)
     assert int((_cross & (_q50 < 30)).sum()) == 31 and round(100 * float((_q50 < 30).mean())) == 34
     assert int((_cross & _high).sum()) == 16
@@ -719,8 +783,8 @@ def _(mo):
 
     ## 6. Decide
 
-    How much cement does the family of mix P (water 186 kg/m³, no admixtures) need for 95% of
-    held-out designs like P to reach 35 MPa?
+    At what cement content does the fitted fifth percentile of strength reach 35 MPa
+    for mix P’s family (water 186 kg/m³, no admixtures)?
     """)
     return
 
@@ -734,6 +798,7 @@ def _(
     PROPOSED_ROW,
     TAU,
     df,
+    finite_float64,
     mean_fits,
     mix_groups,
     norm,
@@ -743,15 +808,37 @@ def _(
     wq_splits,
 ):
     _cem = np.linspace(250, 540, 2901)
-    _fam = pd.concat([df.loc[[PROPOSED_ROW]]] * len(_cem), ignore_index=True)
+    _fam = pd.concat([df.iloc[[PROPOSED_ROW]]] * len(_cem), ignore_index=True)
     _fam["cement"] = _cem
     _Af = np.column_stack([np.ones(len(_cem)), mix_groups(_fam)])
 
-    def _cement_for_fc(curve: np.ndarray) -> float:
-        """Cement where a rising curve reaches f'c; refuses to clamp at the grid's ends."""
-        assert np.all(np.diff(curve) > 0), "the curve should rise with cement"
-        assert curve[0] <= FC <= curve[-1], "f'c lies outside the cement grid"
-        return float(np.interp(FC, curve, _cem))
+    def _cement_for_fc(cem: np.ndarray, curve: np.ndarray, name: str) -> float:
+        """The cement at which a rising strength curve reaches f'c, interpolated on the grid.
+
+        Args:
+            cem: The cement grid (kg/m3), increasing.
+            curve: Predicted strength (MPa) at each grid point.
+            name: The curve's name, for the error message.
+
+        Returns:
+            The cement content (kg/m3) where the curve equals ``FC``.
+
+        Raises:
+            ValueError: If the curve does not rise with cement, or does not reach ``FC`` inside the
+                grid (``np.interp`` would clamp to the grid's end silently).
+        """
+        cem = finite_float64(cem, "cement grid")
+        curve = finite_float64(curve, "strength curve")
+        if cem.ndim != 1 or cem.size < 2 or cem.shape != curve.shape or np.any(np.diff(cem) <= 0):
+            raise ValueError("expected a strength per point on an increasing cement grid")
+        if not np.all(np.diff(curve) > 0):
+            raise ValueError(f"the {name} curve should rise with cement")
+        if not curve[0] <= FC <= curve[-1]:
+            raise ValueError(
+                f"the {name} curve spans {curve[0]:.1f}-{curve[-1]:.1f} MPa over "
+                f"{cem[0]:g}-{cem[-1]:g} kg/m3 and does not reach {FC} MPa inside the grid"
+            )
+        return float(np.interp(FC, curve, cem))
 
     def _curves_of(fit: tuple[np.ndarray, float], wq: np.ndarray) -> dict[str, np.ndarray]:
         """The mean and the two 5% curves of one split's models over the cement grid."""
@@ -762,7 +849,7 @@ def _(
         }
 
     _all = [
-        {_k: _cement_for_fc(_v) for _k, _v in _curves_of(_f, _wq).items()}
+        {_k: _cement_for_fc(_cem, _v, _k) for _k, _v in _curves_of(_f, _wq).items()}
         for _f, _wq in zip(mean_fits, wq_splits, strict=True)
     ]
     _curves = _curves_of(mean_fits[0], wq_splits[0])  # split 0 holds out P: the slide's fits
@@ -774,13 +861,15 @@ def _(
     # The two 5% curves cross near 420 kg; at 468 kg the quantile line's margin is 13.1 MPa,
     # against the constant 12.1, and the predicted mean, 48.1 MPa, lies in the 30-50 band.
     _gap = _curves["5% quantile line"] - _curves["mean − 1.645σ"]
-    assert round(float(_cem[np.flatnonzero(np.diff(np.sign(_gap)) != 0)[0]])) == 419
+    _i = np.flatnonzero(np.diff(np.sign(_gap)) != 0)[0]
+    _cross = _cem[_i] - _gap[_i] * (_cem[_i + 1] - _cem[_i]) / (_gap[_i + 1] - _gap[_i])
+    assert round(float(_cross)) == 419
     _at = _all[0]["5% quantile line"]
     _mean_at = float(np.interp(_at, _cem, _curves["mean"]))
     _margin_at = float(np.interp(_at, _cem, _curves["mean"] - _curves["5% quantile line"]))
     assert (round(_margin_at, 1), round(_mean_at, 1)) == (13.1, 48.1)
     assert BANDS["30 to 50"][0] <= _mean_at < BANDS["30 to 50"][1]
-    # The same answer on all 30 splits: 468 is one split's fit.
+    # Repeat the calculation for all 30 splits.
     _t = pd.DataFrame(_all)
     _extra = _t["5% quantile line"] - _t["mean − 1.645σ"]
     _summary = {_k: (round(_t[_k].median()), round(_t[_k].min()), round(_t[_k].max())) for _k in _t}
@@ -808,8 +897,10 @@ def _(
 @app.cell
 def _(mo):
     mo.md(r"""
-    **What the 468 kg rests on.** It is one split's fit, the split that holds out P; over the 30
-    splits the quantile line needs 441 to 491 kg (median 468) and the normal margin 444 to 468
+    **What the 468 kg rests on.** This estimate comes from split 0, which holds out P.
+    The 30 fits share training data. Their range measures sensitivity to the split and
+    cannot guarantee coverage for an individual mix. Across splits the quantile line
+    needs 441 to 491 kg (median 468) and the normal margin 444 to 468
     (median 456). At 468 kg the predicted mean is 48.1 MPa, in the 30 to 50 band, where both
     margins already cover more than 95% (3.4% and 3.9% below) and the error SD, 7.1 MPa, is
     below the overall 7.6. The extra cement comes from the quantile line's tilt (a 13.1 MPa
