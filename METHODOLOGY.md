@@ -33,7 +33,7 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
-| 1 | Who picked the best of the input subsets? | Use the validation winner on untouched designs. Picking the lowest test error demonstrates selection bias. |
+| 1 | Who picked the best of the input subsets? | Split by mix design before fitting the scaler or selecting features. Choose a subset on one test half and compare its error on both halves to measure selection bias. Repeated splits can share designs. |
 | 2 | Is the new case a new test, mix or design? | Related ages and formulations can straddle a row split. Report design-held-out errors for a new design. The fixed margin was matched on the same outcomes. Select it on separate designs before evaluating a decision rule. |
 | 3 | Will the next bridge share an identity, county or inspection year with training? | Hold each record out once and fit the scaler within its training fold. Keep all inspections of a bridge together when testing transfer to new bridges. Exclude inspection-time fields for predictions made earlier. |
 | 4 | Are the building shapes transferable across sites and years? | The evaluation changes both site and year. Separate the two shifts before assigning the error to either. Check float32 retrieval against double precision and count ties separately. |
@@ -55,7 +55,7 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
-| 13 | Is a gain due to optimization or a different test population? | Compare methods at equal passes and distinguish step-selection seeds from reporting seeds. Use the later inspection cycle for generalization. |
+| 13 | Is a gain due to optimization or a different test population? | Compare optimizers at equal passes with separate tuning and reporting seeds. The later cycle uses observed intervals and eligible pairs. For a budget forecast, freeze the roster and schedule at the decision date. |
 | 14 | Will the surrogate be used inside the training box? | Measure interpolation and extrapolation separately. Networks can share bias. Report grid coverage empirically and check the optimized setting with the simulator. |
 | 15 | Is the test photograph new? | Hold out all its tiles. In the sibling experiment, average only labelled neighbours. Use the training crack rate where none are available, keeping the same test denominator. A new structure or camera requires a stronger holdout. |
 | 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate scans and group adjacent tiles. Multiple hits can share a labelled pixel. Report strict overlap, tolerant overlap and calibrated widths separately. |
@@ -70,8 +70,8 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 |---|---|---|
 | 21 | What changes across held-out days? | BattLeDIM's 2019 SCADA records are synthetic. Both evaluations use the same network. Compare methods on the same hidden sensors, report missing estimates and leave precision undefined when no flags are raised. Use independent utility data to assess field performance and another network to test transfer. |
 | 22 | Were any held-out rooms seen during development? | Rooms 110 and 111 figured in earlier model development. Treat leave-one-room-out scores as a comparison on this building. Use nested room selection or a new scan for confirmation. |
-| 23 | Where is the differential equation enforced? | Compare against the analytic or numerical reference on the same grid. Inspect local errors near the front as well as global conservation. |
-| 24 | Is the new storm larger or sampled differently? | Resample storms together. Separate range extrapolation from sampling-rate changes, and include training time when comparing the surrogate with the solver. |
+| 23 | Where is the differential equation enforced? | Compare with the reference at the same times and locations. Check the initial and boundary conditions, local errors near the front and global conservation. A first sampled crossing depends on the sampling interval. |
+| 24 | Is the new storm larger or sampled differently? | Keep each storm together. Separate range extrapolation from sampling-rate changes. Compare flow integrals above base over the same time window and check late outflow separately. Include training time in runtime comparisons. |
 | 25 | Who supplies the reference answer? | The tool and scorer share a simulator and tolerance. Passing provenance tests consistency with the tool. Independent measurement or a second solver is needed to test the tool itself. |
 | 26 | Do the controllers see the same demand and information? | Pair held-out demand draws. Distinguish a retimed schedule with demand information from an online controller. Include unfinished trips in the comparison. |
 | 27 | Which groups have enough positive cases to estimate recall? | Inspect counts and county-cluster intervals. A county-level vulnerability measure cannot identify individual vulnerability. Treat small intersections as exploratory. |

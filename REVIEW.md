@@ -11,6 +11,19 @@ across all 28 lectures.
 
 ## Findings that affect interpretation
 
+### Lecture 1 · Keep the mix design together
+
+The [feature search](lectures/figures/cee_l01_framing.py) checks that each split
+holds out entire designs and has at least two held-out designs to divide into halves.
+Ages of a single design stay together. Comparing the winning subset's error
+on the selection half with its error on the other half illustrates selection bias.
+Repeated splits overlap.
+The split-to-split spread measures sensitivity to the partition.
+
+The full run reproduced the figures, diagram values and numerical results.
+The independent grouped cross-validation check covers all 255 feature subsets on
+the first split, with scaling learned inside each training fold.
+
 ### Lectures 2 and 3 · Check the neighbours and the held-out rows
 
 The [concrete example](notebooks/cee_l02_nearest_neighbors.py) now subtracts coordinates
@@ -144,6 +157,26 @@ under delayed feedback. See [Angelopoulos and Bates](https://arxiv.org/abs/2107.
 and [Gibbs and Candès](https://arxiv.org/abs/2106.00170). The weighted conformal example
 includes the new point's mass at infinity, as specified in
 [Tibshirani et al., Corollary 1](https://arxiv.org/pdf/1904.06019#page=4).
+
+### Lecture 13 · Separate inspection timing from optimization
+
+The [bridge pairs](scripts/derive_nbi_us.py) use the actual gap between inspections
+and require an eligible later record. A budget prepared in 2022 would have required
+a roster and planned dates available then. The later cycle is a retrospective
+comparison of optimizers on the same pairs.
+
+Holding Newton's fitted weights and the 17,746 eligible Illinois pairs fixed,
+the [interval check](notebooks/cee_l13_stochastic_gradient.py) gives 2,688 expected
+drops at the recorded intervals and 2,160 at a common 24 months. Against 2,359
+observed drops the error changes sign. The observed outcomes came from the original
+schedule. They cannot tell us how rescheduling would affect deterioration or whether
+the shift in national drop rates accounts for the miss.
+
+The original figures and scores reproduced. On small datasets a pass can end
+before the PyTorch check finishes. Both implementations now reshuffle at each
+new pass. Distinct checkpoints that share an update each receive a copy of the
+weights. The regression tests cover a partial last batch and reject label columns
+that could broadcast against the fitted probabilities.
 
 ### Lecture 14 · Check repeated gradients and interpret coverage on the grid
 
@@ -287,6 +320,46 @@ degenerate matches and records no pose when the distance cap eliminates all pair
 On 5,000 synthetic points, the known-motion check recovered the target with RMS error
 below 3 × 10⁻¹⁵. A real scan still needs an independent alignment check.
 
+### Lecture 23 · Check initial conditions and output times
+
+The truncated consolidation series has a small residual at time zero. The
+[reference solution](lectures/figures/cee_l23_physics_informed.py) imposes the
+initial profile exactly and uses the semi-infinite diffusion solution below a
+time factor of 0.0001. The tests integrate the pressure profile across depth
+on both sides of that threshold and invert the average degree of consolidation.
+
+The [Ogata–Banks solution](https://pubs.usgs.gov/pp/0411a/report.pdf#page=6)
+supplies the downstream boundary for the transport comparison. This tests the
+interior discretization with a known boundary. Output times must map uniquely
+to ordered grid steps. A first sampled threshold hit depends on the sampling
+interval, even when the concentration field is exact.
+
+The full 83-network run reproduced the published scores apart from timings.
+It exposed an overflow in an unused branch of the analytical solution at
+time zero. After correcting that branch, the reference calculations matched
+all ten sampled arrival times with overflow trapping enabled. The initial
+condition changed two plots and their summary image.
+
+### Lecture 24 · Integrate the flood over elapsed time
+
+The [water balance](lectures/figures/cee_l24_learning_dynamics.py) integrates
+discharge above base. The 73 hourly samples span 72 intervals. Trapezoidal
+integration gives each endpoint half weight. The mean offset is the volume
+difference divided by 259,200 seconds. Integer inflow arrays now produce
+floating-point discharges throughout routing.
+
+Across 500 test floods and three seeds the maximum ratio to inflow still
+rounds to 107.0%. The excess on that flood changed from 68,011 to 67,621 m³.
+The largest ratio to the solver changed from 1.085 to 1.084. Extending the
+first 50 storms by 200 hours, at most 1.23% of the extended inflow exited
+after hour 72. This denominator includes the return to base flow. A short
+window alone cannot establish how much water the solver loses.
+
+All scores outside the volume calculations matched the published results.
+The tables retain the original timing measurements. The reduced notebook ran
+through the same solver check. The full water-balance assertions also passed
+against the three regenerated network results.
+
 ### Lectures 16–22, 25 and 28 · Reproduce the energy estimate after checkout
 
 The energy ledger previously used the modification time of each result file. A checkout
@@ -317,7 +390,7 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  113 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  116 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
@@ -327,6 +400,14 @@ the board limit. A facility energy estimate would require additional measurement
 | 16–19 | Checked 484 image geotransforms, synthetic masks, cached vision probes, sampled embeddings, report eligibility and the selected prefix. The complete CLIP checkpoint was unavailable offline. Synthetic embeddings were used to check the prompt and sampling code. |
 | 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
 | 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
+
+The latest pass reran the figure scripts for Lectures 1, 13, 23 and 24 on CPU.
+Lecture 13's additional interval scenario was checked separately in the notebook
+and script. The revised decks for Lectures 13, 23 and 24 contain 82 pages. Comparing
+rendered pages against the previous versions located eight changed pages. All
+eight were inspected. The Jupyter runs covered Lectures 1 and 13 and the reduced
+settings of Lectures 23 and 24. The new interval check and the full water-balance
+table were also verified separately.
 
 Earlier reruns of Lectures 1, 3 and 5 matched the results then published with
 default thread settings. Both concrete comparisons in Lecture 17 also matched.
@@ -399,7 +480,7 @@ matched their previous files byte for byte.
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
   or independently certify an external estimate.
-- All 158 regression tests passed in a clean Git archive. The earlier clean build preserved the
+- All 181 regression tests passed in a clean Git archive. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -410,11 +491,10 @@ matched their previous files byte for byte.
 
 ### Static typing
 
-Pyright 1.1.414 reported **140 diagnostics across nine lecture figure scripts** in a
-pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
-figure modules and the scripts for Lectures 2–9, 11, 14–21, 26 and 28 were clear.
-The previous pass reported 253 diagnostics. This round resolved 32 in Lecture 20,
-28 in Lecture 9, 27 in Lecture 8 and 26 in Lecture 16.
+Pyright 1.1.414 reported **52 diagnostics across five lecture figure scripts** in a
+pass over 66 tracked files. The 23 preparation and publication tools and all 15 shared
+figure modules were clear. The previous pass reported 140 diagnostics. This round
+resolved 25 in Lecture 13, 23 in Lecture 24, 22 in Lecture 1 and 18 in Lecture 23.
 A diagnostic count alone cannot measure how many runtime bugs were fixed.
 
 The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
@@ -427,6 +507,6 @@ accepts one length scale per input. Lecture 14 retains the legacy
 because changing to `rng` with the same integer changes the simulator inputs.
 No diagnostic category is disabled in the project.
 
-The largest remaining groups are Lectures 13 (25), 24 (23), 1 (22) and 23 (18).
-Check the assumptions behind each array shape and optional result and compare
-the resulting plots and predictions with the published runs.
+The remaining diagnostics are in Lectures 22 (16), 10 (11), 27 (10), 12 (8)
+and 25 (7). Check array dimensions and numerical assumptions before changing
+types, then compare predictions and plots with the published runs.
