@@ -39,9 +39,10 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import wntr
+from sklearn.gaussian_process.kernels import ConstantKernel, Kernel, Matern
 from threadpoolctl import threadpool_limits
 
-from common import DATA_DIR, require
+from common import DATA_DIR, finite_float64, require
 
 RAW: Path = DATA_DIR / "raw" / "battledim"
 INP: Path = RAW / "L-TOWN.inp"
@@ -95,6 +96,17 @@ class Hydraulics:
 
     node: dict[str, pd.DataFrame]
     link: dict[str, pd.DataFrame]
+
+
+def gp_kernel(length_scales: np.ndarray, variance: float = 1.0, *, fixed: bool = False) -> Kernel:
+    """Build the valve surrogate's Matérn kernel with one scale per input."""
+    scales = finite_float64(length_scales, "length scales")
+    if scales.ndim != 1 or np.any(scales <= 0) or not np.isfinite(variance) or variance <= 0:
+        raise ValueError("expected positive length scales and variance")
+    bounds = "fixed" if fixed else GP_ELL_BOUNDS
+    # Scikit-learn accepts a vector for an anisotropic kernel despite the scalar annotation.
+    correlation = Matern(scales, bounds, nu=2.5)  # pyright: ignore[reportArgumentType]
+    return ConstantKernel(variance, "fixed" if fixed else GP_VAR_BOUNDS) * correlation
 
 
 def checked_hydraulics(

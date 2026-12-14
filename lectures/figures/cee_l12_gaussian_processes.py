@@ -39,12 +39,12 @@ from scipy.linalg import cho_solve, cholesky, solve_triangular
 from scipy.optimize import minimize
 from scipy.stats import norm, qmc
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Matern
 from threadpoolctl import threadpool_limits
 
 import aml_style
 import title_art
 from common import (
+    finite_float64,
     parse_out_dir,
     pct,
     rmse,
@@ -65,6 +65,7 @@ from ltown import (
     LTown,
     Pair,
     Run,
+    gp_kernel,
     init_worker,
     key,
     worker,
@@ -124,6 +125,13 @@ TaskValue = float | list[Pair] | None
 
 def matern52(A: np.ndarray, B: np.ndarray, ell: np.ndarray, var: float) -> np.ndarray:
     """Matérn 5/2 covariance with one lengthscale per input; shape ``(len(A), len(B))``."""
+    A = finite_float64(A, "left inputs")
+    B = finite_float64(B, "right inputs")
+    ell = finite_float64(ell, "length scales")
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1] or ell.shape != (A.shape[1],):
+        raise ValueError("expected two matrices and one length scale per shared input")
+    if np.any(ell <= 0) or not np.isfinite(var) or var <= 0:
+        raise ValueError("expected positive length scales and variance")
     d = (A[:, None, :] - B[None, :, :]) / ell  # (n, m, D)
     s = np.sqrt(5.0 * (d**2).sum(axis=-1))  # sqrt(5) r
     return var * (1.0 + s + s**2 / 3.0) * np.exp(-s)
@@ -207,6 +215,12 @@ def fit_gp(X: np.ndarray, y: np.ndarray, ell: float | None = None) -> GP:
     Returns:
         The fitted process.
     """
+    X = finite_float64(X, "training inputs")
+    y = finite_float64(y, "training responses")
+    if X.ndim != 2 or y.shape != (len(X),):
+        raise ValueError("expected one response per training row")
+    if ell is not None and (not np.isfinite(ell) or ell <= 0):
+        raise ValueError("fixed length scale must be positive and finite")
     D = X.shape[1]
     mu, sd = float(y.mean()), float(y.std())  # as scikit-learn's normalize_y
     sd = sd if sd > 10 * np.finfo(float).eps else 1.0  # constant outputs: as scikit-learn too
@@ -221,9 +235,12 @@ def fit_gp(X: np.ndarray, y: np.ndarray, ell: float | None = None) -> GP:
     best = None
     for start in (0.1, 0.5, 2.0) if ell is None else (1.0,):
         res = minimize(objective, np.log([start] * n_ell + [1.0]), method="L-BFGS-B", bounds=bounds)
+        if not res.success or not np.isfinite(res.fun) or not np.isfinite(res.x).all():
+            continue
         if best is None or res.fun < best.fun:
             best = res
-    assert best is not None
+    if best is None:
+        raise RuntimeError("no Gaussian process fit converged to a finite solution")
     ells = np.full(D, ell) if ell is not None else np.exp(best.x[:D])
     var = float(np.exp(best.x[-1]))
     L, alpha, nlml = _condition(X, z, ells, var)
@@ -232,7 +249,8 @@ def fit_gp(X: np.ndarray, y: np.ndarray, ell: float | None = None) -> GP:
 
 def unit(x: Iterable[Pair] | np.ndarray) -> np.ndarray:
     """Valve settings (m) scaled to the unit box."""
-    return (np.asarray(x, dtype=np.float64) - LO) / (HI - LO)
+    values = x if isinstance(x, np.ndarray) else np.asarray(list(x))
+    return (finite_float64(values, "valve settings") - LO) / (HI - LO)
 
 
 def check_sklearn(X: np.ndarray, y: np.ndarray, gp: GP, Xs: np.ndarray) -> dict[str, float]:
@@ -252,9 +270,10 @@ def check_sklearn(X: np.ndarray, y: np.ndarray, gp: GP, Xs: np.ndarray) -> dict[
         RuntimeError: If the predictions or the evidence differ by ``SKLEARN_TOL`` or more, or
             the two optimized log evidences by ``OPT_LML_TOL`` or more, in either direction.
     """
-    fixed = ConstantKernel(gp.var, "fixed") * Matern(gp.ell, "fixed", nu=2.5)
-    free = ConstantKernel(1.0, VAR_BOUNDS) * Matern(np.ones(X.shape[1]), ELL_BOUNDS, nu=2.5)
-    ref = GaussianProcessRegressor(fixed, alpha=JITTER, normalize_y=True, optimizer=None)
+    fixed = gp_kernel(gp.ell, gp.var, fixed=True)
+    free = gp_kernel(np.ones(X.shape[1]))
+    # With all kernel bounds fixed there are no parameters to optimize.
+    ref = GaussianProcessRegressor(fixed, alpha=JITTER, normalize_y=True)
     ref.fit(X, y)
     m_ref, s_ref = ref.predict(Xs, return_std=True)
     m, s = gp.predict(Xs)
@@ -301,7 +320,9 @@ def initial_design(seed: int) -> list[Pair]:
     Returns:
         The settings (PRV-1, PRV-2), m.
     """
-    pts = qmc.scale(qmc.LatinHypercube(d=2, seed=seed).random(N_INIT), [LO, LO], [HI, HI])
+    # Passing the same integer as rng changes the published initial designs.
+    sampler = qmc.LatinHypercube(d=2, seed=seed)  # pyright: ignore[reportCallIssue]
+    pts = qmc.scale(sampler.random(N_INIT), [LO, LO], [HI, HI])
     return [(round(float(a), 1), round(float(b), 1)) for a, b in pts]
 
 
@@ -323,6 +344,15 @@ def fit_both(town: LTown, X: list[Pair]) -> tuple[GP, GP]:
     )
 
 
+def predictive_moments(m: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate paired marginal means and standard deviations before acquisition."""
+    m = finite_float64(m, "predictive means")
+    s = finite_float64(s, "predictive deviations")
+    if s.shape != m.shape or np.any(s < 0):
+        raise ValueError("expected a nonnegative standard deviation for each mean")
+    return m, s
+
+
 def probability_feasible(g_p: GP, U: np.ndarray, p_req: float = P_SERVICE) -> np.ndarray:
     """P(lowest pressure >= ``p_req``) under the process for the lowest pressure.
 
@@ -334,8 +364,11 @@ def probability_feasible(g_p: GP, U: np.ndarray, p_req: float = P_SERVICE) -> np
     Returns:
         The probability at each setting, shape ``(m,)``.
     """
-    m, s = g_p.predict(U)
-    return norm.cdf((m - p_req) / np.maximum(s, 1e-12))
+    m, s = predictive_moments(*g_p.predict(U))
+    if not np.isfinite(p_req):
+        raise ValueError("the required pressure must be finite")
+    z = (m - p_req) / np.where(s > 0, s, 1.0)
+    return np.where(s > 0, norm.cdf(z), (m >= p_req).astype(float))
 
 
 def expected_improvement(m: np.ndarray, s: np.ndarray, best: float) -> np.ndarray:
@@ -343,15 +376,18 @@ def expected_improvement(m: np.ndarray, s: np.ndarray, best: float) -> np.ndarra
 
     Args:
         m: Predicted means.
-        s: Predicted standard deviations (floored at 1e-12).
+        s: Predicted standard deviations.
         best: The least feasible value so far.
 
     Returns:
         The expected improvement, the shape of ``m``.
     """
-    s = np.maximum(s, 1e-12)
-    z = (best - m) / s
-    return (best - m) * norm.cdf(z) + s * norm.pdf(z)
+    m, s = predictive_moments(m, s)
+    if not np.isfinite(best):
+        raise ValueError("the incumbent must be finite")
+    gain = best - m
+    z = gain / np.where(s > 0, s, 1.0)
+    return np.maximum(np.where(s > 0, gain * norm.cdf(z) + s * norm.pdf(z), gain), 0.0)
 
 
 def bo_score(g_leak: GP, g_p: GP, U: np.ndarray, best: float | None) -> np.ndarray:
@@ -1702,8 +1738,9 @@ def posterior3d_figure(town: LTown, found: Found, out_dir: Path) -> dict[str, ob
         for (a, b), r in zip(X[:n], runs, strict=True):
             ax.plot([a, a], [b, b], [15, r.leak], color=aml_style.PALETTE[1], lw=1.4, ls="-",
                     zorder=5)  # fmt: skip
-            ax.scatter([a], [b], [r.leak], s=28, color=aml_style.PALETTE[1], edgecolor="white",
-                       zorder=6)  # fmt: skip
+            aml_style.point3d(
+                ax, a, b, r.leak, size=28, color=aml_style.PALETTE[1], edgecolor="white", zorder=6
+            )
         ax.set(zlim=(15, 45), xticks=[30, 45, 60], yticks=[30, 45, 60], zticks=[20, 30, 40])
         ax.set_xlabel("PRV-1 (m)", labelpad=8, fontsize=12)
         ax.set_ylabel("PRV-2 (m)", labelpad=8, fontsize=12)
@@ -1744,17 +1781,18 @@ def acquisition_figure(town: LTown, found: Found, out_dir: Path) -> dict[str, ob
     nxt = X[N_INIT]
     i = np.unravel_index(int(np.argmax(score)), score.shape)
     assert key(A[i], B[i]) == key(*nxt), (A[i], B[i], nxt)  # the peak drawn is the run taken
-    ax.scatter([A[i]], [B[i]], [score[i]], s=60, color=aml_style.PALETTE[1], edgecolor="white",
-               zorder=6)  # fmt: skip
+    aml_style.point3d(
+        ax, A[i], B[i], score[i], size=60, color=aml_style.PALETTE[1], edgecolor="white", zorder=6
+    )
     for a, b in init:
-        ax.scatter([a], [b], [0], s=22, color=aml_style.INK, zorder=5)
+        aml_style.point3d(ax, a, b, 0.0, size=22, color=aml_style.INK, edgecolor="face", zorder=5)
     ax.set_xlabel("PRV-1 (m)", labelpad=8, fontsize=12)
     ax.set_ylabel("PRV-2 (m)", labelpad=8, fontsize=12)
     ax.set(xticks=[30, 45, 60], yticks=[30, 45, 60])
     ax.set_title(f"next run: ({nxt[0]:.1f}, {nxt[1]:.1f}) m", loc="left", fontsize=13)
     aml_style.style3d(ax, elev=30, azim=-60)
     aml_style.box3d(ax)
-    ax.tick_params(axis="z", pad=5)  # tick numbers clear of their tick marks
+    ax.zaxis.set_tick_params(pad=5)  # tick numbers clear of their tick marks
     aml_style.save(fig, out_dir, "acquisition")
     best5 = best_feasible([town.run(*x) for x in init])
     assert best5 is not None

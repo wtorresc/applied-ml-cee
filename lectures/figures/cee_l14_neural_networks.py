@@ -44,7 +44,7 @@ from matplotlib.patches import Rectangle
 from scipy.stats import norm, qmc
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Kernel, Matern
+from sklearn.gaussian_process.kernels import Kernel
 from threadpoolctl import threadpool_limits
 
 import aml_style
@@ -62,13 +62,12 @@ from common import (
 )
 from ltown import (
     BOX,
-    GP_ELL_BOUNDS,
     GP_JITTER,
-    GP_VAR_BOUNDS,
     P_SERVICE,
     TODAY,
     LTown,
     Run,
+    gp_kernel,
     require_component,
     run_many,
 )
@@ -542,9 +541,7 @@ def _fit_gp(job: tuple[np.ndarray, np.ndarray]) -> tuple[GaussianProcessRegresso
         The fitted process, its wall time (s), and whether a hyperparameter sits at a bound.
     """
     X, y = job
-    # The constructor annotation only admits a scalar. Fit one scale per valve.
-    correlation = Matern(np.ones(2), GP_ELL_BOUNDS, nu=2.5)  # pyright: ignore[reportArgumentType]
-    kernel = ConstantKernel(1.0, GP_VAR_BOUNDS) * correlation
+    kernel = gp_kernel(np.ones(2))
     gp = GaussianProcessRegressor(
         kernel,
         alpha=GP_JITTER,

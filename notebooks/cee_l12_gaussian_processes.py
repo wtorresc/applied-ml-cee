@@ -477,8 +477,36 @@ def _(
     np,
     solve_triangular,
 ):
-    def matern52(A, B, ell, var):
-        """Matérn 5/2 covariance, one lengthscale per input; shape (len(A), len(B))."""
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def matern52(A: np.ndarray, B: np.ndarray, ell: np.ndarray, var: float) -> np.ndarray:
+        """Matérn 5/2 covariance with one lengthscale per input; shape ``(len(A), len(B))``."""
+        A = finite_float64(A, "left inputs")
+        B = finite_float64(B, "right inputs")
+        ell = finite_float64(ell, "length scales")
+        if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1] or ell.shape != (A.shape[1],):
+            raise ValueError("expected two matrices and one length scale per shared input")
+        if np.any(ell <= 0) or not np.isfinite(var) or var <= 0:
+            raise ValueError("expected positive length scales and variance")
         d = (A[:, None, :] - B[None, :, :]) / ell  # (n, m, D)
         s = np.sqrt(5.0 * (d**2).sum(axis=-1))  # sqrt(5) r
         return var * (1.0 + s + s**2 / 3.0) * np.exp(-s)
@@ -528,14 +556,30 @@ def _(
 
     ELL_BOUNDS, VAR_BOUNDS = (1e-2, 10.0), (1e-2, 1e2)
 
-    def fit_gp(X, y, ell=None):
-        """Maximize the evidence from three starts, or fit only the variance with ell fixed."""
+    def fit_gp(X: np.ndarray, y: np.ndarray, ell: float | None = None) -> GP:
+        """Fit by maximizing the marginal likelihood, from three starts; or with ``ell`` fixed.
+
+        Args:
+            X: Inputs scaled to the unit box, shape ``(n, D)``.
+            y: Outputs, shape ``(n,)``.
+            ell: If given, every lengthscale is fixed at this value (box widths) and only the signal
+                variance is fitted.
+
+        Returns:
+            The fitted process.
+        """
+        X = finite_float64(X, "training inputs")
+        y = finite_float64(y, "training responses")
+        if X.ndim != 2 or y.shape != (len(X),):
+            raise ValueError("expected one response per training row")
+        if ell is not None and (not np.isfinite(ell) or ell <= 0):
+            raise ValueError("fixed length scale must be positive and finite")
         D = X.shape[1]
-        mu, sd = float(y.mean()), float(y.std())
-        sd = sd if sd > 10 * np.finfo(float).eps else 1.0  # constant outputs, as scikit-learn
+        mu, sd = float(y.mean()), float(y.std())  # as scikit-learn's normalize_y
+        sd = sd if sd > 10 * np.finfo(float).eps else 1.0  # constant outputs: as scikit-learn too
         z = (y - mu) / sd
 
-        def objective(theta):
+        def objective(theta: np.ndarray) -> float:
             ells = np.full(D, ell) if ell is not None else np.exp(theta[:D])
             return condition(X, z, ells, float(np.exp(theta[-1])))[2]
 
@@ -546,8 +590,12 @@ def _(
             res = minimize(
                 objective, np.log([start] * n_ell + [1.0]), method="L-BFGS-B", bounds=bounds
             )
+            if not res.success or not np.isfinite(res.fun) or not np.isfinite(res.x).all():
+                continue
             if best is None or res.fun < best.fun:
                 best = res
+        if best is None:
+            raise RuntimeError("no Gaussian process fit converged to a finite solution")
         ells = np.full(D, ell) if ell is not None else np.exp(best.x[:D])
         var = float(np.exp(best.x[-1]))
         L, alpha, nlml = condition(X, z, ells, var)
@@ -555,9 +603,10 @@ def _(
 
     def unit(x):
         """Valve settings (m) scaled to the unit box."""
-        return (np.asarray(x, dtype=np.float64) - LO) / (HI - LO)
+        values = x if isinstance(x, np.ndarray) else np.asarray(list(x))
+        return (finite_float64(values, "valve settings") - LO) / (HI - LO)
 
-    return GP, ELL_BOUNDS, VAR_BOUNDS, fit_gp, gp_posterior, matern52, unit
+    return GP, ELL_BOUNDS, VAR_BOUNDS, finite_float64, fit_gp, gp_posterior, matern52, unit
 
 
 @app.cell
@@ -597,7 +646,7 @@ def _(
         """Our process against scikit-learn's: fixed hyperparameters, then each optimizing."""
         fixed = ConstantKernel(gp.var, "fixed") * Matern(gp.ell, "fixed", nu=2.5)
         free = ConstantKernel(1.0, VAR_BOUNDS) * Matern(np.ones(X.shape[1]), ELL_BOUNDS, nu=2.5)
-        ref = GaussianProcessRegressor(fixed, alpha=JITTER, normalize_y=True, optimizer=None)
+        ref = GaussianProcessRegressor(fixed, alpha=JITTER, normalize_y=True)
         ref.fit(X, y)
         m_ref, s_ref = ref.predict(Xs, return_std=True)
         m, s = gp.predict(Xs)
@@ -673,6 +722,8 @@ def _(
     HI,
     LO,
     P_SERVICE,
+    finite_float64,
+    GP,
     fit_gp,
     initial_design,
     norm,
@@ -693,20 +744,65 @@ def _(
             fit_gp(U, np.array([r.pmin for r in runs])),
         )
 
-    def probability_feasible(g_p, U):
-        """P(lowest pressure >= 24.6 m)."""
-        m, s = g_p.predict(U)
-        return norm.cdf((m - P_SERVICE) / np.maximum(s, 1e-12))
+    def predictive_moments(m: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Validate paired marginal means and standard deviations before acquisition."""
+        m = finite_float64(m, "predictive means")
+        s = finite_float64(s, "predictive deviations")
+        if s.shape != m.shape or np.any(s < 0):
+            raise ValueError("expected a nonnegative standard deviation for each mean")
+        return m, s
 
-    def bo_score(g_leak, g_p, U, best):
-        """Expected improvement in leakage times the probability of feasibility."""
+    def probability_feasible(g_p: GP, U: np.ndarray, p_req: float = P_SERVICE) -> np.ndarray:
+        """P(lowest pressure >= ``p_req``) under the process for the lowest pressure.
+
+        Args:
+            g_p: The process for the lowest pressure.
+            U: Settings scaled to the unit box, shape ``(m, 2)``.
+            p_req: The pressure to keep, m.
+
+        Returns:
+            The probability at each setting, shape ``(m,)``.
+        """
+        m, s = predictive_moments(*g_p.predict(U))
+        if not np.isfinite(p_req):
+            raise ValueError("the required pressure must be finite")
+        z = (m - p_req) / np.where(s > 0, s, 1.0)
+        return np.where(s > 0, norm.cdf(z), (m >= p_req).astype(float))
+
+    def expected_improvement(m: np.ndarray, s: np.ndarray, best: float) -> np.ndarray:
+        """E[max(best - f, 0)] for f ~ N(m, s^2): the closed form of Jones et al. (1998).
+
+        Args:
+            m: Predicted means.
+            s: Predicted standard deviations.
+            best: The least feasible value so far.
+
+        Returns:
+            The expected improvement, the shape of ``m``.
+        """
+        m, s = predictive_moments(m, s)
+        if not np.isfinite(best):
+            raise ValueError("the incumbent must be finite")
+        gain = best - m
+        z = gain / np.where(s > 0, s, 1.0)
+        return np.maximum(np.where(s > 0, gain * norm.cdf(z) + s * norm.pdf(z), gain), 0.0)
+
+    def bo_score(g_leak: GP, g_p: GP, U: np.ndarray, best: float | None) -> np.ndarray:
+        """Expected improvement in leakage times the probability of feasibility (Gardner et al., 2014).
+
+        Args:
+            g_leak: The process for leakage.
+            g_p: The process for the lowest pressure.
+            U: Candidate settings scaled to the unit box, shape ``(m, 2)``.
+            best: The least feasible leakage so far, or None before any feasible run.
+
+        Returns:
+            The score at each candidate; before any feasible run, the probability of feasibility.
+        """
         pof = probability_feasible(g_p, U)
         if best is None:
             return pof
-        m, s = g_leak.predict(U)
-        s = np.maximum(s, 1e-12)
-        u = (best - m) / s
-        return ((best - m) * norm.cdf(u) + s * norm.pdf(u)) * pof
+        return expected_improvement(*g_leak.predict(U), best) * pof
 
     def straddle_score(g_leak, g_p, U, best):
         """Bryan et al. (2005): 1.96 sd minus the distance to the boundary."""

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import cee_l12_gaussian_processes as gp
+import numpy as np
 import pandas as pd
 
 import ltown
@@ -78,3 +79,52 @@ class HydraulicsTest(unittest.TestCase):
         """Invalid settings never enter the cache."""
         with self.assertRaisesRegex(ValueError, "finite"):
             ltown.key(40, math.inf)
+
+
+class SurrogateTest(unittest.TestCase):
+    """Check the GP independently of the hydraulic solver."""
+
+    def setUp(self) -> None:
+        """Prepare a two-observation example with a single predictor."""
+        self.x = np.array([[0], [1]], dtype=np.uint8)
+        self.y = np.array([1.0, 2.0])
+
+    def test_design_and_covariance(self) -> None:
+        """Preserve the published design and subtract coordinates without wrapping."""
+        self.assertEqual(gp.initial_design(0)[0], (48.5, 58.1))
+        x = np.column_stack((self.x, 1 - self.x))
+        scales = np.array([1.0, 3.0])
+        ref = ltown.gp_kernel(scales, 2.0, fixed=True)
+        self.assertEqual(ref.n_dims, 0)
+        np.testing.assert_allclose(gp.matern52(x, x, scales, 2.0), ref(x.astype(float)))
+
+    def test_failed_restarts(self) -> None:
+        """Only a finite, converged optimum can supply the covariance parameters."""
+        failed = SimpleNamespace(success=False, fun=-1, x=np.zeros(2))
+        invalid = SimpleNamespace(success=True, fun=math.nan, x=np.zeros(2))
+        valid = SimpleNamespace(success=True, fun=1.0, x=np.log([2.0, 3.0]))
+        with mock.patch.object(gp, "minimize", side_effect=[failed, invalid, valid]):
+            fit = gp.fit_gp(self.x, self.y)
+            np.testing.assert_allclose(fit.ell, [2.0])
+        with (
+            mock.patch.object(gp, "minimize", return_value=failed),
+            self.assertRaises(RuntimeError),
+        ):
+            gp.fit_gp(self.x, self.y)
+
+    def test_deterministic_predictions(self) -> None:
+        """At zero uncertainty equality is feasible and has zero improvement."""
+        pressures = np.array([9.0, 10.0, 11.0])
+        s = np.zeros(3)
+        model = mock.Mock()
+        model.predict.return_value = (pressures, s)
+        np.testing.assert_array_equal(gp.probability_feasible(model, self.x, 10), [0, 1, 1])
+        np.testing.assert_array_equal(gp.expected_improvement(pressures, s, 10), [1, 0, 0])
+
+    def test_invalid_shapes_and_spread(self) -> None:
+        """Stop broadcasting a column against a vector."""
+        with self.assertRaises(ValueError):
+            gp.fit_gp(self.x, self.y[:, None])
+        for sd in (self.y[:, None], -self.y):
+            with self.assertRaises(ValueError):
+                gp.expected_improvement(self.y, sd, 1)
