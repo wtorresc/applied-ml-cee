@@ -61,9 +61,7 @@ lecture	lines	mentions	kind	basis
 10	40	318	Identifier	ACI 318 document number.
 10	64,66,67	60 | 60 15.6 44 12.2 1.645 | 12.5	Example	Subtract the observed lower-tail margin within each band. Compare 1.645 × 7.6.
 10	73,91,175,178,184,189,197,218,224,227,234,246,264	1.645 | -1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645 | 1.645	Derived	The normal lower 5% point is about −1.645 standard deviations.
-10	77	1.2	Derived	The two estimates for P differ by 28.88 − 27.70 MPa, rounded.
-10	98,103	19 | 19	Derived	Ratio of pinball slopes at 0.05 is 0.95 / 0.05.
-10	169,170,181,182,310	37 | 37 | 4.6% | 37.3 | 37	Derived	Compare 0.05 × 746 with 34 strictly below and seven ties.
+10	169,170,182,310	37 | 37 | 37.3 | 37	Derived	Compare 0.05 × 746 with 34 strictly below and seven ties.
 10	231,347	97% 86.5% | 86.5%	Derived	Coverage is one minus the fraction below the line within each band.
 10	243,289	0.30 0.70 1.645 | 1.645 420	Estimate	Axis locations and approximate intersection in the normal and quantile illustrations.
 10	325	20	Derived	One in twenty equals the target 5% lower tail.

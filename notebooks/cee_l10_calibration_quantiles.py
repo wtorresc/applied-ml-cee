@@ -69,7 +69,7 @@ def _():
 
     TAU = 0.05  # the characteristic strength: 5% fractile
     TAUS = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
-    BANDS = {"below 30": (0.0, 30.0), "30 to 50": (30.0, 50.0), "above 50": (50.0, 200.0)}
+    BANDS = {"below 30": (-np.inf, 30.0), "30 to 50": (30.0, 50.0), "above 50": (50.0, np.inf)}
     REPEATS, TEST_SIZE = 30, 0.25  # Lecture 5's splits
     FC = 35.0  # specified 28-day strength, MPa
     PROPOSED_ROW = 638  # Lecture 5's proposed mix P
@@ -286,7 +286,9 @@ def _(mo):
     next cell tabulates its errors (measured − predicted) by predicted strength. **A mix is
     predicted at 60 MPa: what strength would you sign for, so that 95% of designs predicted there
     reach it? And at 25 MPa? Is one margin enough?** The 30 splits give 7,689 held-out
-    predictions of the 1,030 tests.
+    predictions of the 1,030 tests. The linear model extrapolates to negative mean
+    strengths in 71 predictions. Keep them in the lowest band so that the model's
+    failures count in the evaluation.
     """)
     return
 
@@ -311,9 +313,12 @@ def _(A, BANDS, TAU, fit_mean, norm, np, pd, splits, y):
             round(float(_err[_m].std()), 1),
             round(float(np.quantile(_err[_m], TAU)), 1),
         )
+    assert sum(_row[0] for _row in _tab.values()) == len(held)
+    _negative = held[held["mean"] < 0]
+    assert len(_negative) == 71 and _negative["row"].nunique() == 14
     _tab["all"] = (len(held), round(float(_err.std()), 1), round(float(np.quantile(_err, TAU)), 1))
     assert _tab == {
-        "below 30": (2537, 5.8, -10.3),
+        "below 30": (2608, 6.0, -10.3),
         "30 to 50": (3724, 7.1, -11.4),
         "above 50": (1357, 10.7, -15.6),
         "all": (7689, 7.6, -12.2),
@@ -643,14 +648,14 @@ def _(BANDS, MARKERS, PALETTE, held_q, plt):
             _sel = (held_q["mean"] >= _lo) & (held_q["mean"] < _hi)
             _cov[_m][_name] = round(100 * float(_below[_sel].mean()), 1)
     # Slides "Calibrated overall, unsafe when strong" and "No model is calibrated too".
-    assert _cov["mean − 1.645σ"] == {"all": 5.0, "below 30": 2.9, "30 to 50": 3.4, "above 50": 13.5}
+    assert _cov["mean − 1.645σ"] == {"all": 5.0, "below 30": 2.8, "30 to 50": 3.4, "above 50": 13.5}
     assert _cov["quantile regression"] == {
         "all": 5.5,
-        "below 30": 7.6,
+        "below 30": 7.4,
         "30 to 50": 3.9,
         "above 50": 6.4,
     }
-    assert _cov["no model"] == {"all": 5.2, "below 30": 12.9, "30 to 50": 0.0, "above 50": 0.0}
+    assert _cov["no model"] == {"all": 5.2, "below 30": 15.3, "30 to 50": 0.0, "above 50": 0.0}
     _fig, _ax = plt.subplots(figsize=(5.5, 3.6))
     for _i, _m in enumerate(_methods):
         _ax.plot(
@@ -706,10 +711,10 @@ def _(BANDS, SEED, TAU, df, held_q, np, pd, pinball_each):
         for _name, (_lo, _hi) in BANDS.items()
     }
     _ci_strong = {_m: _ci_band[(_m, "above 50")] for _m in ("mean − 1.645σ", "quantile regression")}
-    # Quantile regression below 30 MPa, 7.6% (4.7 to 10.7): not separated from 5%. In the
+    # Quantile regression below 30 MPa, 7.4% (4.6 to 10.4): not separated from 5%. In the
     # 30-50 band, where mix P's family lands at 468 kg, both cover more than 95%: 3.4% (2.0 to
     # 5.0) and 3.9% (2.2 to 5.7) below.
-    assert _ci_band[("quantile regression", "below 30")] == [4.7, 10.7]
+    assert _ci_band[("quantile regression", "below 30")] == [4.6, 10.4]
     assert _ci_band[("mean − 1.645σ", "30 to 50")] == [2.0, 5.0]
     assert _ci_band[("quantile regression", "30 to 50")] == [2.2, 5.7]
     _ln = pinball_each(_y, held_q["mean − 1.645σ"].to_numpy(), TAU)
@@ -730,10 +735,11 @@ def _(BANDS, SEED, TAU, df, held_q, np, pd, pinball_each):
     _lc = pinball_each(_y, held_q["no model"].to_numpy(), TAU)
     _vs_const = {}
     for _name, _lm in (("mean − 1.645σ", _ln), ("quantile regression", _lq)):
+        _loss = _lm.mean()
         _vs_const[_name] = (
             round(float((_lc - _lm).mean()), 2),
             _ci(_boot(_lc - _lm, np.ones(len(_y), dtype=bool)), 1, 2),
-            round(float(_lc.mean() / _lm.mean()), 2),
+            round(float(_lc.mean() / _loss), 2) if _loss else None,
         )
     assert _vs_const == {
         "mean − 1.645σ": (0.63, [0.53, 0.73], 1.82),
@@ -774,7 +780,7 @@ def _(A, Z, fit_quantile, np, y):
 @app.cell
 def _(mo):
     mo.md(r"""
-    **Calibration overall is not calibration where it matters.** The error SD grows from 5.8 to
+    **Calibration overall is not calibration where it matters.** The error SD grows from 6.0 to
     10.7 MPa across the bands, so one margin covers 97% of weak mixes and 86.5% of strong ones.
     The constant forecaster is calibrated too, and useless: only a proper score, here the pinball
     loss, rewards calibration and sharpness together (Gneiting, Balabdaoui & Raftery, 2007).

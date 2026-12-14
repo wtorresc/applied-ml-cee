@@ -53,13 +53,13 @@ the spread change.
 
 | Predicted mean (MPa) | Held-out predictions | Error SD (MPa) | 5% of errors below (MPa) |
 |:--|--:|--:|--:|
-| below 30 | 2,537 | 5.8 | −10.3 |
+| below 30 | 2,608 | 6.0 | −10.3 |
 | 30 to 50 | 3,724 | 7.1 | −11.4 |
 | above 50 | 1,357 | 10.7 | −15.6 |
 | all | 7,689 | 7.6 | −12.2 |
 
 ::: notes
-Errors are measured minus predicted, for the mean model (Lecture 5's least squares on the six
+Keep all 71 negative fitted means in the lowest band. Errors are measured minus predicted (Lecture 5's least squares on the six
 groups), over the 30 splits: 7,689 predictions of the 1,030 tests. Two minutes: a mix is
 predicted at 60 MPa; what strength would you sign for, so that 95% of designs predicted there
 reach it? And at 25 MPa? Is one margin enough?
@@ -224,15 +224,15 @@ cannot see where the misses are.
 Mean − 1.645σ: **13.5%** (95% CI 6.8 to 21.5) of strong mixes fall below it; quantile
 regression: 6.4% (2.7 to 11.1).
 
-![Plot of held-out tests below the predicted 5% quantile, in percent, in three bands of predicted mean strength: below 30, 30 to 50, and above 50 MPa. Mean minus 1.645 sigma: 2.9, 3.4, and 13.5 percent. Quantile regression: 7.6, 3.9, and 6.4 percent. No model: 12.9, 0, and 0 percent. A dotted line marks 5 percent.](cee_l10_calibration_quantiles/coverage_bands.png)
+![Plot of held-out tests below the predicted 5% quantile, in percent, in three bands of predicted mean strength: below 30, 30 to 50, and above 50 MPa. Mean minus 1.645 sigma: 2.8, 3.4, and 13.5 percent. Quantile regression: 7.4, 3.9, and 6.4 percent. No model: 15.3, 0, and 0 percent. A dotted line marks 5 percent.](cee_l10_calibration_quantiles/coverage_bands.png)
 
 ::: notes
-This is the lecture's decisive figure. The error SD grows from 5.8 to 10.7 MPa across the bands
+This is the lecture's decisive figure. The error SD grows from 6.0 to 10.7 MPa across the bands
 (the attempt's table), so a constant margin covers 97% of weak mixes and 86.5% of strong ones.
 Quantile regression's line has its own slopes, so its margin grows with strength. It is not
-perfect: 7.6% below 30 MPa, but its 95% CI, 4.7 to 10.7, includes 5%: not separated from 5%.
-Mean - 1.645 sigma: 13.5% of tests predicted above 50 MPa fall below it; 2.9% of those below 30
-MPa. Quantile regression: 6.4% and 7.6%. Its line follows the spread. One margin wastes cement
+perfect: 7.4% below 30 MPa, but its 95% CI, 4.6 to 10.4, includes 5%: not separated from 5%.
+Mean - 1.645 sigma: 13.5% of tests predicted above 50 MPa fall below it; 2.8% of those below 30
+MPa. Quantile regression: 6.4% and 7.4%. Its line follows the spread. One margin wastes cement
 on weak mixes and is unsafe on strong ones. The 95% intervals resample whole designs (2,000
 resamples, seed 0): the constant margin's excludes 5%, quantile regression's includes it. The
 two intervals overlap; what the data establish is that one margin misses its 5% on strong mixes.
@@ -260,7 +260,7 @@ Calibration alone can be achieved by ignoring the inputs. Gneiting, Balabdaoui a
 (2007): maximize sharpness subject to calibration. Proper scoring rules (pinball for quantiles,
 the log score and the Brier score for probabilities, CRPS for whole distributions) reward both
 at once. Use calibration to diagnose, a proper score to compare.
-12.9% of weak mixes fall below the constant, and no strong ones: it says nothing about the mix. A
+15.3% of weak mixes fall below the constant, and no strong ones do. The constant ignores the mix. A
 proper score rewards sharpness too: the constant's pinball loss is 1.82 times that of mean - 1.645
 sigma and 1.88 times quantile regression's.
 :::

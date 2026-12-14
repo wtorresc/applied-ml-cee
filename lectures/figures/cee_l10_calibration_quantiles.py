@@ -54,7 +54,7 @@ SEED: int = 0
 BOOT: int = 2000  # design-clustered bootstrap resamples for the 95% intervals
 TAU: float = 0.05  # the characteristic strength: 5% fractile
 TAUS: tuple[float, ...] = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
-BANDS: tuple[tuple[float, float], ...] = ((0.0, 30.0), (30.0, 50.0), (50.0, 200.0))
+BANDS: tuple[tuple[float, float], ...] = ((-np.inf, 30.0), (30.0, 50.0), (50.0, np.inf))
 BAND_NAMES: tuple[str, ...] = ("below 30", "30 to 50", "above 50")
 METHODS: tuple[str, ...] = ("no model", "mean − 1.645σ", "quantile regression")
 VERIFY_ATOL: float = 1e-11  # the LP against scikit-learn, largest weight difference
@@ -252,6 +252,8 @@ def attempt(h: pd.DataFrame) -> dict[str, object]:
         Per band and overall: the number of predictions, the error SD and the error's 5% point
         (MPa).
     """
+    # Include extrapolations in the tails so dropping a bad prediction cannot improve a band.
+    finite_float64(h["mean"].to_numpy(), "predicted strengths")
     err = h["y"] - h["mean"]
     out = {}
     for band, name in zip(BANDS, BAND_NAMES, strict=True):
@@ -261,6 +263,8 @@ def attempt(h: pd.DataFrame) -> dict[str, object]:
             "sd": round(float(err[m].std()), 1),
             "q05": round(float(np.quantile(err[m], TAU)), 1),
         }
+    if sum(group["tests"] for group in out.values()) != len(h):
+        raise ValueError("strength bands must cover every held-out prediction")
     out["all"] = {
         "tests": len(h),
         "sd": round(float(err.std()), 1),
@@ -336,10 +340,10 @@ def design_bootstrap(h: pd.DataFrame) -> dict[str, object]:
     Returns:
         The intervals (coverages in percent), the resample count, the number of designs, and
         the paired pinball gaps: normal minus quantile regression, and the constant minus each
-        model, with each model's loss as a fraction of the constant's.
+        model, with the constant's loss divided by the model's (None for zero model loss).
 
     Raises:
-        ValueError: If a resample has no prediction in a band.
+        ValueError: If a design is missing or a resample has no prediction in a band.
     """
     if h.empty or h["design"].isna().any():
         raise ValueError("bootstrap requires a design for every observation")
@@ -383,10 +387,11 @@ def design_bootstrap(h: pd.DataFrame) -> dict[str, object]:
         ("none_minus_qr", "quantile regression"),
     ):
         d = each["no model"] - each[mth]
+        model_loss = each[mth].mean()
         gaps[key] = {
             "gap": rnd(d.mean(), 2),
             "ci95": ci(boot(d, every), 1, 2),
-            "ratio": rnd(each["no model"].mean() / each[mth].mean(), 2),
+            "ratio": rnd(each["no model"].mean() / model_loss, 2) if model_loss else None,
         }
     out["pinball_gap"] = gaps
     return out
@@ -589,6 +594,8 @@ def band_name(value: float) -> str:
     Raises:
         ValueError: If no band holds it.
     """
+    if not np.isfinite(value):
+        raise ValueError("expected a finite predicted strength")
     for (lo, hi), name in zip(BANDS, BAND_NAMES, strict=True):
         if lo <= value < hi:
             return name
@@ -1010,8 +1017,14 @@ def main() -> None:
     rel, rel_gap = reliability(df, fits, out_dir)
     tr, raw = trace(df, fits[0])
     cross, q_all = crossing(df)
+    negative = h[h["mean"] < 0]
     numbers = {
         "tests_held_out": len(h),
+        "negative_mean": {
+            "predictions": len(negative),
+            "tests": int(negative["row"].nunique()),
+            "designs": int(negative["design"].nunique()),
+        },
         "attempt": attempt(h),
         "coverage": cov,
         "bootstrap": design_bootstrap(h),

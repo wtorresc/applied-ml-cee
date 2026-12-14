@@ -4,6 +4,7 @@ import unittest
 
 import cee_l10_calibration_quantiles as quantiles
 import numpy as np
+import pandas as pd
 
 
 class QuantileTest(unittest.TestCase):
@@ -44,3 +45,26 @@ class QuantileTest(unittest.TestCase):
         for x, y in ((grid[::-1], strength), (grid, strength[:1]), (grid, strength + 10)):
             with self.assertRaises(ValueError):
                 quantiles.cement_for_fc(x, y, "test")
+
+    def test_full_band_partition(self) -> None:
+        """Extreme predictions and both cut points each belong to a single band."""
+        means = [-9, 0, 29, 30, 49, 50, 200, 300]
+        rows = pd.DataFrame({"mean": means, "y": np.arange(len(means))})
+        masks = np.stack([quantiles.in_band(rows, band) for band in quantiles.BANDS])
+        np.testing.assert_array_equal(masks.sum(axis=0), np.ones(len(means)))
+        result = quantiles.attempt(rows)
+        self.assertEqual([result[k]["tests"] for k in quantiles.BAND_NAMES], [3, 2, 3])
+        with self.assertRaises(ValueError):
+            quantiles.attempt(rows.assign(mean=np.nan))
+
+    def test_perfect_predictions(self) -> None:
+        """Report a zero gap and an undefined loss ratio for a perfect fit."""
+        y = [10, 40, 60]
+        rows = pd.DataFrame(
+            {"mean": y, "y": y, "design": "one", **dict.fromkeys(quantiles.METHODS, y)}
+        )
+        stats = quantiles.design_bootstrap(rows)["pinball_gap"]["none_minus_qr"]
+        self.assertEqual(stats["gap"], 0)
+        self.assertIsNone(stats["ratio"])
+        with self.assertRaises(ValueError):
+            quantiles.design_bootstrap(rows.assign(design=None))
