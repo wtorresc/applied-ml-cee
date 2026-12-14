@@ -28,6 +28,7 @@ intersectional table hold few bridges that turned poor.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict
 
 import cee_l06_linear_classifiers as l06
 import matplotlib.pyplot as plt
@@ -44,7 +45,16 @@ from sklearn.preprocessing import StandardScaler
 import aml_style
 import title_art
 from bridges import POOR, load_bridges
-from common import DATA_DIR, parse_out_dir, pct, require, rnd, seed_all, write_numbers
+from common import (
+    DATA_DIR,
+    finite_float64,
+    parse_out_dir,
+    pct,
+    require,
+    rnd,
+    seed_all,
+    write_numbers,
+)
 
 SEED = 27
 SVI_CSV = DATA_DIR / "raw" / "svi" / "SVI_2022_Illinois_county.csv"
@@ -87,12 +97,32 @@ def load_svi() -> pd.DataFrame:
     svi = svi[["FIPS", "COUNTY", "RPL_THEMES", "E_TOTPOP"]].rename(
         columns={"FIPS": "fips", "COUNTY": "county", "RPL_THEMES": "rpl", "E_TOTPOP": "pop"}
     )
-    assert len(svi) == 102 and svi["rpl"].between(0, 1).all(), "unexpected SVI file"
+    if (
+        len(svi) != 102
+        or not svi["fips"].is_unique
+        or not svi["fips"].str.fullmatch(r"17[0-9]{3}", na=False).all()
+        or not svi["rpl"].between(0, 1).all()
+    ):
+        raise ValueError("expected 102 distinct Illinois county codes with SVI ranks in [0, 1]")
+    population = finite_float64(svi["pop"].to_numpy(), "county population")
+    if np.any(population <= 0):
+        raise ValueError("expected positive county populations")
+    svi["pop"] = population.astype(np.int64, casting="same_value")
     svi["quartile"] = pd.cut(svi["rpl"], EDGES, labels=QUARTILES, include_lowest=True)
     return svi[["fips", "county", "rpl", "quartile", "pop"]]
 
 
-def l06_model() -> dict[str, pd.DataFrame | np.ndarray | StandardScaler]:
+class BridgeModel(TypedDict):
+    """Scored transitions and the fitted parameters compared in the notebook."""
+
+    train: pd.DataFrame
+    val: pd.DataFrame
+    test: pd.DataFrame
+    w: np.ndarray
+    scaler: StandardScaler
+
+
+def l06_model() -> BridgeModel:
     """Lecture 6's classifier, refit with its own functions, and its three sets.
 
     Returns:
@@ -108,7 +138,7 @@ def l06_model() -> dict[str, pd.DataFrame | np.ndarray | StandardScaler]:
     )
     for d in sets.values():
         d["p"] = l06.predict_proba(w, l06.encode(d, scaler))
-    return {**sets, "w": w, "scaler": scaler}
+    return BridgeModel(train=sets["train"], val=sets["val"], test=sets["test"], w=w, scaler=scaler)
 
 
 def with_svi(d: pd.DataFrame, svi: pd.DataFrame) -> pd.DataFrame:
@@ -124,13 +154,28 @@ def with_svi(d: pd.DataFrame, svi: pd.DataFrame) -> pd.DataFrame:
     """
     d = d.assign(fips="17" + d["county"].str.zfill(3))
     out = d.merge(svi, on="fips", how="left", validate="many_to_one", suffixes=("", "_svi"))
-    assert out["rpl"].notna().all(), "a bridge in a county without an SVI rank"
+    if out["rpl"].isna().any():
+        raise ValueError("a bridge has no county SVI rank")
+    if not out["p"].between(0, 1).fillna(False).all():
+        raise ValueError("bridge probabilities must be in [0, 1]")
     out["flag"] = out["p"] > THRESHOLD
     out["owner_name"] = out["owner"].map(l06.OWNERS).fillna("other")
     return out
 
 
 # --------------------------------------------------------------------------- metrics
+
+
+def outcomes(g: pd.DataFrame, flag: str) -> tuple[np.ndarray, np.ndarray]:
+    """Validate the shared inputs to bridge rates and county resampling."""
+    if g.empty or g["fips"].isna().any():
+        raise ValueError("expected bridges with county codes")
+    if not g["p"].between(0, 1).fillna(False).all():
+        raise ValueError("bridge probabilities must be in [0, 1]")
+    for name in ("poor_next", flag):
+        if not g[name].isin([0, 1]).all():
+            raise ValueError(f"expected binary {name} values")
+    return g["poor_next"].to_numpy() == 1, g[flag].to_numpy() == 1
 
 
 def rates(g: pd.DataFrame, flag: str = "flag") -> dict[str, int | float]:
@@ -144,8 +189,9 @@ def rates(g: pd.DataFrame, flag: str = "flag") -> dict[str, int | float]:
         Counts, the base rate, the flag rate, the catch rate (TPR, NaN with no bridge turning
         poor), the false-alarm rate (FPR), the precision (PPV), the mean predicted chance, and
         the calibration gap (mean predicted chance minus base rate), as shares.
+        A zero denominator yields NaN.
     """
-    y, f = g["poor_next"].to_numpy() == 1, g[flag].to_numpy()
+    y, f = outcomes(g, flag)
     tp, fn = int((f & y).sum()), int((~f & y).sum())
     fp, tn = int((f & ~y).sum()), int((~f & ~y).sum())
     mean_p = float(g["p"].mean())
@@ -160,8 +206,8 @@ def rates(g: pd.DataFrame, flag: str = "flag") -> dict[str, int | float]:
         "base": (tp + fn) / len(g),
         "flagged": (tp + fp) / len(g),
         "tpr": tp / (tp + fn) if tp + fn else np.nan,  # undefined with no bridge turning poor
-        "fpr": fp / max(fp + tn, 1),
-        "ppv": tp / max(tp + fp, 1),
+        "fpr": fp / (fp + tn) if fp + tn else np.nan,
+        "ppv": tp / (tp + fp) if tp + fp else np.nan,
         "mean_p": mean_p,
         "calib_gap": mean_p - (tp + fn) / len(g),
     }
@@ -179,7 +225,7 @@ def county_totals(g: pd.DataFrame, flag: str = "flag") -> tuple[np.ndarray, np.n
         bridges, and sum of p.
     """
     names, inv = np.unique(g["fips"].to_numpy(dtype=str), return_inverse=True)
-    y, f = g["poor_next"].to_numpy() == 1, g[flag].to_numpy(dtype=bool)
+    y, f = outcomes(g, flag)
     cols = [f & y, ~f & y, f & ~y, ~f & ~y, np.ones(len(g), dtype=bool)]
     totals = np.column_stack(
         [np.bincount(inv, weights=c.astype(np.float64), minlength=len(names)) for c in cols]
@@ -187,6 +233,14 @@ def county_totals(g: pd.DataFrame, flag: str = "flag") -> tuple[np.ndarray, np.n
     )
     assert totals.shape == (len(names), 6), totals.shape
     return names, totals
+
+
+def bootstrap_rate(numerator: np.ndarray, denominator: np.ndarray, name: str) -> np.ndarray:
+    """Omit undefined rates and stop if they occupy a full percentile tail."""
+    missing = denominator == 0
+    if missing.mean() >= 0.025:
+        raise ValueError(f"{name} undefined in {missing.sum()} of {len(missing)} draws")
+    return np.divide(numerator, denominator, out=np.full(len(missing), np.nan), where=~missing)
 
 
 def cluster_ci(
@@ -209,28 +263,22 @@ def cluster_ci(
         that turned poor (their catch rate is undefined and left out of its interval).
 
     Raises:
-        ValueError: If 2.5% or more of the draws leave the catch rate undefined: the
-            interval's lower end would then rest on the draws that happen to hold one.
+        ValueError: If at least 2.5% of the draws have no positives or no negatives.
     """
     names, totals = county_totals(g, flag)
     idx = np.stack([rng.choice(len(names), len(names), replace=True) for _ in range(BOOT)])
     assert idx.shape == (BOOT, len(names)), idx.shape
     tp, fn, fp, tn, n, sum_p = totals[idx].sum(axis=1).T
-    undefined = tp + fn == 0
-    if undefined.mean() >= 0.025:
-        raise ValueError(f"{int(undefined.sum())} of {BOOT} draws hold no bridge that turned poor")
-    with np.errstate(invalid="ignore", divide="ignore"):
-        tpr = np.where(undefined, np.nan, tp / (tp + fn))
     draws = {
-        "tpr": tpr,
-        "fpr": fp / np.maximum(fp + tn, 1),
+        "tpr": bootstrap_rate(tp, tp + fn, "catch rate"),
+        "fpr": bootstrap_rate(fp, fp + tn, "false-alarm rate"),
         "flagged": (tp + fp) / n,
         "base": (tp + fn) / n,
         "mean_p": sum_p / n,
         "calib_gap": sum_p / n - (tp + fn) / n,
     }
     ci = {k: np.nanpercentile(draws[k], [2.5, 97.5]).tolist() for k in CI_KEYS}
-    return ci, int(undefined.sum())
+    return ci, int(np.isnan(draws["tpr"]).sum())
 
 
 def table(d: pd.DataFrame, by: str, rng: np.random.Generator, flag: str = "flag") -> dict:
@@ -290,12 +338,16 @@ def group_thresholds(val: pd.DataFrame, target: float) -> dict[str, float]:
     if not 0 < target <= 1:
         raise ValueError(f"target catch rate {target} is not in (0, 1]")
     out = {}
-    for q, g in val.groupby("quartile", observed=True):
+    if not val["poor_next"].isin([0, 1]).all() or not val["p"].between(0, 1).fillna(False).all():
+        raise ValueError("expected binary outcomes and validation probabilities in [0, 1]")
+    for q in QUARTILES:
+        g = val[val["quartile"] == q]
         p_pos = np.sort(g.loc[g["poor_next"] == 1, "p"].to_numpy())[::-1]
         if len(p_pos) == 0:
             raise ValueError(f"quartile {q}: no validation bridge turned poor")
-        k = int(np.ceil(target * len(p_pos)))  # flag at least the top k of those that turned poor
-        assert 1 <= k <= len(p_pos), k
+        # Compare attainable rates directly. ceil(0.07 * 100) rounds up to eight.
+        attainable = np.arange(1, len(p_pos) + 1) / len(p_pos)
+        k = int(np.searchsorted(attainable, target)) + 1
         out[str(q)] = float(np.nextafter(p_pos[k - 1], -np.inf))  # p > threshold flags it
     return out
 
@@ -435,8 +487,8 @@ def county_map_figure(test: pd.DataFrame, out_dir: Path) -> None:
         s = c[c["q"] == q]
         ax.scatter(s["lon"], s["lat"], s=s["n"] / 6, color=Q_COLOR[q], marker=Q_MARKER[q],
                    edgecolor=aml_style.INK, lw=0.4, label=q)  # fmt: skip
-    cook = c.loc[COOK]
-    xy, text_xy = (cook["lon"], cook["lat"]), (cook["lon"] - 2.9, cook["lat"] + 0.75)
+    lon, lat = c.loc[[COOK], ["lon", "lat"]].to_numpy()[0]
+    xy, text_xy = (lon, lat), (lon - 2.9, lat + 0.75)
     line = {"arrowstyle": "-", "color": aml_style.MUTED}
     ax.annotate("Cook (Chicago)", xy, text_xy, fontsize=10, arrowprops=line)
     ax.set_aspect(1 / np.cos(np.deg2rad(40)))
@@ -691,7 +743,7 @@ def rounded(r: dict) -> dict:
     out = {k: r[k] for k in ("bridges", "counties", "turned_poor", "tp", "fn", "fp", "tn")}
     out["healthy"] = r["fp"] + r["tn"]
     for k in ("base", "flagged", "tpr", "fpr", "ppv", "mean_p", "calib_gap"):
-        out[f"{k}_pct"] = pct(r[k], 1)
+        out[f"{k}_pct"] = None if np.isnan(r[k]) else pct(r[k], 1)
     if "ci" in r:
         out["ci_pct"] = {k: [pct(v[0], 1), pct(v[1], 1)] for k, v in r["ci"].items()}
     return out
@@ -729,6 +781,22 @@ def post_processing(val: pd.DataFrame, test: pd.DataFrame) -> dict:
     }
 
 
+def county_summary(svi: pd.DataFrame, test: pd.DataFrame) -> dict[str, dict]:
+    """Summarize population and test bridges for each county vulnerability quartile."""
+    result = {}
+    for q in QUARTILES:
+        group = svi[svi["quartile"] == q]
+        population = int(group["pop"].sum())
+        bridges = int((test["quartile"] == q).sum())
+        result[q] = {
+            "counties": len(group),
+            "population": population,
+            "rpl_range": [rnd(group["rpl"].min(), 4), rnd(group["rpl"].max(), 4)],
+            "bridges_per_10k": rnd(bridges / population * 1e4, 1),
+        }
+    return result
+
+
 def main() -> None:
     """Refit Lecture 6's model, evaluate it by county vulnerability, and write the numbers."""
     out_dir = parse_out_dir((__doc__ or "").split("\n")[0])
@@ -737,7 +805,9 @@ def main() -> None:
     rng = np.random.default_rng(SEED)
     svi = load_svi()
     model = l06_model()
-    train, val, test = (with_svi(model[k], svi) for k in ("train", "val", "test"))
+    train = with_svi(model["train"], svi)
+    val = with_svi(model["val"], svi)
+    test = with_svi(model["test"], svi)
     assert len(test) == 19_637, "Lecture 6's test set changed"
     overall = rates(test)
     by_q = table(test, "quartile", rng)
@@ -774,26 +844,8 @@ def main() -> None:
     title_art_figure(out_dir)
     aml_style.thumbnails(out_dir, ("disaggregated", "cook", "identity", "intersection"))
 
-    counties = svi.groupby("quartile", observed=True).agg(
-        counties=("fips", "size"),
-        pop=("pop", "sum"),
-        rpl_min=("rpl", "min"),
-        rpl_max=("rpl", "max"),
-    )
-    bridges_2020 = test.groupby("quartile", observed=True).size()
     numbers = {
-        "svi": {
-            q: {
-                "counties": int(counties.loc[q, "counties"]),
-                "population": int(counties.loc[q, "pop"]),
-                "rpl_range": [
-                    rnd(counties.loc[q, "rpl_min"], 4),
-                    rnd(counties.loc[q, "rpl_max"], 4),
-                ],
-                "bridges_per_10k": rnd(bridges_2020[q] / counties.loc[q, "pop"] * 1e4, 1),
-            }
-            for q in QUARTILES
-        },
+        "svi": county_summary(svi, test),
         "cook": {
             "rpl": rnd(svi.loc[svi["fips"] == COOK, "rpl"].iloc[0], 4),
             "bridges": int((test["fips"] == COOK).sum()),

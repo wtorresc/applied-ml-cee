@@ -699,10 +699,11 @@ def _(EDGES, QUARTILES, SVI_CSV, np, pd, ref):
             "fips": _raw["FIPS"],
             "county_name": _raw["COUNTY"],
             "rpl": _raw["RPL_THEMES"].astype(float),
-            "pop": _raw["E_TOTPOP"].astype(int),
+            "pop": _raw["E_TOTPOP"].to_numpy().astype(np.int64, casting="same_value"),
             "area_sqmi": _raw["AREA_SQMI"].astype(float),
         }
     )
+    assert svi["fips"].str.fullmatch(r"17[0-9]{3}", na=False).all() and (svi["pop"] > 0).all()
     assert svi["rpl"].between(0, 1).all() and svi["fips"].is_unique  # no -999 (missing) ranks
     # Quartiles closed on the right: [0, 0.25], (0.25, 0.5], (0.5, 0.75], (0.75, 1]
     _k = np.searchsorted(np.array(EDGES[1:-1]), svi["rpl"].to_numpy(), side="left")
@@ -737,6 +738,8 @@ def _(OWNERS, THRESHOLD, np, p_sets, pd, raw_sets, ref, ref_model, svi):
         out = d.assign(fips="17" + d["county"].str.zfill(3), p=p)
         out = out.merge(svi, on="fips", how="left", validate="many_to_one")
         assert len(out) == len(d) and out["rpl"].notna().all(), "a bridge without an SVI rank"
+        if not out["p"].between(0, 1).fillna(False).all():
+            raise ValueError("invalid bridge probabilities")
         out["flag"] = out["p"] > THRESHOLD
         out["owner_name"] = out["owner"].map(OWNERS).fillna("other")
         out["cell"] = out["quartile"] + " | " + out["owner_name"]
@@ -1331,22 +1334,34 @@ def _(mo):
 
 @app.cell
 def _(COOK, QUARTILES, agree_rates, np, pd, ref, test, val):
-    def rates(g: pd.DataFrame, flag: str = "flag") -> dict:
+    def outcomes(g: pd.DataFrame, flag: str) -> tuple[np.ndarray, np.ndarray]:
+        """Validate the shared inputs to bridge rates and county resampling."""
+        if g.empty or g["fips"].isna().any():
+            raise ValueError("expected bridges with county codes")
+        if not g["p"].between(0, 1).fillna(False).all():
+            raise ValueError("bridge probabilities must be in [0, 1]")
+        for name in ("poor_next", flag):
+            if not g[name].isin([0, 1]).all():
+                raise ValueError(f"expected binary {name} values")
+        return g["poor_next"].to_numpy() == 1, g[flag].to_numpy() == 1
+
+    def rates(g: pd.DataFrame, flag: str = "flag") -> dict[str, int | float]:
         """The confusion-matrix rates of one group.
 
         Args:
-            g: Bridges with ``poor_next`` (truth), the flag column, ``p``, and ``fips``.
+            g: Bridges with ``poor_next`` (truth), the flag column, and ``p``.
             flag: Which flag column to use.
 
         Returns:
-            Counts, the base rate, the flag rate, the catch rate (TPR), the false-alarm rate
-            (FPR), the precision (PPV), the mean predicted chance, and the calibration gap (mean
-            predicted chance minus base rate), as shares.
+            Counts, the base rate, the flag rate, the catch rate (TPR, NaN with no bridge turning
+            poor), the false-alarm rate (FPR), the precision (PPV), the mean predicted chance, and
+            the calibration gap (mean predicted chance minus base rate), as shares.
+            A zero denominator yields NaN.
         """
-        y, f = g["poor_next"].to_numpy() == 1, g[flag].to_numpy()
+        y, f = outcomes(g, flag)
         tp, fn = int((f & y).sum()), int((~f & y).sum())
         fp, tn = int((f & ~y).sum()), int((~f & ~y).sum())
-        _mean_p = float(g["p"].mean())
+        mean_p = float(g["p"].mean())
         return {
             "bridges": len(g),
             "counties": int(g["fips"].nunique()),
@@ -1357,11 +1372,11 @@ def _(COOK, QUARTILES, agree_rates, np, pd, ref, test, val):
             "tn": tn,
             "base": (tp + fn) / len(g),
             "flagged": (tp + fp) / len(g),
-            "tpr": tp / (tp + fn) if tp + fn else np.nan,  # undefined: none turned poor
-            "fpr": fp / max(fp + tn, 1),
-            "ppv": tp / max(tp + fp, 1),
-            "mean_p": _mean_p,
-            "calib_gap": _mean_p - (tp + fn) / len(g),
+            "tpr": tp / (tp + fn) if tp + fn else np.nan,  # undefined with no bridge turning poor
+            "fpr": fp / (fp + tn) if fp + tn else np.nan,
+            "ppv": tp / (tp + fp) if tp + fp else np.nan,
+            "mean_p": mean_p,
+            "calib_gap": mean_p - (tp + fn) / len(g),
         }
 
     overall = rates(test)
@@ -1385,7 +1400,7 @@ def _(COOK, QUARTILES, agree_rates, np, pd, ref, test, val):
     assert sum(r["bridges"] for r in by_q.values()) == overall["bridges"]
     pd.DataFrame({_q: {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}
                   for _q, r in {**by_q, "all": overall}.items()}).T  # fmt: skip
-    return by_q, by_q_val, high_split, overall, overall_val, rates
+    return by_q, by_q_val, high_split, outcomes, overall, overall_val, rates
 
 
 @app.cell
@@ -1423,37 +1438,43 @@ def _(mo):
 
 
 @app.cell
-def _(BOOT, QUARTILES, SEED, np, test, time):
+def _(BOOT, QUARTILES, SEED, np, outcomes, pd, test, time):
     STATS = ("tpr", "fpr", "flagged", "base", "mean_p", "calib_gap")
 
-    def county_totals(g) -> tuple[np.ndarray, np.ndarray]:
-        """Per-county counts of a group, counties sorted by FIPS code (the script's order).
+    def county_totals(g: pd.DataFrame, flag: str = "flag") -> tuple[np.ndarray, np.ndarray]:
+        """Per-county counts of one group, the counties sorted by FIPS code.
 
         Args:
-            g: One group's bridges with ``fips``, ``poor_next``, ``flag``, and ``p``.
+            g: One group's bridges with ``fips``, ``poor_next``, the flag column, and ``p``.
+            flag: Which flag column to use.
 
         Returns:
             The sorted county codes, and a ``(K, 6)`` array of each county's TP, FN, FP, TN,
             bridges, and sum of p.
         """
         names, inv = np.unique(g["fips"].to_numpy(dtype=str), return_inverse=True)
-        y, f = g["poor_next"].to_numpy() == 1, g["flag"].to_numpy(dtype=bool)
+        y, f = outcomes(g, flag)
         cols = [f & y, ~f & y, f & ~y, ~f & ~y, np.ones(len(g), dtype=bool)]
-        C = np.column_stack(
-            [np.bincount(inv, weights=c.astype(float), minlength=len(names)) for c in cols]
-            + [np.bincount(inv, weights=g["p"].to_numpy(), minlength=len(names))]
+        totals = np.column_stack(
+            [np.bincount(inv, weights=c.astype(np.float64), minlength=len(names)) for c in cols]
+            + [np.bincount(inv, weights=g["p"].to_numpy(np.float64), minlength=len(names))]
         )
-        assert C.shape == (len(names), 6), C.shape
-        return names, C
+        assert totals.shape == (len(names), 6), totals.shape
+        return names, totals
+
+    def bootstrap_rate(numerator: np.ndarray, denominator: np.ndarray, name: str) -> np.ndarray:
+        """Omit undefined rates and stop if they occupy a full percentile tail."""
+        missing = denominator == 0
+        if missing.mean() >= 0.025:
+            raise ValueError(f"{name} undefined in {missing.sum()} of {len(missing)} draws")
+        return np.divide(numerator, denominator, out=np.full(len(missing), np.nan), where=~missing)
 
     def shares(T: np.ndarray) -> dict[str, np.ndarray]:
         """Rates from pooled counts ``T`` of shape ``(B, 6)``, as the script's rates() computes."""
         tp, fn, fp, tn, n, sum_p = T.T
-        with np.errstate(invalid="ignore"):  # 0 / 0: a draw with no bridge that turned poor
-            tpr = np.where(tp + fn > 0, tp / (tp + fn), np.nan)
         return {
-            "tpr": tpr,
-            "fpr": fp / np.maximum(fp + tn, 1),
+            "tpr": bootstrap_rate(tp, tp + fn, "catch rate"),
+            "fpr": bootstrap_rate(fp, fp + tn, "false-alarm rate"),
             "flagged": (tp + fp) / n,
             "base": (tp + fn) / n,
             "mean_p": sum_p / n,
@@ -1502,6 +1523,7 @@ def _(BOOT, QUARTILES, SEED, np, test, time):
     print(f"{len(boot_draws)} groups x {BOOT:,} county resamples in {boot_seconds:.2f} s; "
           f"quartile order {q_order}")  # fmt: skip
     return (
+        bootstrap_rate,
         STATS,
         boot_ci,
         boot_draws,
@@ -1566,7 +1588,7 @@ def _(
 
 
 @app.cell
-def _(BOOT, QUARTILES, SEED, boot_ci, by_q, np, pd, test):
+def _(BOOT, QUARTILES, SEED, boot_ci, bootstrap_rate, by_q, np, pd, test):
     # The bracket for the county intervals: resample single bridges instead (another generator,
     # so the slides' stream is untouched)
     _rng = np.random.default_rng(SEED + 1)
@@ -1576,8 +1598,8 @@ def _(BOOT, QUARTILES, SEED, boot_ci, by_q, np, pd, test):
         _y = _g["poor_next"].to_numpy() == 1
         _f = _g["flag"].to_numpy()
         _idx = _rng.integers(0, len(_g), (BOOT, len(_g)))
-        _tpr = (_f & _y)[_idx].sum(axis=1) / np.maximum(_y[_idx].sum(axis=1), 1)
-        bridge_ci[_q] = np.percentile(_tpr, [2.5, 97.5]).tolist()
+        _tpr = bootstrap_rate((_f & _y)[_idx].sum(axis=1), _y[_idx].sum(axis=1), "catch rate")
+        bridge_ci[_q] = np.nanpercentile(_tpr, [2.5, 97.5]).tolist()
     width_ratio = {
         _q: (boot_ci[_q]["tpr"][1] - boot_ci[_q]["tpr"][0]) / (bridge_ci[_q][1] - bridge_ci[_q][0])
         for _q in QUARTILES
@@ -1626,25 +1648,38 @@ def _(QUARTILES, by_q, np, ref):
 
 @app.cell
 def _(QUARTILES, R, np, pd, rates, ref, test, val):
-    def group_thresholds(val_rows: pd.DataFrame, target: float) -> dict[str, float]:
+    def group_thresholds(val: pd.DataFrame, target: float) -> dict[str, float]:
         """Per-quartile thresholds, chosen on the validation years, that catch ``target`` of each.
 
         Args:
-            val_rows: Validation transitions (2016 -> 2020) with ``quartile``, ``p``,
-                ``poor_next``.
-            target: The catch rate to reach in every quartile.
+            val: The validation transitions (2016 -> 2020) with ``quartile``, ``p``, ``poor_next``.
+            target: The catch rate to reach in every quartile, in (0, 1].
 
         Returns:
-            For each quartile, the largest threshold whose validation catch rate is at least
-            ``target``: just below the k-th largest p among those that turned poor,
-            k = ceil(target * their number).
+            The largest threshold in each quartile whose validation catch rate is at least
+            ``target`` (post-processing, Hardt et al., 2016).
+
+        Raises:
+            ValueError: If a quartile has no validation bridge that turned poor, or ``target`` is
+                not in (0, 1]: no threshold is then defined.
         """
+        if not 0 < target <= 1:
+            raise ValueError(f"target catch rate {target} is not in (0, 1]")
         out = {}
-        for _q in QUARTILES:
-            _g = val_rows[val_rows["quartile"] == _q]
-            _pos = np.sort(_g.loc[_g["poor_next"] == 1, "p"].to_numpy())[::-1]
-            _k = int(np.ceil(target * len(_pos)))
-            out[_q] = float(np.nextafter(_pos[_k - 1], -np.inf))  # p > threshold flags it
+        if (
+            not val["poor_next"].isin([0, 1]).all()
+            or not val["p"].between(0, 1).fillna(False).all()
+        ):
+            raise ValueError("expected binary outcomes and validation probabilities in [0, 1]")
+        for q in QUARTILES:
+            g = val[val["quartile"] == q]
+            p_pos = np.sort(g.loc[g["poor_next"] == 1, "p"].to_numpy())[::-1]
+            if len(p_pos) == 0:
+                raise ValueError(f"quartile {q}: no validation bridge turned poor")
+            # Compare attainable rates directly. ceil(0.07 * 100) rounds up to eight.
+            attainable = np.arange(1, len(p_pos) + 1) / len(p_pos)
+            k = int(np.searchsorted(attainable, target)) + 1
+            out[str(q)] = float(np.nextafter(p_pos[k - 1], -np.inf))  # p > threshold flags it
         return out
 
     def expected_cost(flag: np.ndarray, y: np.ndarray, r: float = R) -> float:
@@ -1758,6 +1793,7 @@ def _(
     identity,
     overall,
     overall_val,
+    np,
     pct,
     post,
     proxy,
@@ -1770,11 +1806,19 @@ def _(
     val,
 ):
     def rounded(r: dict) -> dict:
-        """A group's rates as numbers.json holds them: counts, and shares as percentages."""
+        """A group's rates for numbers.json: counts as integers, shares as percentages.
+
+        Args:
+            r: A group's ``rates``, or its ``table`` entry (with ``ci``).
+
+        Returns:
+            The counts, ``healthy`` (FP + TN), each share as ``<name>_pct`` (the calibration gap in
+            percentage points), and, if present, the intervals as ``ci_pct``.
+        """
         out = {k: r[k] for k in ("bridges", "counties", "turned_poor", "tp", "fn", "fp", "tn")}
         out["healthy"] = r["fp"] + r["tn"]
         for k in ("base", "flagged", "tpr", "fpr", "ppv", "mean_p", "calib_gap"):
-            out[f"{k}_pct"] = pct(r[k], 1)
+            out[f"{k}_pct"] = None if np.isnan(r[k]) else pct(r[k], 1)
         if "ci" in r:
             out["ci_pct"] = {k: [pct(v[0], 1), pct(v[1], 1)] for k, v in r["ci"].items()}
         return out
