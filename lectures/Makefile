@@ -100,7 +100,7 @@ $(BUILD)/fig/cee_l18_vision_foundation/.stamp: figures/sdnet.py figures/probes.p
   figures/crack3d.py figures/spacenet8.py $(DATA)/derived/sdnet2018_tiles.csv \
   $(call cache,sdnet2018_resnet18 sdnet2018_vit_b_16 sdnet2018_clip_l14_336) \
   $(DATA)/raw/3dcrack/3DCrack_v1.zip $(DATA)/raw/spacenet8/Germany_Training_Public.tar.gz
-$(BUILD)/fig/cee_l19_language_models/.stamp: figures/osha.py \
+$(BUILD)/fig/cee_l19_language_models/.stamp: figures/generation.py figures/osha.py \
   $(DATA)/raw/osha_sir/January2015toNovember2025.zip $(DATA)/raw/mutcd/mutcd11thedition.pdf
 $(BUILD)/fig/cee_l21_graph_networks/.stamp: $(LTOWN) $(addprefix $(DATA)/raw/battledim/,\
   2018_SCADA_Pressures.csv 2018_SCADA_Levels.csv 2019_SCADA_Pressures.csv 2019_SCADA_Levels.csv)
@@ -112,7 +112,7 @@ $(BUILD)/fig/cee_l22_point_clouds/.stamp: figures/craslab.py figures/registratio
   $(DATA)/raw/craslab/craslabbim.ifc
 $(BUILD)/fig/cee_l24_learning_dynamics/.stamp: figures/camels.py \
   $(addprefix $(DATA)/derived/,camels_daily.npz camels_attributes.csv)
-$(BUILD)/fig/cee_l25_agents/.stamp: $(LTOWN)
+$(BUILD)/fig/cee_l25_agents/.stamp: figures/generation.py $(LTOWN)
 $(BUILD)/fig/cee_l26_reinforcement_learning/.stamp: $(NBI)
 $(BUILD)/fig/cee_l27_fairness/.stamp: $(NBI) figures/cee_l06_linear_classifiers.py \
   $(DATA)/raw/svi/SVI_2022_Illinois_county.csv

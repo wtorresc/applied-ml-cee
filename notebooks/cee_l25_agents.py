@@ -590,7 +590,7 @@ def _(ACCURACY, SETTING_RANGE_M, TO_UNIT, UNITS, ltown, math, np, ref):
         Raises:
             ToolInputError: For a boolean, or a setting outside ``SETTING_RANGE_M``.
         """
-        if isinstance(value, bool):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ToolInputError(f"{name} must be a number, not {value!r}")
         v = float(value)
         lo, hi = SETTING_RANGE_M
@@ -627,6 +627,12 @@ def _(ACCURACY, SETTING_RANGE_M, TO_UNIT, UNITS, ltown, math, np, ref):
             return value
         f = TO_UNIT.get((unit, want))
         return None if f is None else value * f
+
+    def calculator_result(value: float) -> float:
+        """Keep overflow out of both tool replies and the provenance checks."""
+        if not math.isfinite(value):
+            raise ToolInputError("calculator result must be finite")
+        return round(value, 3)
 
     class Tools:
         """L-Town's tools for the agent, with a cache of simulations and their mass balance.
@@ -750,7 +756,7 @@ def _(ACCURACY, SETTING_RANGE_M, TO_UNIT, UNITS, ltown, math, np, ref):
             f = 1.0 if a == b else TO_UNIT.get((a, b))
             if f is None:
                 return {"error": f"cannot convert {from_unit} to {to_unit}"}
-            return {"value": round(float(value) * f, 3), "unit": b}
+            return {"value": calculator_result(float(value) * f), "unit": b}
 
         def difference(self, first: float, second: float) -> dict:
             """The first number minus the second.
@@ -759,7 +765,7 @@ def _(ACCURACY, SETTING_RANGE_M, TO_UNIT, UNITS, ltown, math, np, ref):
                 first: The number to subtract from.
                 second: The number to subtract.
             """
-            return {"value": round(float(first) - float(second), 3)}
+            return {"value": calculator_result(float(first) - float(second))}
 
         def functions(self, calculator: bool = False) -> list:
             """The tools as the chat template reads them; optionally with the calculator.
@@ -773,7 +779,7 @@ def _(ACCURACY, SETTING_RANGE_M, TO_UNIT, UNITS, ltown, math, np, ref):
             base = [self.get_pressure, self.get_flow]
             return [*base, self.convert, self.difference] if calculator else base
 
-    return ToolInputError, Tools, in_unit, unit_name
+    return ToolInputError, Tools, check_hour, check_setting, in_unit, unit_name
 
 
 @app.cell
@@ -1213,7 +1219,9 @@ def _(mo):
 
 
 @app.cell
-def _(ToolInputError, inspect, math, re, typing):
+def _(Callable, ToolInputError, inspect, math, re, typing):
+    import decimal
+
     def tool_calls(text: str) -> list[tuple[str, dict[str, str]]]:
         """Qwen3.5's calls: <tool_call><function=name><parameter=p>value</parameter>...</function>.
 
@@ -1229,25 +1237,20 @@ def _(ToolInputError, inspect, math, re, typing):
             out.append((name.strip(), {k.strip(): v.strip() for k, v in params}))
         return out
 
-    def as_number(name: str, text: str) -> float:
-        """An argument's text as a number.
-
-        Args:
-            name: The argument, for the message.
-            text: Its text.
-
-        Returns:
-            The number.
-
-        Raises:
-            ToolInputError: If the text is not a number.
-        """
+    def number(text: str) -> decimal.Decimal | None:
+        """Read a finite decimal and reject overflow or underflow to zero in float64."""
         try:
-            return float(text)
-        except ValueError:
-            raise ToolInputError(f"{name} must be a number, not {text!r}") from None
+            value = decimal.Decimal(text)
+        except decimal.InvalidOperation:
+            return None
+        if not value.is_finite():
+            return None
+        rounded = float(value)
+        if not math.isfinite(rounded) or (rounded == 0 and value != 0):
+            return None
+        return value
 
-    def cast(fn: object, params: dict[str, str]) -> dict:
+    def cast(fn: Callable[..., dict], params: dict[str, str]) -> dict:
         """The call's text arguments as the tool's types (int, float, str).
 
         Args:
@@ -1258,27 +1261,26 @@ def _(ToolInputError, inspect, math, re, typing):
             The arguments, typed.
 
         Raises:
-            ToolInputError: For an argument the tool does not take, a required one missing, a
-                value that does not parse as its type, an int that is not whole, or a float
-                not finite.
+            ToolInputError: For an argument the tool does not take, a required one missing, a value
+                that does not parse as its type, an int that is not whole, or a float not finite.
         """
         sig = inspect.signature(fn)
-        hints = typing.get_type_hints(fn)  # types, also where annotations are strings
+        hints = typing.get_type_hints(fn)
         out: dict = {}
         for k, v in params.items():
             if k not in sig.parameters:
                 raise ToolInputError(f"{fn.__name__} takes no argument {k}")
             kind = hints.get(k, str)
-            if kind is int:
-                x = as_number(k, v)
-                if not x.is_integer():
-                    raise ToolInputError(f"{k} must be a whole number, not {v}")
-                out[k] = int(x)
-            elif kind is float:
-                x = as_number(k, v)
-                if not math.isfinite(x):
+            if kind in (int, float):
+                value = number(v)
+                if value is None:
                     raise ToolInputError(f"{k} must be a finite number, not {v}")
-                out[k] = x
+                if kind is int:
+                    if value != value.to_integral_value():
+                        raise ToolInputError(f"{k} must be a whole number, not {v}")
+                    out[k] = int(value)
+                else:
+                    out[k] = float(value)
             else:  # a name: quotes the model may add are dropped
                 out[k] = v.strip().strip("\"'")
         needed = [p for p, s in sig.parameters.items() if s.default is s.empty and p not in out]
@@ -1286,7 +1288,7 @@ def _(ToolInputError, inspect, math, re, typing):
             raise ToolInputError(f"{fn.__name__} needs the argument {', '.join(needed)}")
         return out
 
-    return cast, tool_calls
+    return cast, number, tool_calls
 
 
 @app.cell
@@ -1305,7 +1307,14 @@ def _(RECORDED, ToolInputError, cast, json, mo, ref, tool_calls, tool_schemas, t
     # Casting refuses what a tool must not receive; each message goes back to the model, and the
     # figure script's cast refuses the same with the same message
     _refused = {}
-    _bads = ({"hour": "6.5"}, {"hour": "six"}, {"prv1": "inf"}, {"depth": "3"}, {"hour": None})
+    _bads = (
+        {"hour": "6.0000000000000001"},
+        {"hour": "6.5"},
+        {"hour": "six"},
+        {"prv1": "inf"},
+        {"depth": "3"},
+        {"hour": None},
+    )
     for _bad in _bads:
         _p = {k: v for k, v in (_params | _bad).items() if v is not None}  # None: left out
         _msgs = []
@@ -1349,9 +1358,9 @@ def _(mo):
 
 
 @app.cell
-def _(OTHER_UNITS, UNITS, re, unit_name):
+def _(OTHER_UNITS, UNITS, number, re, unit_name):
     MARKDOWN = re.compile(r"[*_`]")
-    NUMBER = r"[-+]?\d+(?:\.\d+)?"
+    NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
     LOOSE = re.compile(
         rf"({NUMBER})\s*(m3/h|m³/h|m\^3/h|kPa|metres|meters|metre|meter|m)(?![\w/])", re.I
     )
@@ -1376,12 +1385,15 @@ def _(OTHER_UNITS, UNITS, re, unit_name):
     def parse(text: str) -> dict | None:
         """The last answer line: a number, a unit, and maybe a junction; or "not found".
 
+        Markdown emphasis is ignored; the unit is the word right after the number; the junction is
+        any name like n213 later on the line.
+
         Args:
             text: The model's reply.
 
         Returns:
-            ``not_found``, ``value``, ``raw`` (the number as typed), ``unit``, ``junction``; or
-            None if no line parses.
+            ``not_found``, ``value``, ``raw`` (the number as typed), ``unit``, ``junction``; or None
+            if no line parses.
         """
         lines = [MARKDOWN.sub("", ln) for ln in text.splitlines()]
         bodies = [m.group(1).strip() for ln in lines if (m := re.search(r"ANSWER\s*:\s*(.*)", ln))]
@@ -1391,12 +1403,12 @@ def _(OTHER_UNITS, UNITS, re, unit_name):
         if re.match(r"not\s+found\b", body, re.I):
             return {"not_found": True, "value": None, "raw": "", "unit": None, "junction": None}
         m = re.match(rf"({NUMBER})\s*([^\s,;()]+)?(.*)", body)
-        if m is None:
+        if m is None or (value := number(m.group(1))) is None:
             return None
         j = re.search(r"\b(n\d+)\b", m.group(3))
         return {
             "not_found": False,
-            "value": float(m.group(1)),
+            "value": float(value),
             "raw": m.group(1),
             "unit": answer_unit(m.group(2)),
             "junction": j.group(1) if j else None,
@@ -1410,9 +1422,9 @@ def _(OTHER_UNITS, UNITS, re, unit_name):
             text: The model's reply.
 
         Returns:
-            The answer line if there is one; otherwise the last number with a unit that is not
-            one of the question's own settings (preferring the unit asked), with a junction named
-            on its line; "not found" if the text says so; None if it says nothing usable.
+            The answer line if there is one; otherwise the last number with a unit that is not one
+            of the question's own settings (preferring the unit asked), with a junction named on its
+            line; "not found" if the text says so; None if it says nothing usable.
         """
         ans = parse(text)
         if ans is not None:
@@ -1422,7 +1434,10 @@ def _(OTHER_UNITS, UNITS, re, unit_name):
         for ln in plain.splitlines():
             for m in LOOSE.finditer(ln):
                 unit = unit_name(m.group(2))
-                if unit == "m" and float(m.group(1)) in q["inputs"]:
+                value = number(m.group(1))
+                if value is None:
+                    continue
+                if unit == "m" and float(value) in q["inputs"]:
                     continue  # "with PRV-2 at 50 m" is the question, not the answer
                 hits.append((m.group(1), unit, ln))
         if not hits:
@@ -1511,7 +1526,9 @@ def _(
     dataclass,
     in_unit,
     ltown,
-    math,
+    check_hour,
+    check_setting,
+    number,
     np,
     parse,
     unit_name,
@@ -1535,18 +1552,17 @@ def _(
             call: One call of the episode.
 
         Returns:
-            The call with its default settings filled in; None for a failed call or the
-            calculator.
+            The call with its default settings filled in; None for a failed call or the calculator.
         """
-        if call["failed"]:
+        if call["failed"] or call["name"] not in ("get_pressure", "get_flow"):
             return None
         a = call["args"]
-        s1, s2 = float(a.get("prv1", ltown.TODAY[0])), float(a.get("prv2", ltown.TODAY[1]))
+        hour = check_hour(a["hour"])
+        s1 = check_setting("prv1", a.get("prv1", ltown.TODAY[0]))
+        s2 = check_setting("prv2", a.get("prv2", ltown.TODAY[1]))
         if call["name"] == "get_pressure":
-            return ("p", str(a["junction"]), int(a["hour"]), s1, s2)
-        if call["name"] == "get_flow":
-            return ("q", str(a["valve"]), int(a["hour"]), s1, s2)
-        return None
+            return ("p", a["junction"], hour, s1, s2)
+        return ("q", a["valve"], hour, s1, s2)
 
     @dataclass(frozen=True)
     class Fact:
@@ -1573,14 +1589,14 @@ def _(
         Returns:
             (value, rounding), or None if it is not a finite number.
         """
-        try:
-            x = float(text)
-        except ValueError:
-            return None  # not a number: it vouches for nothing (the check then fails)
-        if not math.isfinite(x):
+        value = number(text)
+        if value is None:
             return None
-        digits = len(text.strip().partition(".")[2])
-        return x, 0.5 * 10.0**-digits
+        # The decimal exponent includes both trailing zeros and scientific notation.
+        exponent = value.as_tuple().exponent
+        if not isinstance(exponent, int) or exponent > 308:
+            return None
+        return float(value), 0.5 * 10.0**exponent
 
     def vouched(facts: list[Fact], text: str, unit: str | None) -> Fact | None:
         """The fact a typed calculator input copies (to its rounding), or None.
@@ -2780,7 +2796,12 @@ def _(Agent, DEVICE, MAX_NEW, MODELS, STOP_TOKENS, torch, transformers):
             model = transformers.AutoModelForImageTextToText.from_pretrained(
                 model_id, revision=revision, dtype=dtype, local_files_only=True
             )
-            self.model = model.to(DEVICE).eval()
+            if not isinstance(model, torch.nn.Module) or not isinstance(
+                model, transformers.GenerationMixin
+            ):
+                raise TypeError("expected a PyTorch model with text generation support")
+            model.to(device=DEVICE).eval()
+            self.model = model
             self.stop = [self.tok.convert_tokens_to_ids(t) for t in STOP_TOKENS]
             assert all(isinstance(i, int) and i >= 0 for i in self.stop), self.stop
             self.tokens: list[int] = []
@@ -2820,8 +2841,11 @@ def _(Agent, DEVICE, MAX_NEW, MODELS, STOP_TOKENS, torch, transformers):
                     temperature=None, repetition_penalty=1.0, eos_token_id=self.stop,
                     pad_token_id=self.stop[1],
                 )  # fmt: skip
+            if not isinstance(out, torch.Tensor) or out.ndim != 2 or out.shape[0] != 1:
+                raise RuntimeError("expected a single sequence of generated token IDs")
             new = out[0, ids["input_ids"].shape[1] :]
-            assert new.ndim == 1 and out.shape[0] == 1, out.shape
+            if not new.numel():
+                raise RuntimeError("the model generated no tokens")
             self.tokens.append(int(new.shape[0]))
             if int(new[-1]) not in self.stop:
                 self.cut += 1

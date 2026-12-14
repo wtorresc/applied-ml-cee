@@ -44,6 +44,7 @@ do it with tools, and what must stand between its answer and a report?
 
 from __future__ import annotations
 
+import decimal
 import gc
 import inspect
 import json
@@ -57,7 +58,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, TypedDict, TypeGuard
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -65,6 +66,7 @@ import pandas as pd
 import torch
 import transformers
 import wntr
+from generation import generate_tokens, prepare_decoder
 from matplotlib.axes import Axes
 from matplotlib.patches import FancyBboxPatch, Patch
 
@@ -142,7 +144,7 @@ TO_UNIT = {  # (from, to) -> factor
     ("m3/h", "L/s"): 1 / M3H_PER_LPS,
 }
 MARKDOWN = re.compile(r"[*_`]")
-NUMBER = r"[-+]?\d+(?:\.\d+)?"
+NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
 LOOSE = re.compile(
     rf"({NUMBER})\s*(m3/h|m³/h|m\^3/h|kPa|metres|meters|metre|meter|m)(?![\w/])", re.I
 )
@@ -196,7 +198,7 @@ def check_setting(name: str, value: float) -> float:
     Raises:
         ToolInputError: For a boolean, or a setting outside ``SETTING_RANGE_M``.
     """
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ToolInputError(f"{name} must be a number, not {value!r}")
     v = float(value)
     lo, hi = SETTING_RANGE_M
@@ -250,6 +252,13 @@ def in_unit(value: float, unit: str, want: str) -> float | None:
         return value
     f = TO_UNIT.get((unit, want))
     return None if f is None else value * f
+
+
+def calculator_result(value: float) -> float:
+    """Keep overflow out of both tool replies and the provenance checks."""
+    if not math.isfinite(value):
+        raise ToolInputError("calculator result must be finite")
+    return round(value, 3)
 
 
 class Tools:
@@ -370,7 +379,7 @@ class Tools:
         f = 1.0 if a == b else TO_UNIT.get((a, b))
         if f is None:
             return {"error": f"cannot convert {from_unit} to {to_unit}"}
-        return {"value": round(float(value) * f, 3), "unit": b}
+        return {"value": calculator_result(float(value) * f), "unit": b}
 
     def difference(self, first: float, second: float) -> dict:
         """The first number minus the second.
@@ -379,7 +388,7 @@ class Tools:
             first: The number to subtract from.
             second: The number to subtract.
         """
-        return {"value": round(float(first) - float(second), 3)}
+        return {"value": calculator_result(float(first) - float(second))}
 
     def functions(self, calculator: bool = False) -> list[Callable[..., dict]]:
         """The tools as the chat template reads them.
@@ -614,7 +623,7 @@ class Agent:
         model = transformers.AutoModelForImageTextToText.from_pretrained(
             model_id, revision=revision, dtype=torch.bfloat16
         )
-        self.model = model.to(DEVICE).eval()
+        self.model = prepare_decoder(model, DEVICE)
         self.stop = [self.tok.convert_tokens_to_ids(t) for t in STOP_TOKENS]
         assert all(isinstance(i, int) and i >= 0 for i in self.stop), self.stop
         self.tools = tools
@@ -648,16 +657,19 @@ class Agent:
             return_dict=True,
             enable_thinking=False,
         ).to(DEVICE)
-        with torch.no_grad():
-            out = self.model.generate(
-                **ids, max_new_tokens=MAX_NEW, do_sample=False, top_p=None, top_k=None,
-                temperature=None, repetition_penalty=1.0, eos_token_id=self.stop,
-                pad_token_id=self.stop[1],
-            )  # fmt: skip
-        new = out[0, ids["input_ids"].shape[1] :]
-        assert new.ndim == 1 and out.shape[0] == 1, out.shape
-        self.tokens.append(int(new.shape[0]))
-        if int(new[-1]) not in self.stop:
+        new = generate_tokens(
+            self.model,
+            ids,
+            max_new_tokens=MAX_NEW,
+            top_p=None,
+            top_k=None,
+            temperature=None,
+            repetition_penalty=1.0,
+            eos_token_id=self.stop,
+            pad_token_id=self.stop[1],
+        )
+        self.tokens.append(len(new))
+        if new[-1] not in self.stop:
             self.cut += 1
         return self.tok.decode(new, skip_special_tokens=True)
 
@@ -712,23 +724,18 @@ def tool_calls(text: str) -> list[tuple[str, dict[str, str]]]:
     return out
 
 
-def as_number(name: str, text: str) -> float:
-    """An argument's text as a number.
-
-    Args:
-        name: The argument, for the message.
-        text: Its text.
-
-    Returns:
-        The number.
-
-    Raises:
-        ToolInputError: If the text is not a number.
-    """
+def number(text: str) -> decimal.Decimal | None:
+    """Read a finite decimal and reject overflow or underflow to zero in float64."""
     try:
-        return float(text)
-    except ValueError:
-        raise ToolInputError(f"{name} must be a number, not {text!r}") from None
+        value = decimal.Decimal(text)
+    except decimal.InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    rounded = float(value)
+    if not math.isfinite(rounded) or (rounded == 0 and value != 0):
+        return None
+    return value
 
 
 def cast(fn: Callable[..., dict], params: dict[str, str]) -> dict:
@@ -752,16 +759,16 @@ def cast(fn: Callable[..., dict], params: dict[str, str]) -> dict:
         if k not in sig.parameters:
             raise ToolInputError(f"{fn.__name__} takes no argument {k}")
         kind = hints.get(k, str)
-        if kind is int:
-            x = as_number(k, v)
-            if not x.is_integer():
-                raise ToolInputError(f"{k} must be a whole number, not {v}")
-            out[k] = int(x)
-        elif kind is float:
-            x = as_number(k, v)
-            if not math.isfinite(x):
+        if kind in (int, float):
+            value = number(v)
+            if value is None:
                 raise ToolInputError(f"{k} must be a finite number, not {v}")
-            out[k] = x
+            if kind is int:
+                if value != value.to_integral_value():
+                    raise ToolInputError(f"{k} must be a whole number, not {v}")
+                out[k] = int(value)
+            else:
+                out[k] = float(value)
         else:  # a name: quotes the model may add are dropped
             out[k] = v.strip().strip("\"'")
     needed = [p for p, s in sig.parameters.items() if s.default is s.empty and p not in out]
@@ -794,12 +801,12 @@ def parse(text: str) -> dict | None:
     if re.match(r"not\s+found\b", body, re.I):
         return {"not_found": True, "value": None, "raw": "", "unit": None, "junction": None}
     m = re.match(rf"({NUMBER})\s*([^\s,;()]+)?(.*)", body)
-    if m is None:
+    if m is None or (value := number(m.group(1))) is None:
         return None
     j = re.search(r"\b(n\d+)\b", m.group(3))
     return {
         "not_found": False,
-        "value": float(m.group(1)),
+        "value": float(value),
         "raw": m.group(1),
         "unit": answer_unit(m.group(2)),
         "junction": j.group(1) if j else None,
@@ -826,7 +833,10 @@ def read_loosely(q: dict, text: str) -> dict | None:
     for ln in plain.splitlines():
         for m in LOOSE.finditer(ln):
             unit = unit_name(m.group(2))
-            if unit == "m" and float(m.group(1)) in q["inputs"]:
+            value = number(m.group(1))
+            if value is None:
+                continue
+            if unit == "m" and float(value) in q["inputs"]:
                 continue  # "with PRV-2 at 50 m" is the question, not the answer
             hits.append((m.group(1), unit, ln))
     if not hits:
@@ -867,15 +877,15 @@ def effective(call: dict) -> tuple | None:
     Returns:
         The call with its default settings filled in; None for a failed call or the calculator.
     """
-    if call["failed"]:
+    if call["failed"] or call["name"] not in ("get_pressure", "get_flow"):
         return None
     a = call["args"]
-    s1, s2 = float(a.get("prv1", ltown.TODAY[0])), float(a.get("prv2", ltown.TODAY[1]))
+    hour = check_hour(a["hour"])
+    s1 = check_setting("prv1", a.get("prv1", ltown.TODAY[0]))
+    s2 = check_setting("prv2", a.get("prv2", ltown.TODAY[1]))
     if call["name"] == "get_pressure":
-        return ("p", str(a["junction"]), int(a["hour"]), s1, s2)
-    if call["name"] == "get_flow":
-        return ("q", str(a["valve"]), int(a["hour"]), s1, s2)
-    return None
+        return ("p", a["junction"], hour, s1, s2)
+    return ("q", a["valve"], hour, s1, s2)
 
 
 @dataclass(frozen=True)
@@ -904,14 +914,14 @@ def typed(text: str) -> tuple[float, float] | None:
     Returns:
         (value, rounding), or None if it is not a finite number.
     """
-    try:
-        x = float(text)
-    except ValueError:
-        return None  # not a number: it vouches for nothing (the check then fails)
-    if not math.isfinite(x):
+    value = number(text)
+    if value is None:
         return None
-    digits = len(text.strip().partition(".")[2])
-    return x, 0.5 * 10.0**-digits
+    # The decimal exponent includes both trailing zeros and scientific notation.
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent > 308:
+        return None
+    return float(value), 0.5 * 10.0**exponent
 
 
 def vouched(facts: list[Fact], text: str, unit: str | None) -> Fact | None:
@@ -1438,7 +1448,14 @@ def picture_figures(out_dir: Path) -> None:
 
 
 # Each outcome has its own colour and pattern, so colour is never the only cue
-OUTCOME_STYLE = {
+class OutcomeStyle(TypedDict):
+    """Shared fill and hatch for a bar and its legend entry."""
+
+    facecolor: str
+    hatch: str
+
+
+OUTCOME_STYLE: dict[str, OutcomeStyle] = {
     "right": {"facecolor": aml_style.PALETTE[0], "hatch": ""},
     "wrong": {"facecolor": aml_style.PALETTE[1], "hatch": ".."},
     "to an engineer": {"facecolor": "#cfcfcf", "hatch": "//"},

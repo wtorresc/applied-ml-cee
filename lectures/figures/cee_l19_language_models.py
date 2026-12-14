@@ -64,7 +64,7 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, TypedDict, cast, runtime_checkable
+from typing import TypedDict, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -86,6 +86,7 @@ from osha import TRAIN_YEARS, osha
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")  # read when huggingface_hub is imported
 import transformers
+from generation import generate_tokens, prepare_decoder
 
 SEED = 19
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -276,22 +277,12 @@ QUESTIONS = (
 # ---------------------------------------------------------------- the models
 
 
-def _causal_model(model: object) -> transformers.PreTrainedModel:
-    """Check a loaded decoder before moving its weights to the experiment device."""
-    if not isinstance(model, transformers.PreTrainedModel) or not isinstance(
-        model, transformers.GenerationMixin
-    ):
-        raise TypeError("expected a pretrained model capable of text generation")
-    prepare_model(model, DEVICE)
-    return model
-
-
 def gpt2() -> tuple[transformers.PreTrainedTokenizerBase, transformers.PreTrainedModel]:
     """GPT-2 (124M) and its tokenizer; padding reuses the end-of-text token, masked out."""
     tok = transformers.AutoTokenizer.from_pretrained(GPT2, revision=GPT2_REVISION)
     tok.pad_token = tok.eos_token
     model = transformers.AutoModelForCausalLM.from_pretrained(GPT2, revision=GPT2_REVISION)
-    return tok, _causal_model(model)
+    return tok, prepare_decoder(model, DEVICE)
 
 
 def qwen(
@@ -311,7 +302,7 @@ def qwen(
         name, revision=revision, dtype=torch.float32
     )
     assert type(model).__name__ == "Qwen3_5ForCausalLM"  # the text model, no vision encoder
-    return tok, _causal_model(model)
+    return tok, prepare_decoder(model, DEVICE)
 
 
 def doc_start(tok: transformers.PreTrainedTokenizerBase) -> str:
@@ -571,31 +562,6 @@ def surprise(
     }
 
 
-@runtime_checkable
-class TextGenerator(Protocol):
-    """The generation method shared by the two causal models."""
-
-    def generate(self, **kwargs: object) -> object:
-        """Generate tokens from a batch of encoded inputs and decoding options."""
-        ...
-
-
-def _generate_tokens(
-    model: object, enc: transformers.BatchEncoding, **settings: object
-) -> list[int]:
-    """Greedily continue one prompt and strip its input tokens."""
-    if not isinstance(model, TextGenerator):
-        raise TypeError("expected a model that supports generation")
-    with torch.no_grad():
-        out = model.generate(**enc, do_sample=False, **settings)
-    if not isinstance(out, torch.Tensor) or out.ndim != 2 or len(out) != 1:
-        raise RuntimeError("expected one generated sequence")
-    new = out[0, enc["input_ids"].shape[1] :].tolist()
-    if not new:
-        raise RuntimeError("the model returned no answer tokens")
-    return new
-
-
 def generate(
     tok: transformers.PreTrainedTokenizerBase, model: transformers.PreTrainedModel, prefix: str
 ) -> str:
@@ -604,7 +570,7 @@ def generate(
     Whitespace is collapsed to single spaces, for display.
     """
     enc = tok(doc_start(tok) + prefix, return_tensors="pt").to(DEVICE)
-    new = _generate_tokens(model, enc, max_new_tokens=GENERATE, pad_token_id=tok.eos_token_id)
+    new = generate_tokens(model, enc, max_new_tokens=GENERATE, pad_token_id=tok.eos_token_id)
     return " ".join(_decode(tok, new, skip=True).split())
 
 
@@ -1221,7 +1187,7 @@ def answer(
         raise TypeError("expected one encoded chat turn")
     enc = enc.to(DEVICE)
     stop = [tok.convert_tokens_to_ids(t) for t in (CHAT_TURN_END, DOC_END)]
-    new = _generate_tokens(
+    new = generate_tokens(
         model,
         enc,
         max_new_tokens=MAX_ANSWER,

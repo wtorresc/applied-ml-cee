@@ -5,9 +5,11 @@ from unittest import mock
 
 import cee_l17_transformers as attention
 import cee_l19_language_models as language
+import generation
 import numpy as np
 import pandas as pd
 import torch
+import transformers
 
 
 class LanguageTest(unittest.TestCase):
@@ -124,3 +126,47 @@ class RetrievalTest(unittest.TestCase):
                 language.recall_at(scores, np.array(target), citing, range(1, 2))
         with self.assertRaisesRegex(ValueError, "finite"):
             language.recall_at(scores * np.nan, np.array([0]), citing, range(1, 2))
+
+
+class GenerationTest(unittest.TestCase):
+    """Verify the decoder shared by Lectures 19 and 25 on CPU."""
+
+    def setUp(self) -> None:
+        """Encode a single two-token prompt with no external vocabulary."""
+        self.inputs = transformers.BatchEncoding({"input_ids": torch.tensor([[3, 4]])})
+
+    def test_greedy_decoder(self) -> None:
+        """A tiny random decoder emits only the requested continuation."""
+        config = transformers.GPT2Config(
+            vocab_size=8,
+            n_embd=8,
+            n_layer=1,
+            n_head=1,
+            n_positions=8,
+            bos_token_id=1,
+            eos_token_id=None,
+            pad_token_id=0,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            model = generation.prepare_decoder(
+                transformers.GPT2LMHeadModel(config), torch.device("cpu")
+            )
+            self.assertFalse(model.training)
+            tokens = generation.generate_tokens(model, self.inputs, max_new_tokens=2)
+            self.assertEqual(len(tokens), 2)
+            self.assertEqual(
+                tokens, generation.generate_tokens(model, self.inputs, max_new_tokens=2)
+            )
+
+    def test_invalid_output(self) -> None:
+        """Reject the wrong batch, a mismatched prompt and an empty continuation."""
+        for out in (
+            torch.tensor([[3, 4]]),
+            torch.tensor([[3, 5, 6]]),
+            torch.ones(2, 3),
+            torch.tensor([[3.0, 4.0, 1.2]]),
+        ):
+            model = mock.Mock(generate=mock.Mock(return_value=out))
+            with self.subTest(out=out), self.assertRaises(RuntimeError):
+                generation.generate_tokens(model, self.inputs)
