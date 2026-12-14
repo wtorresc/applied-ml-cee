@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 import cee_l15_convolutional_networks as cnn
+import cee_l16_segmentation as segmentation
 import cee_l18_vision_foundation as vision
 import numpy as np
 import pandas as pd
@@ -145,3 +146,71 @@ class FoundationTest(unittest.TestCase):
                 sam.masks(image, [[point]], [])
         with self.assertRaisesRegex(ValueError, "interior"):
             vision.along(np.eye(3, dtype=bool), 2)
+
+
+class SegmentationTest(unittest.TestCase):
+    """Check pixel scoring and the cost of upsampling in Lecture 16."""
+
+    def test_tolerance_and_empty_masks(self) -> None:
+        """A nearby mark on another image cannot match a missing crack."""
+        pred = np.zeros((3, 3, 4), dtype=bool)
+        truth = np.zeros_like(pred)
+        pred[[0, 1], 0, 0] = True
+        truth[0, 0, 1] = truth[2, 0, 0] = True
+        counts = segmentation.image_counts(pred, truth, tol=1)
+        self.assertEqual(counts.pooled()["f1"], 0)
+        self.assertEqual(counts.pooled()["tol_f1"], 0.5)
+        self.assertEqual(counts.pooled(np.array([0, 0]))["tol_f1"], 1)
+        self.assertEqual(segmentation.tolerant(pred, truth, tol=0), (0, 0))
+        with self.assertRaises(ValueError):
+            counts.pooled(np.array([-1]))
+        with self.assertRaises(ValueError):
+            segmentation.paired(counts, counts, np.array([[0, 1]]))
+
+    def test_invalid_masks(self) -> None:
+        """Refuse bitwise inversion of integers and broadcasting across images."""
+        b = np.zeros((2, 3, 4), dtype=bool)
+        with self.assertRaises(TypeError):
+            segmentation.counts(b, b.astype(np.uint8))
+        with self.assertRaises(ValueError):
+            segmentation.image_counts(b, b[:, :1])
+        with self.assertRaises(ValueError):
+            segmentation.image_counts(b, b, tol=-1)
+        with self.assertRaises(ValueError):
+            segmentation.f1_by_threshold(torch.full(b.shape, np.nan), torch.from_numpy(b))
+
+    def test_training_inputs_and_loss(self) -> None:
+        """A loss typo must never fall back to cross-entropy alone."""
+        x = np.zeros((1, 16, 16), dtype=np.uint8)
+        y = np.zeros_like(x, dtype=bool)
+        with self.assertRaisesRegex(ValueError, "loss"):
+            segmentation.train_unet(x, y, x, y, loss="dice")
+        with self.assertRaises(TypeError):
+            segmentation.train_unet(x, x, x, y)
+        logits = torch.full((1, 1, 2, 2), -torch.inf)
+        self.assertEqual(segmentation.dice_loss(logits, torch.zeros_like(logits)).item(), 0)
+
+    def test_grouped_convolution_cost(self) -> None:
+        """Count only the channels connected to each input and restore training mode."""
+        net = torch.nn.Sequential(
+            torch.nn.Conv2d(4, 4, 1, groups=2),
+            torch.nn.ConvTranspose2d(4, 6, 3, stride=2, groups=2),
+        ).double()
+        net[0].eval()
+        cost = segmentation.macs(net, (1, 4, 3, 5))
+        self.assertEqual(cost, 4 * 3 * 5 * (2 + 3 * 9))
+        self.assertTrue(net.training)
+        self.assertFalse(net[0].training)
+        with self.assertRaises(RuntimeError):
+            segmentation.macs(net, (1, 3, 3, 5))
+        self.assertTrue(net.training)
+        self.assertEqual(segmentation.macs(net, (1, 4, 3, 5)), cost)
+
+    def test_transpose_accumulation(self) -> None:
+        """Products must widen before einsum multiplies two bytes."""
+        x = np.full((2, 1, 1), 200, np.uint8)
+        w = np.full((2, 1, 1, 1), 2, np.uint8)
+        np.testing.assert_array_equal(segmentation.conv_transpose2d(x, w, 1), [[[800]]])
+        check = segmentation.verify_transpose()
+        self.assertLess(check["vs_pytorch"], 1e-12)
+        self.assertLess(check["vs_backward"], 1e-12)

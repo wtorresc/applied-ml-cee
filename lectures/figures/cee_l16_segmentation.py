@@ -37,7 +37,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -57,7 +57,7 @@ import aml_style
 import crack3d
 import spacenet8
 import title_art
-from common import parse_out_dir, seed_all, write_run_numbers
+from common import finite_float64, parse_out_dir, seed_all, write_run_numbers
 from crack3d import MASK_CUT, MM_PER_PX, SEVERITIES, SPLITS, Branch, H, Split, W
 from sdnet import DARK_LINE, IMAGENET_MEAN, IMAGENET_STD, WEIGHTS
 from spacenet8 import Tile
@@ -115,6 +115,10 @@ def device() -> torch.device:
 
 def counts(b: np.ndarray, y: np.ndarray) -> tuple[int, int, int]:
     """True positives, false positives, false negatives over all pixels."""
+    if b.dtype != bool or y.dtype != bool:
+        raise TypeError("threshold both masks to boolean before scoring")
+    if b.shape != y.shape or not b.size:
+        raise ValueError("expected matching nonempty masks")
     return int((b & y).sum()), int((b & ~y).sum()), int((~b & y).sum())
 
 
@@ -139,6 +143,14 @@ class Counts:
         Returns:
             precision, recall, f1, iou (strict), and tol_precision, tol_recall, tol_f1.
         """
+        if idx is not None and (
+            idx.ndim != 1
+            or not idx.size
+            or idx.dtype.kind not in "iu"
+            or np.any(idx < 0)
+            or np.any(idx >= len(self.tp))
+        ):
+            raise ValueError("expected in-range integer image indices")
         sel = slice(None) if idx is None else idx
         tp, fp, fn = (float(v[sel].sum()) for v in (self.tp, self.fp, self.fn))
         tol_p = float(self.hit_b[sel].sum()) / max(float(self.nb[sel].sum()), 1.0)
@@ -152,6 +164,13 @@ class Counts:
             "tol_recall": tol_r,
             "tol_f1": 2 * tol_p * tol_r / max(tol_p + tol_r, 1e-12),
         }
+
+
+def distances(mask: np.ndarray) -> np.ndarray:
+    """Compute Euclidean pixel distances to the nearest background pixel."""
+    result = np.empty(mask.shape, dtype=np.float64)
+    distance_transform_edt(mask, distances=result)
+    return result
 
 
 def image_counts(b: np.ndarray, y: np.ndarray, tol: int = TOL) -> Counts:
@@ -169,14 +188,18 @@ def image_counts(b: np.ndarray, y: np.ndarray, tol: int = TOL) -> Counts:
     Returns:
         The counts.
     """
+    if b.ndim != 3 or b.shape != y.shape or not b.size:
+        raise ValueError("expected aligned nonempty (images, height, width) masks")
+    if type(tol) is not int or tol < 0:
+        raise ValueError("tolerance must be a nonnegative integer number of pixels")
     names = ("tp", "fp", "fn", "hit_b", "hit_y", "nb", "ny")
     arr = {k: np.zeros(len(b), np.int64) for k in names}
     for i, (bi, yi) in enumerate(zip(b, y, strict=True)):
         arr["tp"][i], arr["fp"][i], arr["fn"][i] = counts(bi, yi)
         arr["nb"][i], arr["ny"][i] = int(bi.sum()), int(yi.sum())
         if bi.any() and yi.any():
-            arr["hit_b"][i] = int((distance_transform_edt(~yi)[bi] <= tol).sum())
-            arr["hit_y"][i] = int((distance_transform_edt(~bi)[yi] <= tol).sum())
+            arr["hit_b"][i] = int((distances(~yi)[bi] <= tol).sum())
+            arr["hit_y"][i] = int((distances(~bi)[yi] <= tol).sum())
     return Counts(**arr)
 
 
@@ -209,6 +232,8 @@ def check_interior(grid: np.ndarray | range, value: float, name: str) -> None:
 
 def resamples(n: int) -> np.ndarray:
     """``BOOT`` image-level bootstrap resamples of n images, the same for every model."""
+    if type(n) is not int or n < 1:
+        raise ValueError("expected a positive image count")
     return np.random.default_rng((SEED, 16, 9)).integers(0, n, size=(BOOT, n))
 
 
@@ -222,6 +247,8 @@ def interval(c: Counts, idx: np.ndarray) -> dict[str, list[float]]:
     Returns:
         [low, high] for f1, iou, and tol_f1.
     """
+    if idx.ndim != 2 or not idx.size or idx.shape[1] != len(c.tp):
+        raise ValueError("each bootstrap sample must have the original image count")
     vals = [c.pooled(i) for i in idx]
     return {k: [float(np.percentile([v[k] for v in vals], q)) for q in (2.5, 97.5)]
             for k in ("f1", "iou", "tol_f1")}  # fmt: skip
@@ -239,6 +266,8 @@ def paired(a: Counts, b: Counts, idx: np.ndarray, key: str = "f1") -> dict[str, 
     Returns:
         The difference and its interval.
     """
+    if idx.ndim != 2 or not idx.size or idx.shape[1] != len(a.tp) or len(a.tp) != len(b.tp):
+        raise ValueError("paired resamples must cover the same number of images")
     d = [a.pooled(i)[key] - b.pooled(i)[key] for i in idx]
     lo, hi = (float(np.percentile(d, q)) for q in (2.5, 97.5))
     return {"diff": a.pooled()[key] - b.pooled()[key], "low": lo, "high": hi}
@@ -254,6 +283,12 @@ def f1_by_threshold(p: torch.Tensor, y: torch.Tensor) -> tuple[np.ndarray, np.nd
     Returns:
         (f1, iou), one value per threshold.
     """
+    if y.dtype != torch.bool or not p.is_floating_point():
+        raise TypeError("expected floating probabilities and a boolean mask")
+    if p.shape != y.shape or not p.numel():
+        raise ValueError("probabilities and labels must have matching nonempty shapes")
+    if not torch.all((p >= 0) & (p <= 1)):
+        raise ValueError("expected finite probabilities between zero and one")
     f1, iou = [], []
     for t in THRESHOLDS:
         b = p > float(t)
@@ -401,8 +436,19 @@ def train_unet(
         The trained network and its record.
 
     Raises:
-        ValueError: If the threshold kept after the last pass is at an end of ``THRESHOLDS``.
+        TypeError: If the images or masks have the wrong dtype.
+        ValueError: If the loss, epochs or shapes are invalid or the selected threshold
+            is at an end of the grid.
     """
+    if loss not in ("bce", "bce+dice"):
+        raise ValueError(f"unknown U-Net loss {loss!r}")
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError("expected a positive integer number of epochs")
+    for images, masks in ((xt, yt), (xv, yv)):
+        if images.dtype != np.uint8 or masks.dtype != bool:
+            raise TypeError("expected uint8 range images and boolean crack masks")
+        if images.ndim != 3 or not images.size or images.shape != masks.shape:
+            raise ValueError("expected aligned nonempty batches of images and masks")
     dev = device()
     torch.manual_seed(SEED)
     net = UNet(skips=skips).to(dev)
@@ -526,7 +572,7 @@ def ltpp_figure(test: Split, branches: list[Branch], out_dir: Path) -> dict[str,
     return {"stem": LTPP_STEM, "metres": [float(v) for v in metres]}
 
 
-def attempt(splits: dict[str, Split]) -> dict[str, object]:
+def attempt(splits: dict[str, Split]) -> tuple[dict[str, object], int]:
     """The attempt before any learning: a crack is darker, so threshold the range image.
 
     The grey level is chosen on validation for the best F1. Lecture 15's 3 x 3 "darker than
@@ -536,7 +582,7 @@ def attempt(splits: dict[str, Split]) -> dict[str, object]:
         splits: The three splits.
 
     Returns:
-        Each attempt's threshold and test scores (the first with its 95% interval).
+        Each attempt's threshold and test scores, plus the grey level for the overlay.
 
     Raises:
         ValueError: If a level kept on validation is at an end of its grid.
@@ -553,7 +599,7 @@ def attempt(splits: dict[str, Split]) -> dict[str, object]:
     return {
         "dark": {"level": best, **dark.pooled(), "ci": interval(dark, resamples(len(test.x)))},
         "filter": {"level": float(best_f), **scores(filt_t > best_f, test.y)},
-    }
+    }, best
 
 
 def scores_f1(b: np.ndarray, y: np.ndarray) -> float:
@@ -599,20 +645,29 @@ def macs(net: nn.Module, shape: tuple[int, ...]) -> int:
     """
     total = 0
 
-    def hook(m: nn.Module, _inp: tuple, out: torch.Tensor) -> None:
+    def hook(m: nn.Module, inp: tuple, out: torch.Tensor) -> None:
         nonlocal total
-        k = math.prod(m.kernel_size)
-        if isinstance(m, nn.ConvTranspose2d):  # each input value stamps a c_out x k x k kernel
-            total += _inp[0].numel() * m.out_channels * k
-        else:
-            total += out.numel() * (m.in_channels // m.groups) * k
+        if isinstance(m, nn.ConvTranspose2d):
+            # Each input stamps a kernel into its own output group.
+            total += inp[0].numel() * (m.out_channels // m.groups) * math.prod(m.kernel_size)
+        elif isinstance(m, nn.Conv2d):
+            total += out.numel() * (m.in_channels // m.groups) * math.prod(m.kernel_size)
 
-    hs = [m.register_forward_hook(hook) for m in net.modules()
-          if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d))]  # fmt: skip
-    with torch.no_grad():
-        net.eval()(torch.zeros(shape))
-    for h in hs:
-        h.remove()
+    hooks = [
+        m.register_forward_hook(hook)
+        for m in net.modules()
+        if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d))
+    ]
+    modes = {m: m.training for m in net.modules()}
+    try:
+        with torch.no_grad():
+            sample = next(net.parameters(), torch.empty(0)).new_zeros(shape)
+            net.eval()(sample)
+    finally:
+        for handle in hooks:
+            handle.remove()
+        for module, training in modes.items():
+            module.training = training
     return total
 
 
@@ -707,7 +762,7 @@ def unet_levels(
     maps, sizes = [], []
     for level in keep:
         f = level[0].float().cpu()
-        y_lvl = F.adaptive_avg_pool2d(yt, f.shape[-2:])[0, 0].flatten()
+        y_lvl = F.adaptive_avg_pool2d(yt, (f.size(-2), f.size(-1)))[0, 0].flatten()
         z = f.flatten(1)
         z = (z - z.mean(1, keepdim=True)) / (z.std(1, keepdim=True) + 1e-8)
         corr = (z @ (y_lvl - y_lvl.mean())) / (y_lvl.std() + 1e-8) / z.shape[1]
@@ -794,6 +849,12 @@ def conv_transpose2d(x: np.ndarray, w: np.ndarray, stride: int) -> np.ndarray:
     Returns:
         Output, (C_out, (h - 1) * stride + k, (w - 1) * stride + k).
     """
+    x = finite_float64(x, "input")
+    w = finite_float64(w, "kernel")
+    if type(stride) is not int or stride < 1:
+        raise ValueError("stride must be a positive integer")
+    if x.ndim != 3 or w.ndim != 4 or x.shape[0] != w.shape[0] or w.shape[2] != w.shape[3]:
+        raise ValueError("expected matching input channels and square kernels")
     _, h, wd = x.shape
     _, c_out, k, _ = w.shape
     out = np.zeros((c_out, (h - 1) * stride + k, (wd - 1) * stride + k))
@@ -828,6 +889,8 @@ def verify_transpose(seed: int = SEED) -> dict[str, object]:
     y = F.conv2d(z, torch.from_numpy(w), stride=2)  # (1, 3, 5, 4): the shapes of x
     assert y.shape[1:] == x.shape, (y.shape, x.shape)
     (y * torch.from_numpy(x)[None]).sum().backward()
+    if z.grad is None:
+        raise RuntimeError("the convolution did not propagate a gradient to the input")
     return {
         "vs_pytorch": float(np.abs(ours - ref.numpy()).max()),
         "vs_backward": float(np.abs(ours - z.grad[0].numpy()).max()),
@@ -920,9 +983,20 @@ def matrix_figure(out_dir: Path) -> dict[str, list[int]]:
     return {"C": list(C.shape), "CT": list(C.T.shape)}
 
 
+class Agreement(TypedDict):
+    """Pixel agreement for a pair of labels on the same scan."""
+
+    splits: list[str]
+    iou: float
+    f1: float
+    tol1_f1: float
+    tol2_f1: float
+    pixels: list[int]
+
+
 def shift_figure(
-    test: Split, twins: dict[str, dict[str, object]], out_dir: Path
-) -> dict[str, list[float]]:
+    test: Split, twins: dict[str, Agreement], out_dir: Path
+) -> dict[str, list[int] | list[float]]:
     """Thin structures: a perfect mask moved by s pixels, scored strictly and within 2 px.
 
     Args:
@@ -945,7 +1019,7 @@ def shift_figure(
     fig, ax = plt.subplots(figsize=aml_style.SIDE)
     ax.plot(shifts, iou, marker="o", label="strict IoU")
     ax.plot(shifts, tol, marker="s", label=f"F1 within {TOL} px")
-    agree = np.mean([t["iou"] for t in twins.values()])
+    agree = float(np.mean([t["iou"] for t in twins.values()]))
     ax.axhline(agree, color=aml_style.MUTED, lw=1.2, ls=":")
     ax.text(3, agree + 0.02, "two annotators", ha="right", fontsize=10, color=aml_style.MUTED)
     ax.set_xticks(shifts)
@@ -959,8 +1033,8 @@ def shift_figure(
 
 def twins_figure(
     splits: dict[str, Split], twins: list[list[tuple[str, int]]], out_dir: Path
-) -> dict[str, dict[str, object]]:
-    """The same scan annotated twice: the labels' own agreement (the noise floor).
+) -> dict[str, Agreement]:
+    """Compare the annotations on two copies of the same scan.
 
     Args:
         splits: The three splits.
@@ -970,7 +1044,7 @@ def twins_figure(
     Returns:
         Agreement of each pair: strict IoU and F1, F1 within 1 and 2 px.
     """
-    out = {}
+    out: dict[str, Agreement] = {}
     fig, axes = plt.subplots(1, len(twins), figsize=aml_style.FULL)
     for ax, ((s1, i1), (s2, i2)) in zip(np.atleast_1d(axes), twins, strict=True):
         a, b = splits[s1].y[i1], splits[s2].y[i2]
@@ -1115,7 +1189,7 @@ def edt_figure(test: Split, i: int, box: tuple[int, int, int], out_dir: Path) ->
     """
     r, c, n = box
     m = test.y[i, r : r + n, c : c + n]
-    d = distance_transform_edt(m)
+    d = distances(m)
     fig = plt.figure(figsize=aml_style.FULL)
     grid = fig.add_gridspec(1, 2, width_ratios=[1, 1.5], wspace=0.05)
     ax0 = fig.add_subplot(grid[0])
@@ -1156,7 +1230,7 @@ def widths_figure(branches: list[Branch], skip: set[tuple[str, str]],
     values, n = np.unique(np.round(a, 1), return_counts=True)
     top = np.argsort(-n)[:4]
     fig, ax = plt.subplots(figsize=aml_style.FULL)
-    bins = np.arange(0, 41, 0.5)
+    bins = np.arange(0, 41, 0.5).tolist()
     ax.hist(r, bins=bins, color=aml_style.PALETTE[0], alpha=0.55, label="range-image ruler")
     ax.hist(a, bins=bins, color=aml_style.PALETTE[1], alpha=0.75, label="mask ruler")
     for x, name in zip((0.0, *crack3d.LTPP_MM), SEVERITIES, strict=True):
@@ -2046,7 +2120,7 @@ def grey_near_crack(splits: dict[str, Split], skip: set[tuple[str, str]]) -> dic
             g = (m > 0) & (m < 255)
             if g.any():
                 grey += int(g.sum())
-                near += int((g & maximum_filter(sp.y[i], size=3)).sum())
+                near += int((np.logical_and(g, maximum_filter(sp.y[i], size=3))).sum())
     return {"grey_pixels": grey, "near_crack": near / max(grey, 1)}
 
 
@@ -2081,13 +2155,14 @@ def twins_unet(splits: dict[str, Split], pred: np.ndarray,
     return out
 
 
-def concepts(splits: dict[str, Split], at: dict[str, int],
+def concepts(splits: dict[str, Split], at: dict[str, int], branches: list[Branch],
              out_dir: Path) -> tuple[dict[str, object], crack3d.MaskFacts]:  # fmt: skip
     """The data, the attempt, and the derive step's pictures (no training).
 
     Args:
         splits: The three splits.
         at: Test index of each named stem.
+        branches: Test branches used in the measurements.
         out_dir: Figure directory.
 
     Returns:
@@ -2104,17 +2179,20 @@ def concepts(splits: dict[str, Split], at: dict[str, int],
         "not_crack_share": 1 - float(splits["Train"].y.mean()),
         "extent_m": [H * MM_PER_PX / 1000, W * MM_PER_PX / 1000],
         "grey_masks": facts.grey_masks, "faint": facts.faint,
+        "test_branches": len(branches),
         "grey": grey_near_crack(splits, facts.faint_keys)}}  # fmt: skip
-    out["twins"] = twins_figure(splits, facts.twins, out_dir)
-    out["attempt"] = attempt(splits)
+    twins = twins_figure(splits, facts.twins, out_dir)
+    out["twins"] = twins
+    out["attempt"], level = attempt(splits)
     out["samples"] = samples_figure(test, [at[s] for s in SHOW], out_dir)
-    attempt_figure(test, at[ATTEMPT_STEM], out["attempt"]["dark"]["level"], out_dir)
-    out["sliding"] = sliding_cost()
-    sliding_figure(test, at[UNET_STEM], out["sliding"], out_dir)
+    attempt_figure(test, at[ATTEMPT_STEM], level, out_dir)
+    cost = sliding_cost()
+    out["sliding"] = cost
+    sliding_figure(test, at[UNET_STEM], cost, out_dir)
     out["transpose"] = transpose_build(out_dir) | {"verify": verify_transpose()}
     out["matrix"] = matrix_figure(out_dir)
-    out["shift"] = shift_figure(test, out["twins"], out_dir)
-    out["ltpp"] = ltpp_figure(test, crack3d.load_branches("Test"), out_dir)
+    out["shift"] = shift_figure(test, twins, out_dir)
+    out["ltpp"] = ltpp_figure(test, branches, out_dir)
     return out, facts
 
 
@@ -2162,10 +2240,11 @@ def crack_results(splits: dict[str, Split], at: dict[str, int], twins_test: list
     # sample_000131's pixels are also in training (annotated by someone else): leave it out.
     keep = np.setdiff1d(np.arange(len(test.stems)), twins_test)
     alone = cnt["unet"].pooled(keep)
+    delta = alone["f1"] - cnt["unet"].pooled()["f1"]
     out["without_twin"] = {"images": len(keep), "f1": alone["f1"], "iou": alone["iou"],
                            "tol_f1": alone["tol_f1"],
-                           "delta_f1": alone["f1"] - out["runs"]["unet"]["f1"]}  # fmt: skip
-    if not abs(out["without_twin"]["delta_f1"]) < TWIN_DELTA_MAX:
+                           "delta_f1": delta}  # fmt: skip
+    if not abs(delta) < TWIN_DELTA_MAX:
         raise ValueError(f"the test twin moves the U-Net's F1: {out['without_twin']}")
     out["unet"] = unet_figure(runs["unet"], test, at[UNET_STEM], out_dir)
     curves_figure(runs, out_dir)
@@ -2205,7 +2284,7 @@ def measuring(test: Split, pred: np.ndarray, branches: list[Branch],
     """
     meas, measured = measure(test, pred, branches, skip)
     i = test.stems.index(EDT_STEM)
-    d = distance_transform_edt(test.y[i])
+    d = distances(test.y[i])
     r, c = np.unravel_index(int(d.argmax()), d.shape)
     box = (int(np.clip(r - EDT_CROP // 2, 0, H - EDT_CROP)),
            int(np.clip(c - EDT_CROP // 2, 0, W - EDT_CROP)), EDT_CROP)  # fmt: skip
@@ -2234,9 +2313,8 @@ def main() -> None:
     test = splits["Test"]
     at = {s: test.stems.index(s) for s in (*SHOW, ATTEMPT_STEM, UNET_STEM, EDT_STEM)}
     branches = crack3d.load_branches("Test")
-    numbers, facts = concepts(splits, at, out_dir)
+    numbers, facts = concepts(splits, at, branches, out_dir)
     skip = facts.faint_keys
-    numbers["data"]["test_branches"] = len(branches)
     twins_test = [i for group in facts.twins for split, i in group if split == "Test"]
     print(f"concepts in {time.perf_counter() - t0:.0f} s", flush=True)
     res = crack_results(splits, at, twins_test, out_dir)
@@ -2247,7 +2325,7 @@ def main() -> None:
     numbers |= broken
     i = at[UNET_STEM]
     coarse_figure(test, i, res.box, pred4=res.pred[i], pred8=p8[i], out_dir=out_dir)
-    faint_figure(splits, numbers["data"]["faint"], out_dir)
+    faint_figure(splits, facts.faint, out_dir)
     numbers |= measuring(test, res.pred, branches, skip, out_dir)
     print(f"measuring in {time.perf_counter() - t0:.0f} s", flush=True)
     numbers["sn8"] = sn8_section(out_dir)

@@ -352,6 +352,10 @@ def _(mo):
 def _(DARK_LINE, correlate, np, test, val):
     def counts(b, y):
         """True positives, false positives, misses over all pixels."""
+        if b.dtype != bool or y.dtype != bool:
+            raise TypeError("threshold both masks to boolean before scoring")
+        if b.shape != y.shape or not b.size:
+            raise ValueError("expected matching nonempty masks")
         return int((b & y).sum()), int((b & ~y).sum()), int((~b & y).sum())
 
     def f1_of(b, y):
@@ -456,21 +460,27 @@ def _(Encoder, H, UNet, W, math, nn, torch):
 
         def hook(m, inp, out):
             nonlocal total
-            k = math.prod(m.kernel_size)
-            if isinstance(m, nn.ConvTranspose2d):  # each input value stamps c_out x k x k
-                total += inp[0].numel() * m.out_channels * k
-            else:
-                total += out.numel() * (m.in_channels // m.groups) * k
+            if isinstance(m, nn.ConvTranspose2d):
+                # Each input stamps a kernel into its own output group.
+                total += inp[0].numel() * (m.out_channels // m.groups) * math.prod(m.kernel_size)
+            elif isinstance(m, nn.Conv2d):
+                total += out.numel() * (m.in_channels // m.groups) * math.prod(m.kernel_size)
 
-        hs = [
+        hooks = [
             m.register_forward_hook(hook)
             for m in net.modules()
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d))
         ]
-        with torch.no_grad():
-            net.eval()(torch.zeros(shape))
-        for h in hs:
-            h.remove()
+        modes = {m: m.training for m in net.modules()}
+        try:
+            with torch.no_grad():
+                sample = next(net.parameters(), torch.empty(0)).new_zeros(shape)
+                net.eval()(sample)
+        finally:
+            for handle in hooks:
+                handle.remove()
+            for module, training in modes.items():
+                module.training = training
         return total
 
     _net = UNet()
@@ -521,8 +531,35 @@ def _(mo):
 
 @app.cell
 def _(np):
+    def _finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
     def conv_transpose2d(x, w, stride):
         """x (C_in, h, w), w (C_in, C_out, k, k) -> (C_out, (h-1)s+k, (w-1)s+k): stamps."""
+        x = _finite_float64(x, "input")
+        w = _finite_float64(w, "kernel")
+        if type(stride) is not int or stride < 1:
+            raise ValueError("stride must be a positive integer")
+        if x.ndim != 3 or w.ndim != 4 or x.shape[0] != w.shape[0] or w.shape[2] != w.shape[3]:
+            raise ValueError("expected matching input channels and square kernels")
         _, h, wd = x.shape
         _, c_out, k, _ = w.shape
         out = np.zeros((c_out, (h - 1) * stride + k, (wd - 1) * stride + k))
@@ -575,6 +612,8 @@ def _(F, SEED, conv_transpose2d, np, torch):
     assert _y.shape[1:] == _x.shape
     (_y * torch.from_numpy(_x)[None]).sum().backward()
     vs_pytorch = float(np.abs(_ours - _ref.numpy()).max())
+    if _z.grad is None:
+        raise RuntimeError("the convolution did not propagate a gradient to the input")
     vs_backward = float(np.abs(_ours - _z.grad[0].numpy()).max())
     print(
         f"shape {_ours.shape}; vs PyTorch {vs_pytorch:.1e}; vs the gradient of conv2d {vs_backward:.1e}"
@@ -618,11 +657,14 @@ def _(mo):
 
     which rank models the same way ($\text{F1} = 2\,\text{IoU} / (1 + \text{IoU})$). The
     **soft Dice loss** replaces the counts by sums of probabilities,
-    $1 - 2\sum p\,y / (\sum p + \sum y)$; it ignores true negatives, so 99% background cannot
-    dominate it (Milletari et al., 2016). Whether it helps here is measured in §4.
+    pooling pixels over the batch. We use the smoothed version
+    $1 - (2\sum p\,y + 1) / (\sum p + \sum y + 1)$, so a completely empty prediction
+    on an empty mask has zero loss. Section 4 compares training with and without this term.
 
     A crack mask is one to three pixels wide, so a one-pixel disagreement is a large share of
-    it. The next cells measure how much, and how much two annotators disagree.
+    it. Tolerant precision counts each prediction within two pixels of any true crack pixel.
+    Recall reverses the roles. Several predictions can match the same pixel, so even a wide
+    stripe can score well. Compare this score with strict IoU and the width measurements.
     """)
     return
 
@@ -631,6 +673,10 @@ def _(mo):
 def _(TOL, counts, distance_transform_edt, np):
     def image_counts(b, y, tol=TOL):
         """Per-image counts behind the strict and the tolerant scores (kept for the bootstrap)."""
+        if b.ndim != 3 or b.shape != y.shape or not b.size:
+            raise ValueError("expected aligned nonempty (images, height, width) masks")
+        if type(tol) is not int or tol < 0:
+            raise ValueError("tolerance must be a nonnegative integer number of pixels")
         c = {
             k: np.zeros(len(b), np.int64) for k in ("tp", "fp", "fn", "hit_b", "hit_y", "nb", "ny")
         }
@@ -644,6 +690,14 @@ def _(TOL, counts, distance_transform_edt, np):
 
     def pooled(c, idx=None):
         """Strict precision, recall, F1, IoU, and F1 within TOL px, over images idx (all)."""
+        if idx is not None and (
+            idx.ndim != 1
+            or not idx.size
+            or idx.dtype.kind not in "iu"
+            or np.any(idx < 0)
+            or np.any(idx >= len(c["tp"]))
+        ):
+            raise ValueError("expected in-range integer image indices")
         s = {k: float(v.sum() if idx is None else v[idx].sum()) for k, v in c.items()}
         tp, fp, fn = s["tp"], s["fp"], s["fn"]
         tp_, tr_ = s["hit_b"] / max(s["nb"], 1.0), s["hit_y"] / max(s["ny"], 1.0)
@@ -744,6 +798,12 @@ def _(DEVICE, THRESHOLDS, np, torch):
 
     def f1_by_threshold(p, y):
         """Strict F1 and IoU at every threshold in THRESHOLDS."""
+        if y.dtype != torch.bool or not p.is_floating_point():
+            raise TypeError("expected floating probabilities and a boolean mask")
+        if p.shape != y.shape or not p.numel():
+            raise ValueError("probabilities and labels must have matching nonempty shapes")
+        if not torch.all((p >= 0) & (p <= 1)):
+            raise ValueError("expected finite probabilities between zero and one")
         f1, iou = [], []
         for t in THRESHOLDS:
             b = p > float(t)
@@ -772,6 +832,7 @@ def _(
     f1_by_threshold,
     math,
     normalize,
+    np,
     predict,
     time,
     torch,
@@ -782,6 +843,17 @@ def _(
         With ``crop`` (the reduced setting), each batch is cut to one random square of that
         size: the network is fully convolutional, so it still predicts whole images.
         """
+        if loss not in ("bce", "bce+dice"):
+            raise ValueError(f"unknown U-Net loss {loss!r}")
+        if type(epochs) is not int or epochs < 1:
+            raise ValueError("expected a positive integer number of epochs")
+        for images, masks in ((xt, yt), (xv, yv)):
+            if images.dtype != np.uint8 or masks.dtype != bool:
+                raise TypeError("expected uint8 range images and boolean crack masks")
+            if images.ndim != 3 or not images.size or images.shape != masks.shape:
+                raise ValueError("expected aligned nonempty batches of images and masks")
+        if crop is not None and (type(crop) is not int or crop <= 0 or crop > min(xt.shape[1:])):
+            raise ValueError("expected a positive crop that fits in each image")
         torch.manual_seed(SEED)
         net = UNet(skips=skips).to(DEVICE)
         opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=WD)
@@ -907,7 +979,7 @@ def _(SEED, SLIDES, image_counts, np, pooled, preds, test, twins):
         print(
             "F1, U-Net minus U-Net + Dice:",
             _ci(_d),
-            "(an interval containing 0: no gain either way)",
+            "(the interval includes zero, so the direction is uncertain)",
         )
         assert _ci(_d)[0] < 0 < _ci(_d)[1]
         assert all(

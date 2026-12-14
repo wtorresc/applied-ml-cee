@@ -276,18 +276,18 @@ Soft Dice: replace counts by sums of $p_{ij}$.
 ::: notes
 On this crop: Dice = 2 × 626 / (2 × 626 + 45 + 19) =
 0.95; IoU = 626 / (626 + 45 + 19) = 0.91.
-They rank models identically (F1 = 2 IoU / (1 + IoU)). The soft Dice loss, 1 − 2 Σ p y / (Σ p +
-Σ y), ignores the true negatives, so 99% background cannot dominate it (Milletari et al., 2016);
-a common recipe for thin structures adds it to cross-entropy. Measured here, same everything
-else: validation F1 0.830 with cross-entropy alone and 0.828 with
-Dice added; on the test images the difference is +0.004 (95% interval −0.006 to +0.016,
-resampling the same images). One seed, an interval across zero: no gain either way. With the
-threshold chosen on validation, imbalance did not need a special loss here.
+They rank models identically (F1 = 2 IoU / (1 + IoU)). Our smoothed soft Dice loss is
+1 − (2 Σ p y + 1) / (Σ p + Σ y + 1), pooled over the batch. Smoothing gives zero loss
+when both the mask and predictions are empty. We tested adding this term to cross-entropy.
+Validation F1 was 0.830 with cross-entropy alone and 0.828 with Dice added.
+Test F1 for cross-entropy alone minus the combined loss was +0.004. The paired 95% interval
+was −0.006 to +0.016, resampling the same test images for each model. With one training seed,
+the direction remains uncertain. The interval omits variation from retraining.
 :::
 
 ## One pixel off costs 40% of IoU
 
-![Scores of the true test masks against themselves moved sideways by 0 to 3 pixels. Strict IoU falls from 1 to 0.61 at one pixel and 0.38 at two; F1 counting pixels within 2 pixels as hits stays at 1 until the shift exceeds 2 pixels. A dotted line marks the IoU of two annotators on the same image, about 0.7.](cee_l16_segmentation/shift.png)
+![Scores of the true test masks against themselves moved sideways by 0 to 3 pixels. Strict IoU falls from 1 to 0.61 at one pixel and 0.38 at two; F1 counting pixels within 2 pixels as hits rounds to 1 until the shift exceeds 2 pixels. A dotted line marks the IoU of two annotators on the same image, about 0.7.](cee_l16_segmentation/shift.png)
 
 ::: notes
 Most of a crack mask is one or two pixels wide (54% of the centreline points by the mask
@@ -295,7 +295,7 @@ ruler). Move a perfect mask one pixel (4 mm) and strict IoU
 drops to 0.61; two pixels, 0.38. For thin structures, strict
 overlap measures where the annotator's pen landed as much as whether the crack was found. Crack
 benchmarks therefore also report F1 with a tolerance: a predicted pixel counts if a true pixel is
-within 2 pixels (8 mm), and vice versa. We report both.
+within 2 pixels (8 mm), and vice versa. Multiple hits per pixel can reward thick stripes.
 :::
 
 ## The same image, annotated twice
