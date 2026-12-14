@@ -40,13 +40,13 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | 5 | What can an inner validation fold influence? | Tune ridge penalties and relative lasso penalties on whole designs. Fit the scaler and calculate the lasso zeroing penalty on inner training rows only. Refit both on all outer training designs. |
 | 6 | Does the screen help at the owner's inspection capacity? | Compare with rating rules at the same flagged share. The threshold minimizing realized test cost is a retrospective benchmark. |
 | 7 | Do inferred regimes transfer to a different detector? | Distinguish applying the Glisan model unchanged from fitting on unlabeled Stark/Washington observations. Agreement with speed labels in the fitting period cannot establish physical onset or performance on future traffic. |
-| 8 | Does tuning transfer to another site or state? | Keep tuning inside each outer split. Keep the tuned and untuned forests distinct. Separate feature attribution from the within-site thickness comparison. |
+| 8 | Does tuning transfer to another site or state? | Keep sites or states intact in both loops. Break ties on inner scores in favour of the simpler setting. Separate feature attribution from the within-site thickness comparison. |
 
 ### Uncertainty and decisions
 
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
-| 9 | Was a quiet reference week available before the alarm? | Burst-window fits use the event itself. Use the earlier reference for online detection and count false alarms over time. |
+| 9 | Was a quiet reference week available before the alarm? | Burst-window fits use the event itself. Use the earlier reference for online detection. Count hits during the burst and report false alarms and missed leaks separately. |
 | 10 | Is the lower tail calibrated for strong mixes? | Compare pinball loss and coverage by predicted strength. A fitted crossing for one mix does not certify future batches. |
 | 11 | Which labels could the forecaster have seen? | Withhold the last seven issue dates at each development boundary. Rising weeks are defined by the future outcome. Use them for retrospective diagnosis. |
 | 12 | Did each method spend the same number of simulations? | Random and Bayesian searches each get 15 calls. The full grid gets 16. The denser reference scan estimates the achievable gap for this simulator. |
@@ -58,11 +58,11 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | 13 | Is a gain due to optimization or a different test population? | Compare methods at equal passes and distinguish step-selection seeds from reporting seeds. Use the later inspection cycle for generalization. |
 | 14 | Will the surrogate be used inside the training box? | Measure interpolation and extrapolation separately. Networks can share bias. Report grid coverage empirically and check the optimized setting with the simulator. |
 | 15 | Is the test photograph new? | Hold out all its tiles. In the sibling experiment, average only labelled neighbours. Use the training crack rate where none are available, keeping the same test denominator. A new structure or camera requires a stronger holdout. |
-| 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate images and the result without the duplicate. Report physical calibration separately from overlap, and group spatially adjacent tiles. |
+| 16 | How sensitive are pixel scores and widths to the annotation and resolution? | Check duplicate scans and group adjacent tiles. Multiple hits can share a labelled pixel. Report strict overlap, tolerant overlap and calibrated widths separately. |
 | 17 | How much information did the representation receive? | Compare the probes on identical photos. Separate pretraining data, local labels and inference cost. Use chronological reports when evaluating vocabulary transfer. |
 | 18 | Could a new owner reproduce the screen without any labels? | Prompt selection uses 47 validation photos. The largest threshold draw uses 42 of those same photos. Count unique labelled photos across fitting, prompt choice, regularization and threshold selection. |
 | 19 | Is a wrong answer a retrieval failure or a reading failure? | Exclude the citing section and resolve tied scores in document order. Score retrieval, supported answers and abstention separately. A recent pretrained model could already have seen a public test document. |
-| 20 | Can a held-out flow become a training input? | A 14-day history crosses even a whole-year boundary. Count overlaps in the flow model. Rain through the target day describes a simulation unless a rain forecast is supplied. |
+| 20 | Can a held-out flow become a training input? | A 14-day history crosses even a whole-year boundary. Count overlaps and select seeds before the test period. Treat observed target-day rain as a perfect forecast scenario. |
 
 ### Structure, physics and professional decisions
 

@@ -69,6 +69,36 @@ mixture to that period's unlabeled occupancies gave 462 errors on the same perio
 This comparison describes adaptation to a second detector. Use later observations
 to estimate the performance of a frozen local threshold.
 
+### Lecture 8 · Break ties inside the training folds
+
+The [tree exercise](notebooks/cee_l08_trees_explanations.py) computes the reduction
+in squared error from the two child means. Squaring integer responses could overflow
+and subtracting two large sums of squares could hide a small improvement. The resulting
+tree agreed with scikit-learn to within 5 × 10⁻¹⁷ on the 360 sections. For Shapley
+values, mixing a fractional feature into integer background rows now retains the
+fraction. The contributions explain a model prediction, without identifying a causal
+effect of changing that feature.
+
+For the state partition with seed 3, leaf sizes 80 and 160 gave identical inner
+mean squared errors in the fifth outer fold. Summing trees in a fixed order lets the
+simpler setting win the tie consistently. With 160 the pooled R² was −0.0448.
+Substituting 80 gave −0.0380. Both are below the training-mean baseline. The
+partition checks reject repeated test rows and groups that cross the holdout boundary.
+
+### Lecture 9 · Count detections during the burst
+
+The [simulated pressure series](lectures/build/fig/cee_l09_robust_estimation/numbers.json)
+has five-minute readings. The alarm first fired five minutes after the burst began.
+It stayed silent for the preceding 2,016 readings and also missed the October leak
+on pipe p158. A post-repair alarm cannot count as a detection of the March event.
+
+Huber fitting gives zero residuals unit weight and recomputes the scale at the final
+coefficients using the [statsmodels convention](https://www.statsmodels.org/stable/_modules/statsmodels/robust/robust_linear_model.html).
+The [RANSAC trial formula](https://scikit-learn.org/stable/modules/generated/sklearn.linear_model.RANSACRegressor.html)
+assumes independent draws. The exercise samples two distinct rows per trial, so
+the count is approximate. Even an uncontaminated pair can have equal predictors.
+A search with no usable consensus now fails explicitly.
+
 ### Lectures 10 and 12 · Define the quantity and the comparison budget
 
 The strength example distinguishes a conditional mean, a median and a lower conditional
@@ -173,6 +203,19 @@ The shared score function reports recall and review share at the chosen threshol
 Accuracy always uses 0.5. Scores and labels must be aligned vectors. Otherwise a
 column of probabilities can be compared against every label by NumPy broadcasting.
 
+### Lecture 16 · Distinguish local agreement from width accuracy
+
+Shifting the [crack masks](lectures/build/fig/cee_l16_segmentation/numbers.json)
+by two pixels lowered strict IoU from 1 to 0.38. F1 within two pixels still rounded
+to 1. Several predicted pixels can match one labelled pixel. A high tolerant score
+can therefore coexist with an incorrect width. Scores now require aligned boolean
+masks, and an empty reference mask supplies no nearby matches.
+
+Adding the smoothed Dice term changed test F1 by −0.004. For cross-entropy alone
+minus the combined loss, the paired 95% interval ran from −0.006 to +0.016.
+Resampling images measures uncertainty for one fitted pair of networks. The
+interval includes zero and leaves uncertainty from retraining unmeasured.
+
 ### Lectures 17 and 19 · Check each report and each retrieval candidate
 
 A batch can contain the expected total number of masks while an individual report
@@ -203,6 +246,12 @@ distinct test dates whose measured flow appears in a training input. With the se
 These counts apply to models that use past flow. The chronological comparison better
 represents a future forecast. Every model must supply a finite prediction on each
 observed day. Previously, a missing prediction could count as a negative alert.
+
+The network and windowed models now widen unsigned day indices before subtracting
+lags. Training rejects overlapping periods and stops before optimization if there
+are no usable windows. The cache distinguishes all training dates, including sets
+of equal length with the same start date. The scoring code rejects predictions that
+would lose precision in conversion to double and checks each Chronos quantile.
 
 Of 2,191 observed test days, 10 exceeded the training threshold. Persistence and the
 forest each caught four. They produced six and one false alarms respectively. Several
@@ -268,7 +317,7 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  110 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  113 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
@@ -283,8 +332,11 @@ Earlier reruns of Lectures 1, 3 and 5 matched the results then published with
 default thread settings. Both concrete comparisons in Lecture 17 also matched.
 For Lecture 2 only the neighbour verification changed. For Lecture 7 the update counts,
 unrounded likelihoods and trace densities changed. The classification results held.
-The revised slides for Lectures 2, 3, 5, 7, 14 and 21 were rebuilt in PowerPoint and PDF.
-In the latest runs Lecture 4 reproduced its published numbers and Lecture 5 changed
+The revised slides for Lectures 2, 3, 5, 7, 8, 9, 14, 16 and 21 were rebuilt in PowerPoint
+and PDF. Rendering all 93 pages of Lectures 8, 9 and 16 at 720 pixels changed only
+the three revised teaching slides. Lecture 16 changed speaker notes and alternative
+text, so its original PDF was retained.
+Lecture 4 reproduced its published numbers and Lecture 5 changed
 the lasso results above. Lecture 14 reproduced all reported values apart from timings.
 The Lecture 4 clustering illustration differed in a small patch with one thread.
 Its default-thread rendering matched the original PNG byte for byte.
@@ -292,6 +344,14 @@ Its default-thread rendering matched the original PNG byte for byte.
 In an earlier check, a single-thread Lecture 3 run
 changed 47 values tied to neighbour ordering. The curves moved by up to 0.0007 and
 the selected values of k stayed the same. Record thread settings with future runs.
+
+The full CPU runs for Lectures 8 and 9 matched all 27 published PNG, JSON and
+TeX files byte for byte. The Lecture 8 control used the earlier code with the
+same single-worker forest setting. For Lecture 16, all nine result groups
+computed before training matched. The Lecture 20 CPU checks
+covered both LSTM forecasting scenarios and a CNN simulation for ten optimizer
+steps each. The trained LSTM recurrence agreed with PyTorch within 2 × 10⁻¹⁶.
+Chronos also returned ordered 5th, 50th and 95th percentiles for three days.
 
 This host had no usable CUDA device. The full reference experiments for Lectures 16–22
 and 25 and GPU power measurements remain unverified. CPU attempts included partial
@@ -320,9 +380,12 @@ matched their previous files byte for byte.
   files and compared the cells with fresh exports. This check does not execute every
   notebook. Lectures 2, 3 and 7 completed on CPU both as marimo scripts and by executing
   the exported Jupyter code cells sequentially. Lecture 12 and the reduced Lecture 17
-  notebook also completed on CPU. The exported code cells for Lectures 4, 5 and 14
-  completed on CPU in this round. Lecture 21 completed on the reduced CPU setting.
-  All 318 training-independent entries agreed with the published results, including
+  notebook also completed on CPU. All exported code cells for Lectures 4, 5, 8, 9 and 14
+  completed on CPU. For Lectures 16 and 20, the cells through the training definitions
+  ran with small CPU training examples. A two-pass U-Net check selected the lowest
+  threshold. A 22-pass check on larger crops selected 0.50. Both checked execution
+  only. Lecture 21 completed on the reduced CPU setting.
+  Its 318 training-independent entries agreed with the published results, including
   all 287 numeric values exactly. All four reduced searches ended at a boundary.
   The reduced fits check the workflow and cannot reproduce the full-budget scores.
   Selected Lecture 15 Jupyter cells reproduced the corrected sibling comparison,
@@ -336,7 +399,7 @@ matched their previous files byte for byte.
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
   or independently certify an external estimate.
-- All 134 regression tests passed in a clean Git archive. The earlier clean build preserved the
+- All 158 regression tests passed in a clean Git archive. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -347,11 +410,11 @@ matched their previous files byte for byte.
 
 ### Static typing
 
-Pyright 1.1.414 reported **253 diagnostics across 13 lecture figure scripts** in a
+Pyright 1.1.414 reported **140 diagnostics across nine lecture figure scripts** in a
 pass over 66 tracked files. The 23 preparation and publication tools, all 15 shared
-figure modules and the scripts for Lectures 2–7, 11, 14, 15, 17–19, 21, 26 and 28
-were clear. The previous pass reported 393 diagnostics. This round resolved 38 in
-Lecture 14, 36 in Lecture 21 and 33 each in Lectures 4 and 5.
+figure modules and the scripts for Lectures 2–9, 11, 14–21, 26 and 28 were clear.
+The previous pass reported 253 diagnostics. This round resolved 32 in Lecture 20,
+28 in Lecture 9, 27 in Lecture 8 and 26 in Lecture 16.
 A diagnostic count alone cannot measure how many runtime bugs were fixed.
 
 The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
@@ -364,6 +427,6 @@ accepts one length scale per input. Lecture 14 retains the legacy
 because changing to `rng` with the same integer changes the simulator inputs.
 No diagnostic category is disabled in the project.
 
-The largest remaining groups are Lectures 20 (32), 9 (28), 8 (27) and 16 (26).
+The largest remaining groups are Lectures 13 (25), 24 (23), 1 (22) and 23 (18).
 Check the assumptions behind each array shape and optional result and compare
 the resulting plots and predictions with the published runs.
