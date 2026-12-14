@@ -36,7 +36,7 @@ import sys
 import time
 import zipfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
@@ -316,30 +316,29 @@ def windows_sweep(r: River) -> WindowSweep:
             val_nse.setdefault(name, {})[target] = [float(np.median(v)) for v in by_seed]
             if name == "forest":
                 forest_seeds[target] = by_seed
-    best = max(
+    # Stable ordering breaks ties the same way for the winner and runner-up.
+    ranked = sorted(
         ((n, t, k) for n in val_nse for t in val_nse[n] for k in range(len(WINDOWS))),
         key=lambda c: val_nse[c[0]][c[1]][c[2]],
-    )
-    name, target, ik = best
-    runner = sorted(
-        (
-            (val_nse[n][t][k], n, t, WINDOWS[k])
-            for n in val_nse
-            for t in val_nse[n]
-            for k in range(len(WINDOWS))
-        ),
         reverse=True,
-    )[1]
+    )
+    name, target, ik = ranked[0]
+    runner, response, index = ranked[1]
     runner_up: dict[str, object] = {
-        "model": runner[1],
-        "target": runner[2],
-        "k": runner[3],
-        "val_nse": runner[0],
+        "model": runner,
+        "target": response,
+        "k": WINDOWS[index],
+        "val_nse": val_nse[runner][response][index],
     }
     if not 0 < ik < len(WINDOWS) - 1:
         raise ValueError(f"the chosen window {WINDOWS[ik]} is at the edge of WINDOWS; widen it")
     setting = Setting(name, target, WINDOWS[ik])
-    chosen: dict[str, object] = asdict(setting) | {"val_nse": val_nse[name][target][ik]}
+    chosen: dict[str, object] = {
+        "model": name,
+        "target": target,
+        "k": setting.k,
+        "val_nse": val_nse[name][target][ik],
+    }
     fit19 = issued(np.concatenate([r.train, r.val]))
     test = {"persistence": camels.nse(r.flow[r.test], r.flow[at_test])}
     for years, fit in ((19, fit19), (15, fit_tr)):
@@ -469,8 +468,8 @@ def scales_figure(r: River, out_dir: Path) -> dict[str, float]:
     aml_style.save(fig, out_dir, "scales")
     month = pd.Series(q, index=pd.DatetimeIndex(d)).groupby(lambda x: x.month).mean()
     return {
-        "wettest_month": int(month.index[month.argmax()]),
-        "driest_month": int(month.index[month.argmin()]),
+        "wettest_month": int(month.index.to_numpy()[month.argmax()]),
+        "driest_month": int(month.index.to_numpy()[month.argmin()]),
         "month_ratio": float(month.max() / month.min()),
         "largest_rise_2013": float(np.nanmax(change)),
         "years": int(keep.sum() // 365),
@@ -549,7 +548,7 @@ def unit_hydrograph_figure(r: River, uh: Hydrograph, out_dir: Path) -> None:
         rain = r.rain[d[0]] + r.rain[d[1]]
         b.annotate(
             f"{rain:.0f} mm of rain",
-            (r.dates[peak], max(r.flow[peak], uh["sim"][peak])),
+            (float(mdates.date2num(r.dates[peak])), float(max(r.flow[peak], uh["sim"][peak]))),
             xytext=xy,
             textcoords="offset points",
             fontsize=11,
@@ -659,7 +658,9 @@ def sarima_figure(s: MonthlyForecast, out_dir: Path) -> None:
         ms=3,
         label="SARIMA, 1 month ahead",
     )
-    ax.axvline(np.datetime64("2008-10-01"), color=aml_style.MUTED, lw=1, ls=":")
+    ax.axvline(
+        float(mdates.date2num(np.datetime64("2008-10-01"))), color=aml_style.MUTED, lw=1, ls=":"
+    )
     ax.set_yscale("log")
     ax.set_ylabel("flow (mm/day, log)")
     ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=10, frameon=False, ncol=1)
@@ -790,6 +791,8 @@ def fourier_figure(p: Passage, out_dir: Path) -> dict[str, object]:
             va="center",
             fontsize=12,
         )
+    if first is None or not len(first):
+        raise ValueError("no Fourier terms found")
     axes[-1].set_xlabel("seconds after the train has left")
     fig.subplots_adjust(hspace=0.15, right=0.84)
     aml_style.save(fig, out_dir, "fourier")
@@ -947,9 +950,9 @@ def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> FrequencyAl
     """
     f = daily(times, freqs[:, MODE - 1])
     temp_d = daily(times, temp).reindex(f.index)
-    days = f.index
-    pre = days < RETROFIT[0]
-    post = days > RETROFIT[1]
+    days = pd.DatetimeIndex(f.index)
+    pre = days < pd.Timestamp(RETROFIT[0])
+    post = days > pd.Timestamp(RETROFIT[1])
     ok = temp_d.notna().to_numpy()
     ref = pre & ok  # the reference rows of both alarms
     after = post & ok
@@ -963,7 +966,7 @@ def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> FrequencyAl
     frozen = ref & (temp_d < 0).to_numpy()
     # The autumn weeks as the reference: each alarm's own band, and a residual band as wide as
     # the naive one's (its own rests on the few autumn days with a temperature reading)
-    base = (days >= BASELINE[0]) & (days <= BASELINE[1])
+    base = (days >= pd.Timestamp(BASELINE[0])) & (days <= pd.Timestamp(BASELINE[1]))
     later = pre & ~base  # the healthy days after the autumn weeks: all have a temperature
     assert (later <= ok).all()
     a_mu, a_sd = f[base].mean(), f[base].std(ddof=1)
@@ -979,7 +982,7 @@ def alarm(times: np.ndarray, freqs: np.ndarray, temp: np.ndarray) -> FrequencyAl
         "retrofit_shift_pct": float(100 * (f[post].median() / f[pre].median() - 1)),
         "retrofit_shift_hz": float(f[post].median() - f[pre].median()),
         "frost_peak_hz": float(f[pre].max()),
-        "frost_peak_month": f[pre].idxmax().strftime("%Y-%m"),
+        "frost_peak_month": days[pre][int(f[pre].argmax())].strftime("%Y-%m"),
         "post_median_hz": float(f[post].median()),
         "resid_post_median_hz": float(resid[post].median()),
         "resid_pre_median_hz": float(resid[pre].median()),
@@ -1027,7 +1030,8 @@ def alarm_figure(al: FrequencyAlarm, out_dir: Path) -> None:
     a = fig.add_subplot(grid[0, :])
     post = f.index > RETROFIT[1]
     pre = f.index < RETROFIT[0]
-    a.axvspan(np.datetime64(RETROFIT[0]), np.datetime64(RETROFIT[1]), color="#E6E6E6")
+    start, end = mdates.date2num(np.asarray(RETROFIT, dtype="datetime64[D]"))
+    a.axvspan(start, end, color="#E6E6E6")
     a.plot(f.index, f, color=aml_style.PALETTE[0], lw=0, marker=".", ms=4)
     a.axhspan(mu - 3 * sd, mu + 3 * sd, color=aml_style.PALETTE[2], alpha=0.18)
     a.set_ylabel("Hz", fontsize=11)
@@ -1045,7 +1049,7 @@ def alarm_figure(al: FrequencyAlarm, out_dir: Path) -> None:
     b.set_ylabel("Hz", fontsize=11)
     b.legend(fontsize=10, frameon=False, loc="upper right")
     c = fig.add_subplot(grid[1, 1])
-    c.axvspan(np.datetime64(RETROFIT[0]), np.datetime64(RETROFIT[1]), color="#E6E6E6")
+    c.axvspan(start, end, color="#E6E6E6")
     c.plot(resid.index, resid, color=aml_style.PALETTE[0], lw=0, marker=".", ms=3)
     c.axhspan(-3 * rsd, 3 * rsd, color=aml_style.PALETTE[2], alpha=0.18)
     c.set_ylabel("Hz above the fit", fontsize=11)
@@ -1106,7 +1110,7 @@ YEARS = (1, 2, 5, 15)  # training years for the data-size test: the last ones be
 # validation is checked every CHECK_STEPS steps, a run stops PATIENCE_STEPS after its best check
 # and keeps that check's weights, and MAX_STEPS caps it. Kept runs must stop by patience. A
 # 1-year run peaks near step 40: checked every 20 steps, its kept validation NSE moved by up to
-# 0.06 against checks every 5 (r5 review, 2026-11-20), so checks come every 5 steps.
+# 0.06 compared with checks every 5 steps.
 CHECK_STEPS = 5
 PATIENCE_STEPS = 600
 MAX_STEPS = 12_000
@@ -1205,9 +1209,13 @@ def samples(data: Basins, days: np.ndarray, seq: int) -> torch.Tensor:
 
     A window qualifies only if every one of its inputs is known.
     """
+    if type(seq) is not int or seq < 1:
+        raise ValueError("sequence length must be a positive integer")
+    days = day_indices(days)
+    if np.any(days < 0) or np.any(days >= data.x.shape[1]) or np.unique(days).size != len(days):
+        raise ValueError("expected distinct target days within the record")
     h = data.task.horizon
-    last = days - h
-    last = last[last - seq + 1 >= 0]
+    last = days[days >= seq - 1 + h] - h
     b, t = np.meshgrid(np.arange(data.x.shape[0]), last, indexing="ij")
     b, t = b.ravel(), t.ravel()
     known = data.unknown[b, t + 1] - data.unknown[b, t - seq + 1] == 0
@@ -1289,6 +1297,8 @@ def predict(model: nn.Module, data: Basins, days: np.ndarray, seq: int) -> np.nd
             p = pairs[i : i + PREDICT_BATCH]
             x, _ = gather(data, p, seq)
             yh = model(x).cpu().numpy()
+            if yh.shape != (len(p),):
+                raise ValueError("expected one flow prediction per sequence")
             pb, pt = p[:, 0].cpu().numpy(), p[:, 1].cpu().numpy() + data.task.horizon
             out[pb, [pos[int(t)] for t in pt]] = yh * data.scale[pb]
     return out
@@ -1332,13 +1342,21 @@ def train(
         days: Target days of training, validation, and test.
         seq: Days of input per prediction.
     """
-    train_days, val_days, test_days = days
+    if kind not in ("lstm", "cnn"):
+        raise ValueError(f"unknown model {kind!r}")
+    train_days, val_days, test_days = (day_indices(d) for d in days)
+    if not all(len(d) for d in (train_days, val_days, test_days)):
+        raise ValueError("training, validation and test periods must be nonempty")
+    if train_days.max() >= val_days.min() or val_days.max() >= test_days.min():
+        raise ValueError("training, validation and test targets must be chronological")
+    pairs = samples(data, train_days, seq)
+    if not len(pairs):
+        raise ValueError("no complete training windows")
     seed_all(seed)
     t0 = time.perf_counter()
     n_in = data.x.shape[2]
     model = (LSTMNet(n_in) if kind == "lstm" else CNN1d(n_in)).to(data.x.device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
-    pairs = samples(data, train_days, seq)
     gen = torch.Generator(device="cpu").manual_seed(seed)
     best, best_step, step, stopped = -np.inf, 0, 0, False
     best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -1379,7 +1397,7 @@ def run(
     run, so a run that two comparisons share (the 15-year forecaster of the data-size test, the
     home basin among the fifteen) is trained once and reused.
     """
-    key = (data.gauges, data.task, kind, seed, lr, int(train_days[0]), len(train_days))
+    key = (data.gauges, data.task, kind, seed, lr, day_indices(train_days).tobytes())
     if key not in _RUNS:
         days = (train_days, cam.period("val"), cam.period("test"))
         _RUNS[key] = train(data, kind, seed, lr, days=days)
@@ -1407,15 +1425,24 @@ def bracket(score: Callable[[float], float]) -> tuple[float, dict[float, float]]
     while todo:
         lr = todo.pop(0)
         tried[lr] = score(lr)
-        best = max(tried, key=tried.get)
+        if np.isnan(tried[lr]) or tried[lr] == np.inf:
+            raise ValueError("expected finite validation NSE or -inf for divergence")
+        best = max(tried, key=tried.__getitem__)
         if not todo and best in (min(tried), max(tried)):
             i = LR_LADDER.index(best) + (-1 if best == min(tried) else 1)
             if not 0 <= i < len(LR_LADDER):
                 raise ValueError(f"the best rate {best:g} ends LR_LADDER; widen it")
             todo.append(LR_LADDER[i])
-    best = max(tried, key=tried.get)
+    best = max(tried, key=tried.__getitem__)
     assert min(tried) < best < max(tried), (best, tried)  # interior
     return best, tried
+
+
+class SearchRecord(TypedDict):
+    """Validation performance and stopping points for each learning rate."""
+
+    lr: float
+    tried: dict[str, dict[str, object]]
 
 
 @dataclass
@@ -1423,7 +1450,7 @@ class Tuned:
     """The runs at the learning rate validation chose, and the record of the search."""
 
     runs: list[Run]  # one per seed (several basins: their order in ``gauges``, seeds inside)
-    record: dict[str, object]
+    record: SearchRecord
 
 
 def tune(
@@ -1469,7 +1496,7 @@ def tune(
     assert not capped, f"runs that hit MAX_STEPS near the kept rate {lr:g}: {capped}"
     first = [r.best_step for r in by_rate[lr] if r.best_step <= CHECK_STEPS]
     assert not first, f"kept runs at rate {lr:g} whose best check is the first: {first}"
-    record = {
+    record: SearchRecord = {
         "lr": lr,
         "tried": {
             f"{q:g}": {
@@ -1513,8 +1540,13 @@ def lstm_scratch(x: torch.Tensor, lstm: nn.LSTM) -> tuple[torch.Tensor, torch.Te
     Returns:
         Hidden states (seq, hidden) and cell states (seq, hidden).
     """
-    w_ih, w_hh = lstm.weight_ih_l0, lstm.weight_hh_l0  # (4H, C), (4H, H)
-    b = lstm.bias_ih_l0 + lstm.bias_hh_l0  # (4H,)
+    if lstm.num_layers != 1 or lstm.bidirectional or lstm.proj_size or not lstm.bias:
+        raise ValueError("expected one unidirectional layer with biases and no projection")
+    if x.ndim != 2 or x.shape[1] != lstm.input_size or not len(x):
+        raise ValueError("expected a nonempty sequence with one feature vector per day")
+    weights = dict(lstm.named_parameters())
+    w_ih, w_hh = weights["weight_ih_l0"], weights["weight_hh_l0"]
+    b = weights["bias_ih_l0"] + weights["bias_hh_l0"]
     n = lstm.hidden_size
     h = torch.zeros(n, dtype=x.dtype, device=x.device)
     c = torch.zeros_like(h)
@@ -1546,7 +1578,25 @@ def verify_lstm(model: LSTMNet, data: Basins, day: int) -> dict[str, float]:
     }
 
 
-def summary(t: Tuned) -> dict[str, object]:
+class SeedSummary(SearchRecord):
+    """Test scores at the learning rate selected on validation data."""
+
+    test_median: float
+    test_min: float
+    test_max: float
+    test: list[float]
+    best_steps: list[int]
+    seconds: float
+
+
+class DataSize(TypedDict):
+    """Results by training period, in water years."""
+
+    lstm: dict[int, SeedSummary]
+    forest: dict[int, float]
+
+
+def summary(t: Tuned) -> SeedSummary:
     """Median and range of test NSE over seeds (each run's median over its basins), the rate."""
     rs = t.runs
     s = np.array([float(np.median(r.test_nse)) for r in rs])
@@ -1562,12 +1612,14 @@ def summary(t: Tuned) -> dict[str, object]:
 
 
 def median_run(rs: list[Run]) -> Run:
-    """The run whose test score is the median of the seeds' (for the figures)."""
+    """Select a retrospective illustration by test NSE, never a deployment model."""
     t = [float(np.median(r.test_nse)) for r in rs]
-    return rs[int(np.argsort(t)[len(t) // 2])]
+    if not t or len(t) % 2 == 0 or not np.isfinite(t).all():
+        raise ValueError("a median run requires an odd number of finite scores")
+    return rs[int(np.argsort(t, kind="stable")[len(t) // 2])]
 
 
-def data_size(cam: camels.Camels, r: River, chosen: Setting, full: Tuned) -> dict[str, object]:
+def data_size(cam: camels.Camels, r: River, chosen: Setting, full: Tuned) -> DataSize:
     """Test NSE of tomorrow's flow against years of training record: LSTM vs forest.
 
     Each uses the last ``n`` water years before WY2005 for training, the same validation years,
@@ -1578,7 +1630,7 @@ def data_size(cam: camels.Camels, r: River, chosen: Setting, full: Tuned) -> dic
     """
     data = basins(cam, [camels.HOME], FORECAST)
     tr = cam.period("train")
-    out: dict[str, dict[int, object]] = {"lstm": {}, "forest": {}}
+    out: DataSize = {"lstm": {}, "forest": {}}
     for n in YEARS:
         days = tr[cam.dates[tr] >= np.datetime64(f"{2004 - n}-10-01")]
         assert (n == 15) == (len(days) == len(tr))
@@ -1819,6 +1871,10 @@ def chronos_forecast(
     Returns:
         Quantile forecasts of flow t+1, shape (len(days), len(levels)).
     """
+    if not levels or not all(0 < q < 1 for q in levels):
+        raise ValueError("quantile levels must lie strictly between zero and one")
+    if not len(days):
+        raise ValueError("expected at least one forecast day")
     inputs = []
     for t in issue_days(days, context, len(r.flow)):
         item: dict[str, object] = {"target": r.flow[t - context + 1 : t + 1].astype(np.float32)}
@@ -1829,7 +1885,10 @@ def chronos_forecast(
         inputs.append(item)
     with torch.no_grad():
         q, _ = pipe.predict_quantiles(inputs, prediction_length=1, quantile_levels=list(levels))
-    return np.stack([qi[0, 0].float().cpu().numpy() for qi in q])
+    forecasts = np.stack([qi[0, 0].float().cpu().numpy() for qi in q])
+    if forecasts.shape != (len(days), len(levels)) or not np.isfinite(forecasts).all():
+        raise ValueError("expected a finite forecast per day and quantile")
+    return forecasts
 
 
 class ChronosScores(TypedDict):
@@ -1854,14 +1913,13 @@ def chronos_scores(pipe: Chronos2Pipeline, r: River) -> ChronosScores:
     if best in (CONTEXTS[0], CONTEXTS[-1]):
         raise ValueError(f"the chosen context {best} is at the edge of CONTEXTS; widen it")
     out: ChronosScores = {"context": best, "val_nse": val, "test": {}}
-    for name, kw in (
-        ("flow", {"rain": False}),
-        ("rain", {"rain": True}),
-        ("tomorrow_rain", {"rain": True, "tomorrow_rain": True}),
+    for name, rain, future in (
+        ("flow", False, False),
+        ("rain", True, False),
+        ("tomorrow_rain", True, True),
     ):
-        out["test"][name] = camels.nse(
-            r.flow[r.test], chronos_forecast(pipe, r, issued(r.test), best, **kw)[:, 0]
-        )
+        forecast = chronos_forecast(pipe, r, issued(r.test), best, rain=rain, tomorrow_rain=future)
+        out["test"][name] = camels.nse(r.flow[r.test], forecast[:, 0])
     return out
 
 
@@ -1956,7 +2014,8 @@ def probe(features: np.ndarray, target: np.ndarray, regions: np.ndarray) -> floa
 def basin_map(emb: np.ndarray, cam: camels.Camels, out_dir: Path) -> dict[str, object]:
     """k-means on the embeddings (Lecture 4), mapped; probes for snow and aridity."""
     z = PCA(20, random_state=SEED).fit_transform(StandardScaler().fit_transform(emb))
-    labels = KMeans(CLUSTERS, n_init=20, random_state=SEED).fit_predict(z)
+    clustering = KMeans(CLUSTERS, random_state=SEED).set_params(n_init=20)
+    labels = clustering.fit_predict(z)
     a = cam.attrs
     order = np.argsort([a["frac_snow"][labels == k].median() for k in range(CLUSTERS)])
     rank = np.empty(CLUSTERS, int)
@@ -2110,9 +2169,7 @@ def window_build(r: River, out_dir: Path) -> dict[str, object]:
     }
 
 
-def data_size_figure(
-    ds: dict[str, object], chronos_nse: float, chosen: Setting, out_dir: Path
-) -> None:
+def data_size_figure(ds: DataSize, chronos_nse: float, chosen: Setting, out_dir: Path) -> None:
     """Test NSE against years of training record: LSTM from scratch, forest, Chronos-2 (none)."""
     fig, ax = plt.subplots(figsize=aml_style.FULL)
     yrs = list(YEARS)
@@ -2271,7 +2328,7 @@ def title_art_figure(r: River, uh: Hydrograph, modes: np.ndarray, out_dir: Path)
     )
 
 
-def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], Hydrograph]:
+def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], Hydrograph, Setting]:
     """The windows, the filter, SARIMA, the random-day split: numbers, and the filter."""
     numbers: dict[str, object] = {"scales": scales_figure(r, out_dir)}
     numbers["picture"] = window_build(r, out_dir)
@@ -2284,23 +2341,24 @@ def river_stage(r: River, out_dir: Path) -> tuple[dict[str, object], Hydrograph]
     s = sarima(r)
     sarima_figure(s, out_dir)
     numbers["sarima"] = {k: s[k] for k in ("params", "rmse_log", "band90_coverage")}
-    numbers["split"] = random_split(r, setting_of(sweep["chosen"]))
-    return numbers, uh
+    chosen = setting_of(sweep["chosen"])
+    numbers["split"] = random_split(r, chosen)
+    return numbers, uh, chosen
 
 
-def bridge_stage(r: River, out_dir: Path) -> dict[str, object]:
+def bridge_stage(r: River, out_dir: Path) -> tuple[dict[str, object], np.ndarray]:
     """KW51: the records, Fourier series, spectrum, spectrogram, and the frequency alarm."""
     p = passage()
     times, freqs, temp = tracked()
     numbers: dict[str, object] = {"series": series_figure(r, p, times, freqs, out_dir)}
     numbers["fourier"] = fourier_figure(p, out_dir)
-    numbers["spectrum"] = spectrum_figure(p, times, freqs, out_dir)
+    numbers["spectrum"] = spectrum = spectrum_figure(p, times, freqs, out_dir)
     numbers["spectrogram"] = spectrogram_figure(p, out_dir)
     spectrogram3d_figure(p, out_dir, elev=30.0, azim=-110.0)  # chosen from six views
     al = alarm(times, freqs, temp)
     alarm_figure(al, out_dir)
     numbers["alarm"] = {k: v for k, v in al.items() if k not in ("series", "temp", "resid")}
-    return numbers
+    return numbers, np.asarray(spectrum["modes_that_hour"])
 
 
 def simulate_stage(
@@ -2357,7 +2415,7 @@ def forecast_stage(cam: camels.Camels) -> tuple[dict[str, object], dict[Task, Tu
 def chronos_stage(
     cam: camels.Camels,
     r: River,
-    ds: dict[str, object],
+    ds: DataSize,
     chosen: Setting,
     out_dir: Path,
 ) -> tuple[dict[str, object], Chronos2Pipeline, int]:
@@ -2431,28 +2489,28 @@ def main() -> None:
     r = river(cam)
     cols = ["gauge_name", "area_gages2", "frac_snow", "aridity"]
     numbers: dict[str, object] = {"basin": cam.attrs.loc[cam.basin(camels.HOME), cols].to_dict()}
-    river_numbers, uh = river_stage(r, out_dir)
+    river_numbers, uh, chosen = river_stage(r, out_dir)
     numbers |= river_numbers
-    chosen = setting_of(numbers["windows"]["chosen"])
     assert chosen.model == "forest", chosen  # the slides name the forest
-    numbers |= bridge_stage(r, out_dir)
+    bridge, modes = bridge_stage(r, out_dir)
+    numbers |= bridge
     log(f"river and bridge in {time.perf_counter() - t0:.0f} s")
     numbers["ladder_end"] = ladder_end(cam)
     numbers |= simulate_stage(cam, r, uh, out_dir)
     log(f"simulators in {time.perf_counter() - t0:.0f} s")
     fc_numbers, fc = forecast_stage(cam)
     numbers |= fc_numbers
-    numbers["data_size"] = data_size(cam, r, chosen, fc[FORECAST])
+    numbers["data_size"] = sizes = data_size(cam, r, chosen, fc[FORECAST])
     log(f"forecasters and data size in {time.perf_counter() - t0:.0f} s")
     numbers["regional"] = regional(cam)
     numbers["runs"] = len(_RUNS)
     log(f"networks ({len(_RUNS)} runs) in {time.perf_counter() - t0:.0f} s")
-    chronos_numbers, pipe, context = chronos_stage(cam, r, numbers["data_size"], chosen, out_dir)
+    chronos_numbers, pipe, context = chronos_stage(cam, r, sizes, chosen, out_dir)
     numbers |= chronos_numbers
     numbers["alerts"] = decide_stage(
         cam, r, fc, chosen, pipe=pipe, context=context, out_dir=out_dir
     )
-    title_art_figure(r, uh, np.asarray(numbers["spectrum"]["modes_that_hour"]), out_dir)
+    title_art_figure(r, uh, modes, out_dir)
     aml_style.thumbnails(out_dir, ("windows", "response", "spectrogram", "data_size"))
     write_run_numbers(numbers, out_dir, t0)
     log(f"done in {time.perf_counter() - t0:.0f} s")

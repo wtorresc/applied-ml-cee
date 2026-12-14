@@ -501,13 +501,18 @@ def _(ATTRS, DAILY, PERIODS, dataclass, np, pd):
 
         1 is a perfect fit; 0 is no better than the observed mean of the same days.
         """
-        obs, sim = np.asarray(obs, float), np.asarray(sim, float)
+        obs, sim = np.asarray(obs), np.asarray(sim)
+        if obs.dtype.kind not in "iuf" or sim.dtype.kind not in "iuf":
+            raise TypeError("observations and predictions must be real numbers")
         if obs.shape != sim.shape:
             raise ValueError(f"shapes differ: {obs.shape} vs {sim.shape}")
         ok = np.isfinite(obs) & np.isfinite(sim)
         if ok.sum() < 2:
             raise ValueError("fewer than two days to score")
-        o, s = obs[ok], sim[ok]
+        o = obs[ok].astype(np.float64, casting="same_value", copy=False)
+        s = sim[ok].astype(np.float64, casting="same_value", copy=False)
+        if np.ptp(o) == 0:
+            raise ValueError("NSE is undefined for constant observations")
         return float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2))
 
     return load_camels, nse
@@ -934,7 +939,7 @@ def _(
         name, target, k = chosen
         return windowed_forecast(name, k, fit_days, score_days, target=target, **kw)
 
-    return chosen_forecast, issue_days, issued, window, windowed_forecast
+    return chosen_forecast, day_indices, issue_days, issued, window, windowed_forecast
 
 
 @app.cell
@@ -1724,8 +1729,13 @@ def _(torch):
 
         x is one window, (seq, channels); returns the hidden and cell states, (seq, hidden).
         """
-        w_ih, w_hh = lstm.weight_ih_l0, lstm.weight_hh_l0  # (4H, C), (4H, H)
-        b = lstm.bias_ih_l0 + lstm.bias_hh_l0  # (4H,)
+        if lstm.num_layers != 1 or lstm.bidirectional or lstm.proj_size or not lstm.bias:
+            raise ValueError("expected one unidirectional layer with biases and no projection")
+        if x.ndim != 2 or x.shape[1] != lstm.input_size or not len(x):
+            raise ValueError("expected a nonempty sequence with one feature vector per day")
+        weights = dict(lstm.named_parameters())
+        w_ih, w_hh = weights["weight_ih_l0"], weights["weight_hh_l0"]
+        b = weights["bias_ih_l0"] + weights["bias_hh_l0"]
         n = lstm.hidden_size
         h = torch.zeros(n, dtype=x.dtype, device=x.device)
         c = torch.zeros_like(h)
@@ -1762,6 +1772,7 @@ def _(
     SLIDES,
     cam,
     dataclass,
+    day_indices,
     nn,
     np,
     nse,
@@ -1846,9 +1857,13 @@ def _(
 
     def samples(data, days, seq):
         """(basin, last input day) pairs whose target day is in days, observed, inputs known."""
+        if type(seq) is not int or seq < 1:
+            raise ValueError("sequence length must be a positive integer")
+        days = day_indices(days)
+        if np.any(days < 0) or np.any(days >= data.x.shape[1]) or np.unique(days).size != len(days):
+            raise ValueError("expected distinct target days within the record")
         h = data.task.horizon
-        last = days - h
-        last = last[last - seq + 1 >= 0]
+        last = days[days >= seq - 1 + h] - h
         b, t = np.meshgrid(np.arange(data.x.shape[0]), last, indexing="ij")
         b, t = b.ravel(), t.ravel()
         known = data.unknown[b, t + 1] - data.unknown[b, t - seq + 1] == 0
@@ -1887,6 +1902,8 @@ def _(
                 p = pairs[i : i + PREDICT_BATCH]
                 x, _ = gather(data, p, seq)
                 yh = model(x).cpu().numpy()
+                if yh.shape != (len(p),):
+                    raise ValueError("expected one flow prediction per sequence")
                 pb, pt = p[:, 0].cpu().numpy(), p[:, 1].cpu().numpy() + data.task.horizon
                 out[pb, [pos[int(t)] for t in pt]] = yh * data.scale[pb]
         return out
@@ -1910,13 +1927,21 @@ def _(
         the best check's weights. seed seeds the weights, dropout, and batch order; days are
         the target days of training, validation, and test.
         """
-        train_days, val_days, test_days = days
+        if kind not in ("lstm", "cnn"):
+            raise ValueError(f"unknown model {kind!r}")
+        train_days, val_days, test_days = (day_indices(d) for d in days)
+        if not all(len(d) for d in (train_days, val_days, test_days)):
+            raise ValueError("training, validation and test periods must be nonempty")
+        if train_days.max() >= val_days.min() or val_days.max() >= test_days.min():
+            raise ValueError("training, validation and test targets must be chronological")
+        pairs = samples(data, train_days, seq)
+        if not len(pairs):
+            raise ValueError("no complete training windows")
         seed_all(seed)
         t0 = time.perf_counter()
         n_in = data.x.shape[2]
         model = (LSTMNet(n_in) if kind == "lstm" else CNN1d(n_in)).to(data.x.device)
         opt = torch.optim.Adam(model.parameters(), lr=lr)
-        pairs = samples(data, train_days, seq)
         gen = torch.Generator(device="cpu").manual_seed(seed)
         best, best_step, step, stopped = -np.inf, 0, 0, False
         best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -1949,7 +1974,7 @@ def _(
     def run(data, kind, seed, lr, *, train_days):
         """One run on the standard validation and test years, trained once per setting."""
         max_steps = MAX_STEPS if SLIDES else MAX_STEPS_REDUCED[kind]
-        key = (data.gauges, data.task, kind, seed, lr, int(train_days[0]), len(train_days))
+        key = (data.gauges, data.task, kind, seed, lr, day_indices(train_days).tobytes())
         if key not in _runs:
             _runs[key] = train(data, kind, seed, lr, days=(train_days, va, te), max_steps=max_steps)
         return _runs[key]
@@ -1965,13 +1990,15 @@ def _(
         while todo:
             lr = todo.pop(0)
             tried[lr] = score(lr)
-            best = max(tried, key=tried.get)
+            if np.isnan(tried[lr]) or tried[lr] == np.inf:
+                raise ValueError("expected finite validation NSE or -inf for divergence")
+            best = max(tried, key=tried.__getitem__)
             if not todo and best in (min(tried), max(tried)):
                 i = LR_LADDER.index(best) + (-1 if best == min(tried) else 1)
                 if not 0 <= i < len(LR_LADDER):
                     raise ValueError(f"the best rate {best:g} ends LR_LADDER; widen it")
                 todo.append(LR_LADDER[i])
-        best = max(tried, key=tried.get)
+        best = max(tried, key=tried.__getitem__)
         assert min(tried) < best < max(tried), (best, tried)  # interior
         return best, tried
 
@@ -2038,7 +2065,9 @@ def _(
     def median_run(rs):
         """The run whose test score is the median of the seeds'."""
         t = [float(np.median(r.test_nse)) for r in rs]
-        return rs[int(np.argsort(t)[len(t) // 2])]
+        if not t or len(t) % 2 == 0 or not np.isfinite(t).all():
+            raise ValueError("a median run requires an odd number of finite scores")
+        return rs[int(np.argsort(t, kind="stable")[len(t) // 2])]
 
     return (
         FORECAST,
@@ -2614,6 +2643,10 @@ def _(
 
         Returns quantile forecasts of flow t + 1 for each day t, shape (len(days), len(levels)).
         """
+        if not levels or not all(0 < q < 1 for q in levels):
+            raise ValueError("quantile levels must lie strictly between zero and one")
+        if not len(days):
+            raise ValueError("expected at least one forecast day")
         inputs = []
         for t in issue_days(days, context, len(flow)):
             item = {"target": flow[t - context + 1 : t + 1].astype(np.float32)}
@@ -2624,7 +2657,10 @@ def _(
             inputs.append(item)
         with torch.no_grad():
             q, _ = pipe.predict_quantiles(inputs, prediction_length=1, quantile_levels=list(levels))
-        return np.stack([qi[0, 0].float().cpu().numpy() for qi in q])
+        forecasts = np.stack([qi[0, 0].float().cpu().numpy() for qi in q])
+        if forecasts.shape != (len(days), len(levels)) or not np.isfinite(forecasts).all():
+            raise ValueError("expected a finite forecast per day and quantile")
+        return forecasts
 
     chronos_weights = sum(_p.numel() for _p in pipe.model.parameters())
     print(f"Chronos-2: {chronos_weights / 1e6:.1f} million weights")

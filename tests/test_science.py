@@ -99,6 +99,10 @@ class MetricTest(unittest.TestCase):
         self.assertEqual(camels.nse(obs, np.full(4, 2)), 0)
         with self.assertRaises(ValueError):
             camels.nse(np.ones(4), obs)
+        with self.assertRaises(TypeError):
+            camels.nse(obs, np.ones(4, dtype=complex))
+        with self.assertRaises(ValueError):
+            camels.nse(obs, np.array([2**53 + 1, 1, 2, 3]))
 
     def test_recall_rank(self) -> None:
         """Round decimal targets up exactly and include ties at the cutoff."""

@@ -104,15 +104,20 @@ def nse(obs: np.ndarray, sim: np.ndarray) -> float:
     1 is a perfect fit; 0 is no better than the observed mean of the same days.
 
     Raises:
-        ValueError: If the shapes differ, too few days are finite or observations are constant.
+        TypeError: If either array contains non-real values.
+        ValueError: If shapes differ, fewer than two days are paired, the observations
+            are constant or a paired value would lose precision in float64.
     """
-    obs, sim = np.asarray(obs, float), np.asarray(sim, float)
+    obs, sim = np.asarray(obs), np.asarray(sim)
+    if obs.dtype.kind not in "iuf" or sim.dtype.kind not in "iuf":
+        raise TypeError("observations and predictions must be real numbers")
     if obs.shape != sim.shape:
         raise ValueError(f"shapes differ: {obs.shape} vs {sim.shape}")
     ok = np.isfinite(obs) & np.isfinite(sim)
     if ok.sum() < 2:
         raise ValueError("fewer than two days to score")
-    o, s = obs[ok], sim[ok]
+    o = obs[ok].astype(np.float64, casting="same_value", copy=False)
+    s = sim[ok].astype(np.float64, casting="same_value", copy=False)
     if np.ptp(o) == 0:
         raise ValueError("NSE is undefined for constant observations")
     return float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2))
