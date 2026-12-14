@@ -161,8 +161,9 @@ pixi exec --spec pyright==1.1.414 pyright
 ```
 
 [Pyright](pyrightconfig.json) checks the figure scripts, utilities and data preparation
-code. Marimo checks notebook cells separately. The full type check still reports
-[open issues](REVIEW.md#static-typing). To check the utilities alone, append
+code. Marimo checks notebook cells separately. The [review](REVIEW.md#static-typing)
+records the results and the library annotations that require local exceptions.
+To check the utilities alone, append
 `lectures/tools/*.py scripts/*.py` to the Pyright command.
 
 ### Numerical and publication checks

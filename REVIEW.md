@@ -119,11 +119,33 @@ quantile. A fitted fifth percentile alone cannot certify a design. Evaluation ne
 loss for that quantile and an independent check of how frequently strength falls below it,
 including in relevant subgroups.
 
+The old lowest band started at zero. It missed 71 negative fitted means from 14 tests
+on 11 designs. The three bands now contain 2,608, 3,724 and 1,357 predictions,
+accounting for all 7,689 held-out predictions. Negative predictions remain visible
+as extrapolation errors. Below 30 MPa the residual SD is 6.0 MPa. The share of
+measurements below the fitted lower limit changes as follows.
+
+| Method | Previous share | Corrected share | 95% design bootstrap interval |
+|---|---:|---:|---:|
+| Constant training quantile | 12.9% | 15.3% | 11.6–19.3% |
+| Mean minus 1.645 residual SDs | 2.9% | 2.8% | 1.2–4.7% |
+| Quantile regression | 7.6% | 7.4% | 4.6–10.4% |
+
+The bootstrap resamples designs with their predictions held fixed. It measures
+sensitivity to the evaluated designs. It omits the variation from refitting the
+models. The overall and high-strength results, including the 13.5% used in
+Lecture 11, are unchanged.
+
 For valve selection, random and Bayesian search each spend 15 simulations. The full grid
 uses 16. Label the grid separately when comparing efficiency. A scan with no feasible
 settings now fails explicitly. An optimum at the edge calls for a wider search. The
 shared simulator checks report times against the requested duration before a daily
 minimum or a mass balance can be computed.
+
+The Gaussian process now discards failed or nonfinite optimizer results. At zero
+predictive variance a pressure equal to the service threshold is feasible. The
+expected improvement is the positive part of the gain. A small positive variance
+would assign only a 50% chance of feasibility at that threshold.
 
 ### Lecture 11 · Forecasts must use information available at issue time
 
@@ -320,6 +342,42 @@ degenerate matches and records no pose when the distance cap eliminates all pair
 On 5,000 synthetic points, the known-motion check recovered the target with RMS error
 below 3 × 10⁻¹⁵. A real scan still needs an independent alignment check.
 
+The covariance features are computed before splitting rooms. A comparison of
+the 24 nearest neighbours for each of the 1,577,190 points after voxel selection
+found identical distances and indices with the revised search. For 26,919 points
+(1.71%), at least one neighbour belongs to another room. This shares geometry
+across the split. The training columns still exclude the held-out labels.
+The comparison asks how well these models label other rooms in the same scan.
+
+To audit this count on CPU, run the following from the repository root with the
+course environment active and the Lecture 22 sample prepared. Each query uses
+the same 24 entries as the covariance features, including the query point.
+
+```bash
+PYTHONPATH=lectures/figures python - <<'PYTHON'
+import numpy as np
+
+import cee_l22_point_clouds as clouds
+import craslab
+
+scan = clouds.prepare(craslab.load_sample(), clouds.VOXEL)
+tree = clouds.point_index(scan.xyz)
+crossing = 0
+for start in range(0, len(scan.xyz), 100_000):
+    rows = slice(start, start + 100_000)
+    _, nearest = tree.query(scan.xyz[rows], k=clouds.K_EIG)
+    mixed = scan.room[nearest] != scan.room[rows, None]
+    crossing += np.count_nonzero(mixed.any(axis=1))
+print(crossing, len(scan.xyz), crossing / len(scan.xyz))
+PYTHON
+```
+
+PointNet fills the final set in each column by sampling points from
+that column. A point can therefore receive two predictions with different global
+features. The code explicitly keeps its final prediction and scores it once.
+A small CPU fold reproduced the previous predictions, sparse confusion counts,
+training losses and split sizes for all methods.
+
 ### Lecture 23 · Check initial conditions and output times
 
 The truncated consolidation series has a small residual at time zero. The
@@ -360,6 +418,28 @@ The tables retain the original timing measurements. The reduced notebook ran
 through the same solver check. The full water-balance assertions also passed
 against the three regenerated network results.
 
+### Lecture 25 · Separate replay from model performance
+
+A fractional hour can round to an integer when converted to binary floating
+point. The harness now checks the decimal input first. Calculator evidence uses
+the last digit as written, including its exponent. The script and notebook both
+replayed 548 conversations containing 1,892 replies. Every recorded tally matched.
+This checks the harness against those transcripts. The scorer and tools still
+share a simulator, so independent validation would require another reference.
+
+### Lecture 27 · Check denominators before interpreting a disparity
+
+A group with no positive cases has undefined recall. A group without negative
+cases has undefined false-alarm rate. When no bridge is flagged, precision is
+undefined. The report distinguishes each of these cases from a measured zero.
+The county bootstrap omits undefined draws and rejects a rate interval when at
+least 2.5% of draws lack its denominator. This is a reporting rule for this
+exercise. For small groups, inspect the underlying counts and missing draws.
+
+Thresholds use attainable validation rates. For example, seven catches among
+100 positives meet a target of 7%. Rounding a floating-point product up could
+require eight. The strict threshold now includes all ties at the selected score.
+
 ### Lectures 16–22, 25 and 28 · Reproduce the energy estimate after checkout
 
 The energy ledger previously used the modification time of each result file. A checkout
@@ -390,7 +470,7 @@ the board limit. A facility energy estimate would require additional measurement
   [PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/).
   The existing Ruff configuration retains 100 columns and exceptions for reactive
   notebook cells and mathematical notation. Ruff and its formatting check passed on
-  116 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
+  121 Python files. ShellCheck and Bash syntax checks passed on all 18 shell scripts.
 
 ### Reproduction coverage
 
@@ -401,7 +481,30 @@ the board limit. A facility energy estimate would require additional measurement
 | 20 | The river and bridge stages matched, including alert counts for persistence and both forest scenarios. Chronos-2 returned three finite CPU forecasts. |
 | 21, 22, 25 | Checked the 2,017-step hydraulic week, 135 building meshes, point registration, agent tool outputs and the peak mass imbalance. The reduced Lecture 25 replay reproduced 1,130 checked values. |
 
-The latest pass reran the figure scripts for Lectures 1, 13, 23 and 24 on CPU.
+The latest CPU runs of Lectures 12 and 27 reproduced the published figures
+and non-timing results. Lecture 27's notebook matched 906 recorded values.
+An independent grouping of the Lecture 10 predictions confirmed the revised
+counts and rates. Both the PowerPoint and the tagged PDF were rebuilt. A
+page-by-page comparison of the PDFs found changes on pages 4, 14 and 24.
+Visual checks confirmed the revised table, chart and recap. The other 22
+rendered pages matched exactly. The exported notebooks for Lectures 10, 12
+and 27 completed on CPU.
+
+The reduced Lecture 22 notebook completed on CPU. The three networks
+ran for two epochs on the split holding out room 110. The notebook
+also checked the five-room height baseline, the known motion, all seven
+starting angles, 135 model elements and the wall classifications. This
+run exercises the training code. Reproducing the published neural scores
+would require the full 100 epochs in each of five folds.
+
+Lecture 25 also ran live on CPU with the two pinned Qwen3.5 models in
+float32. On the same ten questions, the 0.8B model escalated all ten. The
+2B model returned seven correct reports and escalated three. Comparing
+only reports would hide the difference in how many questions each model
+answered. The small sample and different inference precision limit comparisons
+with the full runs.
+
+The preceding pass reran the figure scripts for Lectures 1, 13, 23 and 24 on CPU.
 Lecture 13's additional interval scenario was checked separately in the notebook
 and script. The revised decks for Lectures 13, 23 and 24 contain 82 pages. Comparing
 rendered pages against the previous versions located eight changed pages. All
@@ -474,13 +577,17 @@ matched their previous files byte for byte.
   The shared metric cells for Lectures 15, 17 and 18 were also checked against the
   Python implementation with valid, non-finite, complex and misaligned inputs.
 - The numerical scan originally flagged 428 mentions. After the corrections,
-  [158 source notes](lectures/number_sources.tsv) account for 424 remaining mentions
+  [156 source notes](lectures/number_sources.tsv) account for 420 remaining mentions
   without direct matches in each deck's own results. The register distinguishes
   estimates, examples, settings, identifiers, derived results, other lectures and
   external sources. The raw scan still exits nonzero. The automated comparison
   detects changes to the registered tokens. It cannot verify the surrounding claims
-  or independently certify an external estimate.
-- All 181 regression tests passed in a clean Git archive. The earlier clean build preserved the
+  or independently certify an external estimate. Four Lecture 10 mentions now
+  coincide with unrelated rounded interval endpoints. Their independent derivations
+  remain important. The two fitted limits differ by 28.88 − 27.70 ≈ 1.2 MPa,
+  the ratio of pinball slopes is 0.95 / 0.05 = 19 in two places, and 34 / 746
+  rounds to 4.6% strictly below the fitted quantile.
+- All 209 regression tests passed in a clean Git archive. The earlier clean build preserved the
   SHA-256 hashes of all 85 tracked publication files. The published equation text also
   matched across 335 PowerPoint equations after changes to the fallback renderer.
 - A fresh Pixi environment used cached packages and the documented Linux CPU setup.
@@ -491,22 +598,25 @@ matched their previous files byte for byte.
 
 ### Static typing
 
-Pyright 1.1.414 reported **52 diagnostics across five lecture figure scripts** in a
-pass over 66 tracked files. The 23 preparation and publication tools and all 15 shared
-figure modules were clear. The previous pass reported 140 diagnostics. This round
-resolved 25 in Lecture 13, 23 in Lecture 24, 22 in Lecture 1 and 18 in Lecture 23.
-A diagnostic count alone cannot measure how many runtime bugs were fixed.
+Pyright 1.1.414 reported **zero errors and zero warnings** across 67 tracked
+Python files in the figure, preparation and publication directories. This closes
+the previous 52 diagnostics in Lectures 10, 12, 22, 25 and 27. Lectures 19 and
+25 now share a decoder module. The [instructions](README.md#static-typing)
+pin pandas stubs to 3.0.5.260730. Notebook checks run separately.
 
-The [reproduction instructions](README.md#static-typing) pin the pandas stubs to
-3.0.5.260730. Four local exceptions have regression checks. Matplotlib accepts a
-fractional [3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html)
-and [marker height](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.scatter.html).
-The [Matérn kernel](https://scikit-learn.org/stable/modules/generated/sklearn.gaussian_process.kernels.Matern.html)
-accepts one length scale per input. Lecture 14 retains the legacy
-[Sobol seed](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.Sobol.html)
-because changing to `rng` with the same integer changes the simulator inputs.
-No diagnostic category is disabled in the project.
+Eight line-level exceptions remain for library annotations. No diagnostic
+category is disabled across the project.
 
-The remaining diagnostics are in Lectures 22 (16), 10 (11), 27 (10), 12 (8)
-and 25 (7). Check array dimensions and numerical assumptions before changing
-types, then compare predictions and plots with the published runs.
+- Matplotlib accepts a fractional
+  [3D zoom](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.set_box_aspect.html),
+  continuous marker heights, arrays of heights and fractional
+  [marker sizes](https://matplotlib.org/stable/api/_as_gen/mpl_toolkits.mplot3d.axes3d.Axes3D.scatter.html).
+- Scikit-learn accepts one length scale per input in its
+  [Matérn kernel](https://scikit-learn.org/stable/modules/generated/sklearn.gaussian_process.kernels.Matern.html)
+  and a boolean for
+  [early stopping](https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.HistGradientBoostingClassifier.html).
+- The [Latin hypercube](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.LatinHypercube.html)
+  and [Sobol](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.Sobol.html)
+  samplers retain SciPy's legacy seed argument. Passing the same integer as
+  `rng` changes the initial settings. Compare the generated designs before
+  updating SciPy or migrating the arguments.

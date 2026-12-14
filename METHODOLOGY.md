@@ -47,9 +47,9 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
 | 9 | Was a quiet reference week available before the alarm? | Burst-window fits use the event itself. Use the earlier reference for online detection. Count hits during the burst and report false alarms and missed leaks separately. |
-| 10 | Is the lower tail calibrated for strong mixes? | Compare pinball loss and coverage by predicted strength. A fitted crossing for one mix does not certify future batches. |
+| 10 | Is the lower tail calibrated for strong mixes? | Count every prediction exactly once, including negative fitted means. Compare pinball loss and coverage by predicted strength. Repeated splits share training data and cannot certify a particular mix. |
 | 11 | Which labels could the forecaster have seen? | Withhold the last seven issue dates at each development boundary. Rising weeks are defined by the future outcome. Use them for retrospective diagnosis. |
-| 12 | Did each method spend the same number of simulations? | Random and Bayesian searches each get 15 calls. The full grid gets 16. The denser reference scan estimates the achievable gap for this simulator. |
+| 12 | Did each method spend the same number of simulations? | Random and Bayesian searches each get 15 calls. The full grid gets 16. The denser reference scan estimates the achievable gap for this simulator. Only converged fits enter the search. Check exact feasibility when predictive variance is zero. |
 
 ### Sensing and representation
 
@@ -69,12 +69,12 @@ Use the [notebook index](notebooks/00_index.md) to find the experiments. The
 | Lecture | Question for the comparison | Interpretation |
 |---|---|---|
 | 21 | What changes across held-out days? | BattLeDIM's 2019 SCADA records are synthetic. Both evaluations use the same network. Compare methods on the same hidden sensors, report missing estimates and leave precision undefined when no flags are raised. Use independent utility data to assess field performance and another network to test transfer. |
-| 22 | Were any held-out rooms seen during development? | Rooms 110 and 111 figured in earlier model development. Treat leave-one-room-out scores as a comparison on this building. Use nested room selection or a new scan for confirmation. |
+| 22 | Were any held-out rooms seen during development? | Rooms 110 and 111 figured in earlier development. After thinning, 1.71% of points have a neighbour across a room boundary. Test transfer on a new scan or recompute neighbourhoods separately within each split to isolate the geometry. |
 | 23 | Where is the differential equation enforced? | Compare with the reference at the same times and locations. Check the initial and boundary conditions, local errors near the front and global conservation. A first sampled crossing depends on the sampling interval. |
 | 24 | Is the new storm larger or sampled differently? | Keep each storm together. Separate range extrapolation from sampling-rate changes. Compare flow integrals above base over the same time window and check late outflow separately. Include training time in runtime comparisons. |
-| 25 | Who supplies the reference answer? | The tool and scorer share a simulator and tolerance. Passing provenance tests consistency with the tool. Independent measurement or a second solver is needed to test the tool itself. |
+| 25 | Who supplies the reference answer? | The tool and scorer share a simulator and tolerance. Check calculator operands at their stated precision. A successful replay establishes consistency with the tool. Independent measurement or a second solver is needed to test the tool itself. |
 | 26 | Do the controllers see the same demand and information? | Pair held-out demand draws. Distinguish a retimed schedule with demand information from an online controller. Include unfinished trips in the comparison. |
-| 27 | Which groups have enough positive cases to estimate recall? | Inspect counts and county-cluster intervals. A county-level vulnerability measure cannot identify individual vulnerability. Treat small intersections as exploratory. |
+| 27 | Which groups have enough positive cases to estimate recall? | Inspect counts and county-cluster intervals. Distinguish a zero rate from an undefined rate when the denominator is missing. County vulnerability cannot identify individual vulnerability. Treat small intersections as exploratory. |
 | 28 | What falls inside the energy accounting boundary? | The ledger estimates board energy and caps overlapping draws. A facility estimate needs other loads and cooling. Scheduling decisions require a marginal emissions analysis. |
 
 ## Further reading
