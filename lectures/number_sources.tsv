@@ -40,21 +40,21 @@ lecture	lines	mentions	kind	basis
 08	374	45	Source	Grinsztajn et al. tabular benchmark. https://arxiv.org/abs/2207.08815
 09	12,22	0.5 96% | 0.5 96%	Prior	Lecture 6 threshold and accuracy of the majority baseline.
 09	24	0.5	Derived	The maximum of p(1 − p) is at p = 1/2.
-09	41,42,65,219	15 | 23 | 15 | 15	Identifier	BattLeDIM 2018 leak log, event p673, start and repair dates.
+09	41,42,65,221	15 | 23 | 15 | 15	Identifier	BattLeDIM 2018 leak log, event p673, start and repair dates.
 09	62,63,64	0.50 0.40 | 1.16 0.31 | 0.31 0.38 0.78 0.85	Derived	Differences of pressures in attempt.rows, multiplied by the quiet-period slope.
 09	72	3.786 0.71 15	Result	Signed trace.w0 and trace.resid at the worked timestamp after the burst.
 09	89	0.6745	Derived	The normal 75th percentile converts median absolute deviation to Gaussian scale.
 09	103	0.25	Example	Coordinates on the standardized Huber loss diagram.
-09	163,166	0.99 | 0.5	Example	Assumed success probability and contamination in the trial-count exercise.
-09	175,324,346	20 27 | 20 27 | 20 27	Setting	February dates of the reference week in 2018.
-09	210,224	1.00 | 1.00	Setting	Identity line as a unit-slope baseline.
-09	217,260,262,270,281,382,415,416	0.73 | 0.73 | 15 0.73 | 0.53 0.52 0.73 | 0.73 | 0.53 0.52 | 0.53 | 0.73	Result	Magnitudes of the negative shifts in fits.shift for clean, OLS, Huber and RANSAC.
-09	233,276,286,287	20 | 20 20 | 20 | 20	Setting	The threshold sensitivity experiment repeats each fit over 20 seeds.
-09	278	20 1.16 1.75 20	Estimate	Seed count and approximate locations of the clusters in ransac_seeds.
-09	311,313	-0.08 15 | 15 0.6 0.8	Result	Negative alarm.threshold_m rounded for display, first alarm time and approximate residual band.
-09	328,329	0.31 0.24 | −0.083	Result	Magnitudes of sensor drops and signed alarm threshold in the slow-leak example.
-09	358,359,364	126 | 39 | 346	Source	Daily volume times 365, rounded to billions. Liemberger and Wyatt (2019). https://doi.org/10.2166/ws.2018.129
-09	383	20 0.73	Result	Failed seeds out of 20 and absolute RANSAC shift from fits.
+09	164,167	0.99 | 0.5	Example	Assumed success probability and contamination in the trial-count exercise.
+09	176,326,348	20 27 | 20 27 | 20 27	Setting	February dates of the reference week in 2018.
+09	212,226	1.00 | 1.00	Setting	Identity line as a unit-slope baseline.
+09	219,262,264,272,283,384,417,418	0.73 | 0.73 | 15 0.73 | 0.53 0.52 0.73 | 0.73 | 0.53 0.52 | 0.53 | 0.73	Result	Magnitudes of the negative shifts in fits.shift for clean, OLS, Huber and RANSAC.
+09	235,278,288,289	20 | 20 20 | 20 | 20	Setting	The threshold sensitivity experiment repeats each fit over 20 seeds.
+09	280	20 1.16 1.75 20	Estimate	Seed count and approximate locations of the clusters in ransac_seeds.
+09	313,315	-0.08 15 | 15 0.6 0.8	Result	Negative alarm.threshold_m rounded for display, first alarm time and approximate residual band.
+09	330,331	0.31 0.24 | −0.083	Result	Magnitudes of sensor drops and signed alarm threshold in the slow-leak example.
+09	360,361,366	126 | 39 | 346	Source	Daily volume times 365, rounded to billions. Liemberger and Wyatt (2019). https://doi.org/10.2166/ws.2018.129
+09	385	20 0.73	Result	Failed seeds out of 20 and absolute RANSAC shift from fits.
 10	12,22,44,45,302	9.0 9.0 | 90 9.0 | 57% 3,179 | 58% | 418	Prior	Lecture 5 decision and cement_question. Predictions recur across splits.
 10	26,27	0.016 | 0.33	Prior	Lecture 9 scale estimates on quiet and contaminated windows.
 10	36,211	75 1.645 | 75 90 95 95	Setting	Plotted quantile levels in fan and reliability. The one-sided Gaussian multiplier is Φ⁻¹(0.95).

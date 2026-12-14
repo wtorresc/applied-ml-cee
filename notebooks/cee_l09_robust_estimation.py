@@ -162,7 +162,7 @@ def _(mo):
 
 
 @app.cell
-def _(Path, pd):
+def _(Path, np, pd):
     def find_raw() -> Path:
         """Locate ``data/raw/battledim`` from the repo root, notebooks/, or ipynb/.
 
@@ -179,7 +179,13 @@ def _(Path, pd):
 
     def read(name: str) -> pd.DataFrame:
         """One BattLeDIM CSV: semicolons, decimal commas, 5-minute timestamps."""
-        return pd.read_csv(RAW / name, sep=";", decimal=",", index_col=0, parse_dates=True)
+        frame = pd.read_csv(RAW / name, sep=";", decimal=",", index_col=0, parse_dates=True)
+        expected = pd.date_range("2018-01-01", "2019-01-01", inclusive="left", freq="5min")
+        if not frame.index.equals(expected):
+            raise ValueError(f"{name} must contain every five-minute reading in 2018 in order")
+        if not np.isfinite(frame.to_numpy()).all():
+            raise ValueError(f"{name} contains missing or nonfinite readings")
+        return frame
 
     P = read("2018_SCADA_Pressures.csv")
     K = read("2018_Leakages.csv")
@@ -363,13 +369,14 @@ def _(mo):
 
     **RANSAC** (Fischler & Bolles, 1981): draw 2 readings, fit the line through them, count the
     readings within $\tau$ of it, keep the largest set, refit on it by least squares. The
-    number of trials for probability $p$ of at least one all-inlier pair, with outlier share
+    approximate number of trials for probability $p$ of at least one all-inlier pair, with outlier share
     $\varepsilon$ and sample size $s$:
 
     $$N = \frac{\ln(1-p)}{\ln\big(1-(1-\varepsilon)^s\big)},$$
 
-    because one trial is clean with probability $(1-\varepsilon)^s$, and all $N$ fail with
-    probability $(1-(1-\varepsilon)^s)^N = 1 - p$.
+    treating the draws as independent. One trial is clean with probability $(1-\varepsilon)^s$, and all $N$ fail with
+    probability $(1-(1-\varepsilon)^s)^N = 1 - p$. Round up to a whole number of trials.
+    We draw distinct readings within each pair, so the formula is an approximation.
     """)
     return
 
@@ -377,8 +384,15 @@ def _(mo):
 @app.cell
 def _(math):
     def trials_needed(eps: float, s: int = 2, p: float = 0.99) -> int:
-        """RANSAC trials for probability ``p`` of one all-inlier sample of size ``s``."""
-        return math.ceil(math.log(1 - p) / math.log(1 - (1 - eps) ** s))
+        """Nominal RANSAC trials under independent draws (large-sample approximation)."""
+        if not 0 <= eps < 1 or not 0 < p < 1 or type(s) is not int or s < 1:
+            raise ValueError("expected 0 <= eps < 1, 0 < p < 1 and a positive integer sample size")
+        success = (1 - eps) ** s
+        if success == 1:
+            return 1
+        if success == 0:
+            raise ValueError("all-inlier probability is too small to represent")
+        return math.ceil(math.log1p(-p) / math.log1p(-success))
 
     # Your turn: 7, 17, and 49 trials at 30%, 50%, and 70% outliers.
     assert [trials_needed(_e) for _e in (0.3, 0.5, 0.7)] == [7, 17, 49]
@@ -397,7 +411,42 @@ def _(mo):
 
 
 @app.cell
-def _(HUBER_T, MAD_CONST, np):
+def _(HUBER_T, MAD_CONST, math, np):
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
+
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def regression_data(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Check that the observations identify a unique least-squares fit."""
+        A = finite_float64(A, "design")
+        y = finite_float64(y, "response")
+        if A.ndim != 2 or y.shape != (len(A),):
+            raise ValueError("expected one response per design row")
+        if np.linalg.matrix_rank(A) < A.shape[1]:
+            raise ValueError("the design must have full column rank")
+        return A, y
+
+    def lstsq(A: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Least-squares weights."""
+        return np.linalg.lstsq(A, y, rcond=None)[0]
+
     def huber_irls(
         A: np.ndarray, y: np.ndarray, t: float = HUBER_T, tol: float = 1e-12, max_steps: int = 500
     ) -> tuple[np.ndarray, int, float]:
@@ -411,43 +460,65 @@ def _(HUBER_T, MAD_CONST, np):
             max_steps: Give up after this many steps.
 
         Returns:
-            Weights, steps taken, and the final scale (MAD of the residuals about 0, over
-            0.6745, as statsmodels' RLM computes it).
+            Weights, steps taken, and the final scale (MAD of the residuals about 0, over 0.6745,
+            as statsmodels' RLM computes it).
 
         Raises:
             RuntimeError: If the iteration has not converged.
         """
-        w = np.linalg.lstsq(A, y, rcond=None)[0]  # start: least squares
+        if not (math.isfinite(t) and t > 0 and math.isfinite(tol) and tol > 0):
+            raise ValueError("the Huber constant and tolerance must be positive and finite")
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
+        A, y = regression_data(A, y)
+        w = lstsq(A, y)  # start from least squares
         for step in range(1, max_steps + 1):
             r = y - A @ w
             s = max(np.median(np.abs(r)) / MAD_CONST, 1e-8)  # robust scale, never 0
             u = np.abs(r) / s
-            wt = np.where(u <= t, 1.0, t / u)  # Huber weights
+            wt = t / np.maximum(t, u)  # Unit weight at zero residual.
             sw = np.sqrt(wt)
-            w_new = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
+            w_new = lstsq(A * sw[:, None], y * sw)
             if np.max(np.abs(w_new - w)) < tol:
-                return w_new, step, float(s)
+                scale = max(np.median(np.abs(y - A @ w_new)) / MAD_CONST, 1e-8)
+                return w_new, step, float(scale)
             w = w_new
-        raise RuntimeError("IRLS did not converge")
+        raise RuntimeError("Huber IRLS did not converge")
 
     def ransac_line(
         A: np.ndarray, y: np.ndarray, tau: float, trials: int, rng: np.random.Generator
     ) -> tuple[np.ndarray, np.ndarray]:
         """RANSAC for a line: fit pairs, keep the largest consensus, refit on it.
 
+        Args:
+            A: Design matrix ``[1, x]``.
+            y: Responses.
+            tau: Inlier threshold on the absolute residual.
+            trials: Number of random pairs.
+            rng: Random generator.
+
         Returns:
-            Weights refit by least squares on the best consensus, and its inlier mask.
+            Weights refit by least squares on the best consensus set, and its inlier mask.
         """
+        A, y = regression_data(A, y)
+        if A.shape[1] != 2 or not np.all(A[:, 0] == 1):
+            raise ValueError("expected a line design [1, x]")
+        if not math.isfinite(tau) or tau <= 0 or type(trials) is not int or trials < 1:
+            raise ValueError(
+                "expected a positive finite threshold and positive integer trial count"
+            )
         best = np.zeros(len(y), dtype=bool)
         for _ in range(trials):
             i, j = rng.choice(len(y), size=2, replace=False)  # minimal sample: 2 points
             if A[i, 1] == A[j, 1]:
-                continue
+                continue  # no line through these two
             w = np.linalg.solve(A[[i, j]], y[[i, j]])
             inl = np.abs(y - A @ w) < tau
-            if inl.sum() > best.sum():
+            if inl.sum() > best.sum() and np.ptp(A[inl, 1]) > 0:
                 best = inl
-        return np.linalg.lstsq(A[best], y[best], rcond=None)[0], best
+        if not best.any():
+            raise RuntimeError("no sampled pair produced a usable consensus")
+        return lstsq(A[best], y[best]), best  # refit on the consensus
 
     return huber_irls, ransac_line
 
@@ -821,8 +892,12 @@ def _(
         _res = pd.Series(_y - _A @ w, index=P.index)
         _hour = _res.rolling(12).mean()
         _on = _hour < -ALARM_SIGMA * sigma
+        _during = _on.loc[_start:"2018-03-23 10:20"]
+        _detections = _during.index[_during]
+        if _detections.empty:
+            raise ValueError("no alarm during the burst")
         _counts = (
-            _on[_start:].idxmax(),  # the first alarm after the burst
+            _detections[0],
             int(_on[_start - pd.Timedelta(days=7) : _start - pd.Timedelta(minutes=5)].sum()),
             len(_on[_start - pd.Timedelta(days=7) : _start - pd.Timedelta(minutes=5)]),
             int(_on[: _start - pd.Timedelta(minutes=5)].sum()),

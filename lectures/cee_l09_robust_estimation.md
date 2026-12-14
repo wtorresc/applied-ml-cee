@@ -137,12 +137,13 @@ Ask: which readings will get small weights in our window?
 2. Count **inliers**: $|r_i|<\tau$. Keep the largest set.
 3. Refit by least squares on that set.
 
-Trials for probability $p$ of one clean pair, outlier share $\varepsilon$, sample size $s=2$:
+Approximate trials for probability $p$ of one clean pair, outlier share $\varepsilon$, sample size $s=2$:
 
 $$N=\frac{\ln(1-p)}{\ln\!\big(1-(1-\varepsilon)^s\big)}$$
 
 ::: notes
-A bad reading cannot vote against the consensus: it is simply not an inlier. The threshold tau
+Round up. This treats the two draws as independent. Our pairs use distinct rows, so the formula
+is an approximation. An outlier near a proposed line can still vote for it. The threshold tau
 is an assumption about the noise: a reading within tau of the line is believed. RANSAC needs no
 outlier model, only the noise scale and a minimal sample.
 :::
@@ -186,11 +187,12 @@ def huber_irls(A, y, t=1.345, tol=1e-12, max_steps=500):
         r = y - A @ w
         s = max(np.median(np.abs(r)) / 0.6745, 1e-8)  # scale, never 0
         u = np.abs(r) / s
-        wt = np.where(u <= t, 1.0, t / u)         # Huber weights
+        wt = t / np.maximum(t, u)                 # unit weight at zero
         sw = np.sqrt(wt)
         w_new = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
         if np.max(np.abs(w_new - w)) < tol:
-            return w_new, step, s
+            final = np.median(abs(y - A @ w_new)) / 0.6745
+            return w_new, step, max(final, 1e-8)
         w = w_new
     raise RuntimeError("IRLS did not converge")
 ```

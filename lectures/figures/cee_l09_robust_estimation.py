@@ -40,6 +40,7 @@ import aml_style
 import title_art
 from common import (
     DATA_DIR,
+    finite_float64,
     parse_out_dir,
     require,
     rnd,
@@ -114,10 +115,17 @@ def read(name: str) -> pd.DataFrame:
         The readings, indexed by timestamp.
 
     Raises:
+        ValueError: If the readings are incomplete or out of order.
         FileNotFoundError: If the file is missing (run ``scripts/fetch_battledim.sh``).
     """
     path = require(RAW / name, "fetch_battledim.sh")
-    return pd.read_csv(path, sep=";", decimal=",", index_col=0, parse_dates=True)
+    frame = pd.read_csv(path, sep=";", decimal=",", index_col=0, parse_dates=True)
+    expected = pd.date_range("2018-01-01", "2019-01-01", inclusive="left", freq="5min")
+    if not frame.index.equals(expected):
+        raise ValueError(f"{name} must contain every five-minute reading in 2018 in order")
+    if not np.isfinite(frame.to_numpy()).all():
+        raise ValueError(f"{name} contains missing or nonfinite readings")
+    return frame
 
 
 def town_inflow(F: pd.DataFrame) -> pd.Series:
@@ -241,6 +249,17 @@ def fitting_window(P: pd.DataFrame) -> Window:
 # Estimators (the code slide's listings)
 
 
+def regression_data(A: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Check that the observations identify a unique least-squares fit."""
+    A = finite_float64(A, "design")
+    y = finite_float64(y, "response")
+    if A.ndim != 2 or y.shape != (len(A),):
+        raise ValueError("expected one response per design row")
+    if np.linalg.matrix_rank(A) < A.shape[1]:
+        raise ValueError("the design must have full column rank")
+    return A, y
+
+
 def lstsq(A: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Least-squares weights."""
     return np.linalg.lstsq(A, y, rcond=None)[0]
@@ -265,16 +284,22 @@ def huber_irls(
     Raises:
         RuntimeError: If the iteration has not converged.
     """
+    if not (math.isfinite(t) and t > 0 and math.isfinite(tol) and tol > 0):
+        raise ValueError("the Huber constant and tolerance must be positive and finite")
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError("max_steps must be a positive integer")
+    A, y = regression_data(A, y)
     w = lstsq(A, y)  # start from least squares
     for step in range(1, max_steps + 1):
         r = y - A @ w
         s = max(np.median(np.abs(r)) / MAD_CONST, 1e-8)  # robust scale, never 0
         u = np.abs(r) / s
-        wt = np.where(u <= t, 1.0, t / u)  # Huber weights psi(u)/u
+        wt = t / np.maximum(t, u)  # Unit weight at zero residual.
         sw = np.sqrt(wt)
         w_new = lstsq(A * sw[:, None], y * sw)
         if np.max(np.abs(w_new - w)) < tol:
-            return w_new, step, float(s)
+            scale = max(np.median(np.abs(y - A @ w_new)) / MAD_CONST, 1e-8)
+            return w_new, step, float(scale)
         w = w_new
     raise RuntimeError("Huber IRLS did not converge")
 
@@ -294,6 +319,11 @@ def ransac_line(
     Returns:
         Weights refit by least squares on the best consensus set, and its inlier mask.
     """
+    A, y = regression_data(A, y)
+    if A.shape[1] != 2 or not np.all(A[:, 0] == 1):
+        raise ValueError("expected a line design [1, x]")
+    if not math.isfinite(tau) or tau <= 0 or type(trials) is not int or trials < 1:
+        raise ValueError("expected a positive finite threshold and positive integer trial count")
     best = np.zeros(len(y), dtype=bool)
     for _ in range(trials):
         i, j = rng.choice(len(y), size=2, replace=False)  # minimal sample: 2 points
@@ -301,14 +331,23 @@ def ransac_line(
             continue  # no line through these two
         w = np.linalg.solve(A[[i, j]], y[[i, j]])
         inl = np.abs(y - A @ w) < tau
-        if inl.sum() > best.sum():
+        if inl.sum() > best.sum() and np.ptp(A[inl, 1]) > 0:
             best = inl
+    if not best.any():
+        raise RuntimeError("no sampled pair produced a usable consensus")
     return lstsq(A[best], y[best]), best  # refit on the consensus
 
 
 def trials_needed(eps: float, s: int = 2, p: float = 0.99) -> int:
-    """RANSAC trials for probability ``p`` of one all-inlier sample (Fischler & Bolles, 1981)."""
-    return math.ceil(math.log(1 - p) / math.log(1 - (1 - eps) ** s))
+    """Nominal RANSAC trials under independent draws (large-sample approximation)."""
+    if not 0 <= eps < 1 or not 0 < p < 1 or type(s) is not int or s < 1:
+        raise ValueError("expected 0 <= eps < 1, 0 < p < 1 and a positive integer sample size")
+    success = (1 - eps) ** s
+    if success == 1:
+        return 1
+    if success == 0:
+        raise ValueError("all-inlier probability is too small to represent")
+    return math.ceil(math.log1p(-p) / math.log1p(-success))
 
 
 def autocorr(r: np.ndarray, lag: int) -> float:
@@ -361,6 +400,12 @@ def network_summary(
     }
 
 
+def pressure(frame: pd.DataFrame, sensor: str, time: str | pd.Timestamp) -> float:
+    """Read a single numeric pressure at an exact timestamp."""
+    value = frame[sensor].at[pd.Timestamp(time)]
+    return finite_float64(np.asarray(value), sensor).item()
+
+
 def attempt(P: pd.DataFrame, F: pd.DataFrame, slope: float) -> dict[str, object]:
     """Hourly means of the two sensors at 14:00 and 17:00, the day before and the day of.
 
@@ -376,8 +421,8 @@ def attempt(P: pd.DataFrame, F: pd.DataFrame, slope: float) -> dict[str, object]
     inflow = town_inflow(F).resample("h").mean()
     rows = {
         t: {
-            "sensor": round(float(H.loc[t, SENSOR]), 2),
-            "neighbor": round(float(H.loc[t, NEIGHBOR]), 2),
+            "sensor": round(pressure(H, SENSOR, t), 2),
+            "neighbor": round(pressure(H, NEIGHBOR, t), 2),
             "inflow": int(round(float(inflow[t]))),
         }
         for t in ATTEMPT_TIMES
@@ -454,7 +499,7 @@ def clean_fit(win: Window) -> tuple[dict[str, object], np.ndarray]:
     w = lstsq(A, y)
     assert np.allclose(hac.params, w, rtol=1e-9, atol=0), (hac.params, w)
     r = y - A @ w
-    numbers = {
+    numbers: dict[str, object] = {
         "slope_clean": rnd(w[1], 4),
         "se_slope_hac": float(f"{hac.bse[1]:.1e}"),
         "se_slope_hac_day": float(f"{hac_day.bse[1]:.1e}"),
@@ -518,13 +563,15 @@ def robust_fits(
 def ransac_seeds(win: Window, tau: float, slope_clean: float, out_dir: Path) -> dict[str, object]:
     """scikit-learn's RANSAC over 20 seeds, with its default threshold (MAD of y) and with tau."""
     X, y = win.A[:, 1:], win.y
-    seeds_default = [
-        float(RANSACRegressor(random_state=s).fit(X, y).estimator_.coef_[0]) for s in range(SEEDS)
-    ]
-    seeds_tau = [
-        float(RANSACRegressor(residual_threshold=tau, random_state=s).fit(X, y).estimator_.coef_[0])
-        for s in range(SEEDS)
-    ]
+
+    def slope(seed: int, threshold: float | None) -> float:
+        fit = RANSACRegressor(residual_threshold=threshold, random_state=seed).fit(X, y)
+        if not isinstance(fit.estimator_, LinearRegression):
+            raise TypeError("expected a fitted linear RANSAC estimator")
+        return float(fit.estimator_.coef_[0])
+
+    seeds_default = [slope(seed, None) for seed in range(SEEDS)]
+    seeds_tau = [slope(seed, tau) for seed in range(SEEDS)]
     default_thr = float(np.median(np.abs(y - np.median(y))))
     labels = [
         f"default: MAD of y,\n{default_thr:.2f} m",
@@ -757,10 +804,18 @@ def alarm_counts(on: pd.Series) -> dict[str, object]:
     """When the alarm first sounds after the burst, and how often it sounds outside the burst."""
     start = pd.Timestamp(BURST_START)
     before = start - pd.Timedelta(minutes=5)
-    first = on[start:].idxmax()
-    assert on[first], "no alarm after the burst"
+    if not isinstance(on.index, pd.DatetimeIndex) or on.dtype != bool:
+        raise ValueError("expected boolean alarms indexed by time")
+    if not on.index.is_monotonic_increasing or not on.index.is_unique:
+        raise ValueError("alarm times must be strictly increasing")
+    during = on.loc[start:BURST_END]
+    detections = pd.DatetimeIndex(during.index[during])
+    if detections.empty:
+        raise ValueError("no alarm during the burst")
+    first = detections[0]
     week = on[start - pd.Timedelta(days=7) : before]
-    assert len(week) == 7 * PER_DAY, len(week)
+    if len(week) != 7 * PER_DAY:
+        raise ValueError("expected a full week before the burst")
     return {
         "first_alarm": str(first),
         "minutes_after": int((first - start) / pd.Timedelta(minutes=1)),
@@ -894,10 +949,9 @@ def alarm_figure(r: pd.Series, hourly: pd.Series, thr: float, out_dir: Path) -> 
         lw=2,
         label=f"alarm: $-5\\sigma$ = {tex_num(thr, '.2f')} m",
     )
-    ax.axvline(pd.Timestamp(BURST_START), color=aml_style.PALETTE[3], ls=":", lw=2)
-    ax.text(
-        pd.Timestamp(BURST_START), 0.12, " burst, 15:45", color=aml_style.PALETTE[3], fontsize=13
-    )
+    burst_time = mdates.date2num(pd.Timestamp(BURST_START).to_pydatetime())
+    ax.axvline(burst_time, color=aml_style.PALETTE[3], ls=":", lw=2)
+    ax.text(burst_time, 0.12, " burst, 15:45", color=aml_style.PALETTE[3], fontsize=13)
     ax.xaxis.set_major_locator(mdates.DayLocator(interval=2))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     ax.set_ylabel(f"{SENSOR} below its line (m)")
@@ -953,15 +1007,20 @@ def isolation(
         & (leaks["end"] > t0)
         & (leaks["peak"] > t1)
     ]
+
+    def by_month(series: pd.Series) -> zip:
+        """Pair each month number with its aggregate for this single year."""
+        return zip(pd.DatetimeIndex(series.index).month, series.to_numpy(), strict=True)
+
     return {
         "alarm_pct_next_week": round(100 * float(on.loc[WINDOW[0] : PRE_BURST_LAST_HOUR].mean())),
-        "alarm_pct_by_month": {str(k.month): round(100 * float(v)) for k, v in monthly.items()},
+        "alarm_pct_by_month": {str(k): round(100 * float(v)) for k, v in by_month(monthly)},
         "alarm_pct_may_dec_min": round(100 * float(monthly.loc[late].min())),
         "alarm_pct_may_dec_max": round(100 * float(monthly.loc[late].max())),
         "inflow_cal_m3h": rnd(inflow_cal, 1),
-        "inflow_by_month": {str(k.month): rnd(v, 1) for k, v in inflow_month.items()},
+        "inflow_by_month": {str(k): rnd(v, 1) for k, v in by_month(inflow_month)},
         "inflow_above_cal_pct_may_dec": [round(float(above.min())), round(float(above.max()))],
-        "leaks_by_month": {str(k.month): int(v) for k, v in running.items()},
+        "leaks_by_month": {str(k): int(v) for k, v in by_month(running)},
         "leaks_may_dec": [int(running.loc[late].min()), int(running.loc[late].max())],
         "leaks_started_next_week": len(started),
         "leaks_growing_next_week": sorted(growing["pipe"].tolist()),
@@ -988,7 +1047,7 @@ def trace(
         RuntimeError: If the diagram's rounded terms do not reproduce y-hat to the centimeter.
     """
     t = pd.Timestamp(TRACE_TIME)
-    x, y = float(P.loc[t, NEIGHBOR]), float(P.loc[t, SENSOR])
+    x, y = pressure(P, NEIGHBOR, t), pressure(P, SENSOR, t)
     pred = float(w[0] + w[1] * x)
     shown = round(float(w[0]), 3) + round(float(w[1]), 4) * round(x, 2)
     if round(shown, 2) != round(pred, 2):
@@ -1217,7 +1276,7 @@ def dropout_figure(P: pd.DataFrame, slopes: Mapping[str, float], out_dir: Path) 
         aml_style.surface3d(ax, Ag, Bg, np.minimum(Z, 6), cmap="cividis", vmin=1, vmax=6)
         ax.plot([clean[0]] * 2, [clean[1]] * 2, [1, 6], color=aml_style.PALETTE[2], lw=2.4,
                 zorder=6)  # fmt: skip
-        ax.scatter([w[0]], [w[1]], [1], s=70, color="white", edgecolor=aml_style.INK, zorder=7)
+        aml_style.point3d(ax, w[0], w[1], 1, size=70, zorder=7)
         ax.set_xlabel("level (m)", labelpad=8, fontsize=12)
         ax.set_ylabel("slope", labelpad=8, fontsize=12)
         ax.set(zlim=(1, 6), zticks=[1, 3, 5])
@@ -1268,7 +1327,8 @@ def main() -> None:
     seed_all(SEED)
     P = read("2018_SCADA_Pressures.csv")
     K, F = read("2018_Leakages.csv"), read("2018_SCADA_Flows.csv")
-    assert P.shape == (105120, 33) and not P.isna().any().any(), P.shape
+    if P.shape[1] != 33:
+        raise ValueError("expected 33 pressure sensors")
     net = read_network()
 
     calm, sigma, w_cal = calm_week(P, K, net)
