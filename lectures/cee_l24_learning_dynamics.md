@@ -118,9 +118,9 @@ threshold is fixed at 5% before any test; the next slides sweep it.
 
 ```python
 xi = stlsq(library(q, h), exact_dhdt, lam)  # no noise
-ls = lstsq(library(q, h), dhdt)              # all terms
-d  = stlsq(library(q, h), dhdt, lam=0) - ls
-v  = (route(long) - base).sum() / (long - base).sum()  # solver
+ls = np.linalg.lstsq(library(q, h), dhdt, rcond=None)[0]
+d = stlsq(library(q, h), dhdt, lam=0) - ls
+v = flood_volume(route(long)) / flood_volume(long)
 ```
 
 How far is `xi` from the truth? `d` from 0? `v` from 1?
@@ -128,7 +128,7 @@ How far is `xi` from the truth? `d` from 0? `v` from 1?
 ::: notes
 Two minutes, written. The third line: with a threshold of zero, nothing is dropped. The
 fourth: the routing solver, given a flood and 200 more hours of base flow to let it pass;
-the volumes are those above the 50-m³/s base flow.
+integrate hourly flow above the 50-m³/s base by the trapezoidal rule.
 :::
 
 ## SINDy recovers an exact law exactly
@@ -292,15 +292,15 @@ Fourth reveal. North Fork Vermilion River (Lecture 20's home basin), 1,699 dry f
 
 ## The operator does not conserve water
 
-| 500 test floods, after 72 h | Lowest | Highest |
+| 500 floods, 3 seeds, 72 h | Lowest | Highest |
 |:--------------------------------------------|-------:|--------:|
 | Solver: volume out ÷ in | 0.947 | 0.998 |
-| FNO, 3 seeds: volume out ÷ in | 0.946 | 1.070 |
-| FNO ÷ solver, flood by flood | 0.982 | 1.085 |
-| FNO − solver, mean flow, m³/s | −0.30 | 0.31 |
+| FNO: volume out ÷ in | 0.946 | 1.070 |
+| FNO ÷ solver, flood by flood | 0.982 | 1.084 |
+| Mean FNO − solver, m³/s | −0.30 | 0.31 |
 
 ::: notes
-After 72 hours the solver has passed 94.7% to 99.8% of each flood's volume. The shortfall is mostly the method's, not water still on its way: routed 200 hours more, a flood gains at most 1.1% of its inflow (the first 50 test floods), and the lowest share, 94.7%, does not move (Muskingum–Cunge is known to lose volume). The FNO, on the same floods, passes up to 107.0%: more water out than came in. In absolute terms that is small: the flood with the most (an inflow peak of 105 m³/s) gains 68,011 m³ over the 72 hours, a mean of 0.26 m³/s, the size of the FNO's in-range error (0.25–0.28 m³/s). Flood by flood, the FNO's volume is 0.982 to 1.085 times the solver's, a mean flow from −0.30 to 0.31 m³/s off. Nothing in its architecture conserves volume; a water-balance check catches it, as in Lecture 23, and a percentage on a small flood makes a small offset look large.
+Integrate the flow above base over 72 one-hour intervals with half weight on the endpoints. The solver passes 94.7% to 99.8% of the inflow. We extended the first 50 floods by 200 hours, including the return to base in the total inflow. At most 1.2% of that total passes after hour 72. The lowest recovered fraction remains 94.7%. The largest FNO ratio is 107.0% on a flood with an inflow peak of 105 m³/s. This adds 67,621 m³ over 72 hours, a mean excess of 0.26 m³/s. Across all floods and seeds, FNO volumes range from 0.982 to 1.084 times the solver's volume. Comparing with both inflow and solver separates the two sources of error.
 :::
 
 ## Vote: what routes tomorrow's forecasts?

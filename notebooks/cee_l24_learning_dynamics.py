@@ -218,18 +218,60 @@ def _():
         decimals = len(plain.split(".")[1]) if "." in plain else 0
         return f"{x:{sign}.{decimals}f}" == plain
 
-    def rmse(a: np.ndarray, b: np.ndarray) -> float:
-        """Root-mean-square difference of two arrays of the same shape (as ``common.rmse``).
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
 
         Args:
-            a: Predictions.
-            b: Targets, the same shape.
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    def rmse(a: np.ndarray, b: np.ndarray) -> float:
+        """Root-mean-square difference of two arrays of the same shape.
+
+        Args:
+            a: Predictions (or any array).
+            b: Targets, the same shape as ``a``.
 
         Returns:
             sqrt(mean((a - b)^2)).
+
+        Raises:
+            TypeError: If the inputs are not real numeric arrays.
+            ValueError: If shapes differ, inputs are empty or non-finite, or integer
+                values would lose precision when converted for subtraction.
+            FloatingPointError: If arithmetic overflows.
         """
-        assert np.shape(a) == np.shape(b), (np.shape(a), np.shape(b))
-        return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+        x, y = np.asarray(a), np.asarray(b)
+        if x.shape != y.shape:
+            raise ValueError(f"RMSE shapes differ: {x.shape} and {y.shape}")
+        if x.dtype.kind not in "iuf" or y.dtype.kind not in "iuf":
+            raise TypeError("RMSE requires real numbers")
+        if not x.size or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("RMSE requires nonempty, finite inputs")
+        # Promote before subtraction. Unsigned differences and integer squares
+        # can wrap without a warning. Preserve the precision of trained models.
+        dtype = np.result_type(x, y, np.float32)
+        if x.dtype.kind in "iu" or y.dtype.kind in "iu":
+            dtype = np.result_type(dtype, np.float64)
+        with np.errstate(over="raise", invalid="raise"):
+            left = x.astype(dtype, casting="same_value", copy=False)
+            right = y.astype(dtype, casting="same_value", copy=False)
+            error = left - right
+            return float(np.sqrt(np.mean(np.square(error))))
 
     def same_magnitude(x: float, slide: float) -> bool:
         """Whether a timing is within one power of ten of the slide's (timings vary by machine).
@@ -429,6 +471,7 @@ def _():
         plt,
         ref,
         rmse,
+        finite_float64,
         same,
         same_magnitude,
         shown,
@@ -525,7 +568,7 @@ def _(mo):
 
 
 @app.cell
-def _(AREA, Callable, READ_MIN, STORM_HOURS, np, solve_ivp):
+def _(AREA, Callable, READ_MIN, STORM_HOURS, np, solve_ivp, finite_float64):
     def storm(t: np.ndarray, peak: float, tp: float, shape: float) -> np.ndarray:
         """A gamma-shaped inflow hydrograph (m3/s) at times ``t`` (s), peaking at ``tp`` (s)."""
         return peak * (t / tp) ** shape * np.exp(shape * (1 - t / tp))
@@ -546,15 +589,23 @@ def _(AREA, Callable, READ_MIN, STORM_HOURS, np, solve_ivp):
     ) -> np.ndarray:
         """Integrate dh/dt = rhs(Q_in, h) from an empty pond (h = 0 at the crest).
 
-        Explicit Runge-Kutta 4(5) with the slides' tolerances; the inflow is interpolated
-        linearly between readings.
+        Args:
+            t: Times, s.
+            q_in: Inflow at ``t``, m3/s (linearly interpolated between them).
+            rhs: dh/dt (m/s) from the inflow and the level.
+
+        Returns:
+            The level above the outlet at ``t``, m.
 
         Raises:
             RuntimeError: If the integration fails.
         """
-        sol = solve_ivp(lambda tt, h: [rhs(float(np.interp(tt, t, q_in)), h[0])],
-                        (t[0], t[-1]), [0.0], method="RK45", t_eval=t, rtol=1e-9,
-                        atol=1e-12, max_step=60.0)  # fmt: skip
+        t = finite_float64(t, "sample times")
+        q_in = finite_float64(q_in, "inflows")
+        if t.ndim != 1 or t.size < 2 or np.any(np.diff(t) <= 0) or q_in.shape != t.shape:
+            raise ValueError("expected one inflow at each strictly increasing time")
+        sol = solve_ivp(lambda tt, h: [rhs(float(np.interp(tt, t, q_in)), h[0])], (t[0], t[-1]),
+                        [0.0], t_eval=t, rtol=1e-9, atol=1e-12, max_step=60.0)  # fmt: skip
         if not sol.success or sol.y.shape[1] != len(t):
             raise RuntimeError(f"integration failed: {sol.message}")
         return sol.y[0]
@@ -878,7 +929,7 @@ def _(mo):
 
 
 @app.cell
-def _(Callable, NAMES, ROUNDOFF, SEED, np):
+def _(Callable, NAMES, ROUNDOFF, SEED, np, finite_float64):
     def library(q_in: np.ndarray, h: np.ndarray) -> np.ndarray:
         """The candidate terms, (n, len(NAMES)): Q_in, 1, h^0.5, h, h^1.5, h^2."""
         hp = np.maximum(h, 0.0)
@@ -886,6 +937,12 @@ def _(Callable, NAMES, ROUNDOFF, SEED, np):
 
     def central_diff(h: np.ndarray, t: np.ndarray) -> np.ndarray:
         """dh/dt from scratch: centred inside, one-sided at the two ends (as ``np.gradient``)."""
+        t = finite_float64(t, "sample times")
+        h = finite_float64(h, "levels")
+        if t.ndim != 1 or h.shape != t.shape or len(t) < 2:
+            raise ValueError("expected a level at each of at least two sample times")
+        if t[1] <= t[0] or not np.allclose(np.diff(t), t[1] - t[0], atol=0, rtol=1e-12):
+            raise ValueError("the centred stencil needs equally spaced increasing times")
         d = np.empty_like(h)
         d[1:-1] = (h[2:] - h[:-2]) / (t[2:] - t[:-2])
         d[0] = (h[1] - h[0]) / (t[1] - t[0])
@@ -893,9 +950,25 @@ def _(Callable, NAMES, ROUNDOFF, SEED, np):
         return d
 
     def stack(t: np.ndarray, q: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The library rows and dh/dt (central differences) of every storm, stacked."""
+        """The library rows and dh/dt (central differences) of every storm, stacked.
+
+        Args:
+            t: Times, s.
+            q: Inflows, (storms, times), m3/s.
+            h: Levels, (storms, times), m.
+
+        Returns:
+            The library (storms * times, terms) and dh/dt (storms * times,), m/s.
+        """
+        t = finite_float64(t, "sample times")
+        q = finite_float64(q, "inflows")
+        h = finite_float64(h, "levels")
+        if t.ndim != 1 or len(t) < 2 or np.any(np.diff(t) <= 0):
+            raise ValueError("expected increasing sample times")
+        if q.ndim != 2 or q.shape != h.shape or q.shape[1] != len(t):
+            raise ValueError("expected aligned storm records")
         rows = np.vstack([library(qi, hi) for qi, hi in zip(q, h, strict=True)])
-        dhdt = np.concatenate([np.gradient(hi, t) for hi in h])  # = central_diff (checked)
+        dhdt = np.concatenate([np.gradient(hi, t) for hi in h])
         return rows, dhdt
 
     def stlsq(
@@ -907,20 +980,41 @@ def _(Callable, NAMES, ROUNDOFF, SEED, np):
     ) -> np.ndarray:
         """Sequentially thresholded least squares (Brunton et al., 2016).
 
-        Columns are scaled to unit norm; a coefficient below ``lam`` times the largest is set
-        to zero and the rest refitted, ``iters`` times. ``keep`` masks the columns allowed.
+        Columns are scaled to unit norm; a coefficient below ``lam`` times the largest is set to
+        zero and the rest refitted, ``iters`` times.
+
+        Args:
+            theta: The library, (n, terms).
+            y: The derivative to explain, (n,).
+            lam: Threshold, a share of the largest scaled coefficient; 0 is least squares.
+            keep: Mask of the columns allowed at all (default: every column).
+            iters: Rounds of thresholding and refitting.
 
         Returns:
-            The coefficients in the columns' own units, zeros where dropped.
-        """
-        keep = np.ones(theta.shape[1], bool) if keep is None else keep
+            The coefficients in the library's own units, (terms,), zero where dropped.
+        """  # fmt: skip
+        theta = finite_float64(theta, "library")
+        y = finite_float64(y, "derivative")
+        if theta.ndim != 2 or y.shape != (len(theta),):
+            raise ValueError("expected one derivative per library row")
+        if not 0 <= lam <= 1 or type(iters) is not int or iters < 1:
+            raise ValueError("expected a relative threshold in [0, 1] and positive iteration count")
+        if keep is None:
+            keep = np.ones(theta.shape[1], bool)
+        elif keep.dtype != bool or keep.shape != (theta.shape[1],):
+            raise ValueError("expected a boolean mask of library columns")
         scale = np.linalg.norm(theta, axis=0)
+        active = keep & (scale > 0)
+        scale[scale == 0] = 1.0  # Zero columns carry no information and stay excluded.
         th = theta / scale
         xi = np.zeros(theta.shape[1])
-        xi[keep] = np.linalg.lstsq(th[:, keep], y, rcond=None)[0]
+        xi[active] = np.linalg.lstsq(th[:, active], y, rcond=None)[0]
         for _ in range(iters):
-            active = keep & (np.abs(xi) >= lam * np.abs(xi).max())
-            xi = np.zeros_like(xi)
+            retained = active & (np.abs(xi) >= lam * np.abs(xi).max())
+            if np.array_equal(retained, active):
+                break
+            active = retained
+            xi.fill(0)
             xi[active] = np.linalg.lstsq(th[:, active], y, rcond=None)[0]
         return xi / scale
 
@@ -954,9 +1048,9 @@ def _(mo):
 
     ```python
     xi = stlsq(library(q, h), exact_dhdt, lam)  # no noise
-    ls = lstsq(library(q, h), dhdt)              # all terms
-    d  = stlsq(library(q, h), dhdt, lam=0) - ls
-    v  = (route(long) - base).sum() / (long - base).sum()  # solver
+    ls = np.linalg.lstsq(library(q, h), dhdt, rcond=None)[0]
+    d = stlsq(library(q, h), dhdt, lam=0) - ls
+    v = flood_volume(route(long)) / flood_volume(long)  # solver
     ```
 
     How far is `xi` from the truth? `d` from 0? `v` from 1? Two minutes, written. The third
@@ -989,7 +1083,7 @@ def _(mo):
 
 
 @app.cell
-def _(BASE, HOURS, LENGTH, MANNING, REACH, SLOPE, SUB, WIDTH_M, np):
+def _(BASE, HOURS, LENGTH, MANNING, REACH, SLOPE, SUB, WIDTH_M, np, finite_float64):
     def celerity(q: np.ndarray) -> np.ndarray:
         """Kinematic celerity (5/3) V of a wide channel by Manning's formula, m/s."""
         q = np.maximum(q, 1.0)
@@ -1010,7 +1104,16 @@ def _(BASE, HOURS, LENGTH, MANNING, REACH, SLOPE, SUB, WIDTH_M, np):
         Returns:
             Outflow at the downstream end, (batch, times).
         """
-        nr = int(round(LENGTH / reach))
+        q_in = finite_float64(q_in, "inflow hydrographs")
+        if q_in.ndim != 2 or q_in.shape[1] < 2 or np.any(q_in < 0):
+            raise ValueError("expected nonnegative hydrographs with at least two samples")
+        if type(per_hour) is not int or per_hour < 1 or type(sub) is not int or sub < 1:
+            raise ValueError("sampling rate and substeps must be positive integers")
+        if not np.isfinite(reach) or reach <= 0:
+            raise ValueError("reach length must be positive and finite")
+        nr = round(LENGTH / reach)
+        if nr < 1 or not np.isclose(nr * reach, LENGTH, rtol=1e-12, atol=0):
+            raise ValueError("reaches must span the channel exactly")
         dt = 3600 / per_hour / sub
         old = np.full((q_in.shape[0], nr + 1), BASE)
         out = np.empty_like(q_in)
@@ -1043,7 +1146,18 @@ def _(BASE, HOURS, LENGTH, MANNING, REACH, SLOPE, SUB, WIDTH_M, np):
             out[i] = BASE + (qp - BASE) * (t / tp) ** k * np.exp(k * (1 - t / tp))
         return out
 
-    return floods, route
+    def flood_volume(q: np.ndarray) -> np.ndarray:
+        """Integrate hourly flow above base in cubic metres, one value per flood.
+
+        The 73 instantaneous readings bound 72 intervals. Linear interpolation
+        between readings matches the inflow interpolation in the routing solver.
+        """
+        q = finite_float64(q, "hourly flow")
+        if q.ndim != 2 or q.shape[1] < 2:
+            raise ValueError("expected at least two hourly readings per flood")
+        return np.asarray(np.trapezoid(q - BASE, dx=3600.0, axis=1))
+
+    return flood_volume, floods, route
 
 
 @app.cell
@@ -1108,6 +1222,8 @@ def _(
     AREA,
     BASE,
     FINE_SUB,
+    HOURS,
+    flood_volume,
     LAMBDA,
     N_TEST,
     REACH,
@@ -1149,12 +1265,11 @@ def _(
     _n = min(50, N_TEST)
     _long_in = np.concatenate([flood_sets["test_in"][:_n], np.full((_n, 200), BASE)], axis=1)
     _long_out = route(_long_in)
-    long_volume = (_long_out - BASE).sum(1) / (_long_in - BASE).sum(1)
-    # ... and the share still to come after the first 72 hours (the same floods, causal solver)
-    _vol_72h = (flood_sets["test_out"][:_n] - BASE).sum(1) / (
-        flood_sets["test_in"][:_n] - BASE
-    ).sum(1)
-    after_72h_max = float((long_volume - _vol_72h).max())
+    _total_in = flood_volume(_long_in)
+    long_volume = flood_volume(_long_out) / _total_in
+    # Use the full inflow for both parts, including the ramp to base after hour 72.
+    late_volume = flood_volume(_long_out[:, HOURS:]) / _total_in
+    after_72h_max = float(late_volume.max())
     # 4. Half the reach and half the time step
     _fine_grid = route(flood_sets["test_in"][:_n], reach=REACH / 2, sub=2 * SUB)
     finer_grid_max_diff = float(np.abs(_fine_grid - flood_sets["test_out"][:_n]).max())
@@ -1213,6 +1328,7 @@ def _(
         fine_sampling_rmse,
         finer_grid_max_diff,
         long_volume,
+        late_volume,
     )
 
 
@@ -1911,14 +2027,15 @@ def _(
                 val.append(Q_SCALE * float((net(xv) - yv).pow(2).mean().sqrt()))
         secs = time.perf_counter() - t0
         preds = {}
+        test_seconds = 0.0
         with torch.no_grad():
             for k in ("test", "big", "fine", "fine_hourly"):
                 t1 = time.perf_counter()
                 preds[k] = BASE + Q_SCALE * net(to_net(data[f"{k}_in"])).numpy().astype(float)
                 if k == "test":
-                    preds["test_seconds"] = time.perf_counter() - t1
+                    test_seconds = time.perf_counter() - t1
         return {"seed": seed, "train_seconds": secs, "val_curve": val, "preds": preds,
-                "parameters": count_weights(net)}  # fmt: skip
+                "test_seconds": test_seconds, "parameters": count_weights(net)}  # fmt: skip
 
     # loky's executor pickles the cell's functions and classes by value (cloudpickle), and
     # sets OMP_NUM_THREADS=4 in each worker, as the slides' script does before spawning its own
@@ -1950,17 +2067,43 @@ def _(mo):
 
 
 @app.cell
-def _(BASE, HOURS, UH_LADDER, flood_sets, mo, np, same):
+def _(BASE, HOURS, UH_LADDER, flood_sets, mo, np, same, finite_float64):
     def lagged(q: np.ndarray, k: int) -> np.ndarray:
-        """(batch, times) -> (batch, times, k): the last k hours of inflow above BASE."""
+        """The last k hours of inflow above BASE at every hour.
+
+        Args:
+            q: Inflows, (batch, times), m3/s.
+            k: Hours of memory.
+
+        Returns:
+            (batch, times, k): lag 0 first, zero before the record starts.
+        """
+        q = finite_float64(q, "hydrographs")
+        if q.ndim != 2 or type(k) is not int or not 1 <= k <= q.shape[1]:
+            raise ValueError("expected a positive lag count within each hydrograph")
         e = q - BASE
         return np.stack([np.pad(e, ((0, 0), (j, 0)))[:, : e.shape[1]] for j in range(k)], -1)
 
     def unit_hydrograph(q_in: np.ndarray, q_out: np.ndarray, k: int) -> np.ndarray:
-        """A unit hydrograph of k hours, inflow to outflow, by plain least squares (no ridge)."""
-        x = lagged(q_in, k).reshape(-1, k)
-        assert x.shape == (q_in.size, k)
-        return np.linalg.lstsq(x, (q_out - BASE).ravel(), rcond=None)[0]
+        """A unit hydrograph of k hours, from inflow to outflow, by plain least squares.
+
+        The same linear convolution as Lecture 20's, which went from rain to flow and was fitted by
+        ridge; here the floods are noise-free and there is no penalty.
+
+        Args:
+            q_in: Inflows, (floods, times), m3/s.
+            q_out: Outflows, the same shape, m3/s.
+            k: Hours of memory.
+
+        Returns:
+            The k weights.
+        """
+        q_out = finite_float64(q_out, "outflow hydrographs")
+        if q_in.shape != q_out.shape:
+            raise ValueError("expected aligned inflow and outflow hydrographs")
+        return np.linalg.lstsq(lagged(q_in, k).reshape(-1, k), (q_out - BASE).ravel(), rcond=None)[
+            0
+        ]
 
     assert UH_LADDER[-1] == HOURS
     uh_tried = []
@@ -2004,7 +2147,8 @@ def _(BASE, HOURS, UH_LADDER, flood_sets, mo, np, same):
 
 @app.cell
 def _(
-    BASE,
+    flood_volume,
+    rmse,
     FNO_SEEDS,
     FNO_TOL,
     FULL,
@@ -2027,10 +2171,6 @@ def _(
 ):
     fnos = [_f.result() for _f in fno_futures]  # in submission order: seeds 24, 25, 26
 
-    def _rmse(p: np.ndarray, o: np.ndarray) -> float:
-        assert p.shape == o.shape
-        return float(np.sqrt(np.mean((p - o) ** 2)))
-
     def _peak_err(p: np.ndarray, o: np.ndarray, how: str = "median") -> float:
         _e = np.abs(p.max(1) - o.max(1)) / o.max(1)
         return float(np.median(_e) if how == "median" else _e.max())
@@ -2041,8 +2181,8 @@ def _(
     def scores(pred: dict) -> dict[str, float]:
         """RMSE, median (and largest) relative peak error, median peak timing error."""
         _d = flood_sets
-        return {"test_rmse": _rmse(pred["test"], _d["test_out"]),
-                "big_rmse": _rmse(pred["big"], _d["big_out"]),
+        return {"test_rmse": rmse(pred["test"], _d["test_out"]),
+                "big_rmse": rmse(pred["big"], _d["big_out"]),
                 "test_peak": _peak_err(pred["test"], _d["test_out"]),
                 "big_peak": _peak_err(pred["big"], _d["big_out"]),
                 "test_peak_max": _peak_err(pred["test"], _d["test_out"], "max"),
@@ -2050,33 +2190,42 @@ def _(
                 "test_timing_h": _timing_err(pred["test"], _d["test_out"]),
                 "big_timing_h": _timing_err(pred["big"], _d["big_out"])}  # fmt: skip
 
-    def water_balance(pred: np.ndarray) -> dict[str, object]:
-        """An operator's volumes on the test floods: against the inflow and the solver's.
+    def water_balance(pred: np.ndarray, data: dict[str, np.ndarray]) -> dict[str, dict[str, float]]:
+        """An operator's volumes on the test floods: against the inflow, and against the solver.
 
-        Volumes are sums of the hourly flow above base flow over the 72 hours (times 3,600 s for
-        m³), as in the slides' script.
+        Volumes integrate hourly readings above BASE over the 72 intervals.
 
-        Returns volume out / in and volume / the solver's (lowest, highest over floods); the
-        mean flow above the solver's (m³/s); and, for the flood with the most volume out / in,
-        its ratio, inflow peak, excess over the inflow (m³, and as a mean flow over the
-        record), and its volume and mean flow against the solver's.
+        Args:
+            pred: Predicted outflows on the test floods, (floods, times), m3/s.
+            data: The flood sets.
+
+        Returns:
+            Volume out / in and volume / the solver's (lowest, highest over floods); the mean flow
+            above the solver's (m3/s, lowest and highest); and, for the flood with the most volume
+            out / in, that ratio, its inflow peak (m3/s), its excess over the inflow in m3 and as a
+            mean flow over the record (m3/s), and its volume and mean flow against the solver's.
         """
-        _q_in, _q_sol = flood_sets["test_in"], flood_sets["test_out"]
-        _v_in, _v_sol, _v = ((_a - BASE).sum(1) for _a in (_q_in, _q_sol, pred))
-        _ratio, _vs_sol = _v / _v_in, _v / _v_sol
-        _offset = (pred - _q_sol).mean(1)  # m3/s over the record, per flood
-        _i = int(np.argmax(_ratio))
+        q_in, q_sol = data["test_in"], data["test_out"]
+        if pred.shape != q_in.shape or pred.shape != q_sol.shape:
+            raise ValueError("expected predictions on the same floods and hours as the solver")
+        v_in, v_sol, v = (flood_volume(a) for a in (q_in, q_sol, pred))
+        if np.any(v_in <= 0) or np.any(v_sol <= 0):
+            raise ValueError("volume ratios need positive inflow and solver volumes")
+        duration = 3600 * (q_in.shape[1] - 1)
+        ratio, vs_sol = v / v_in, v / v_sol
+        offset = (v - v_sol) / duration
+        i = int(np.argmax(ratio))
         return {
-            "volume": {"min": float(_ratio.min()), "max": float(_ratio.max())},
-            "volume_vs_solver": {"min": float(_vs_sol.min()), "max": float(_vs_sol.max())},
-            "offset_vs_solver_m3s": {"min": float(_offset.min()), "max": float(_offset.max())},
+            "volume": {"min": float(ratio.min()), "max": float(ratio.max())},
+            "volume_vs_solver": {"min": float(vs_sol.min()), "max": float(vs_sol.max())},
+            "offset_vs_solver_m3s": {"min": float(offset.min()), "max": float(offset.max())},
             "most_water": {
-                "ratio": float(_ratio[_i]),
-                "inflow_peak": float(_q_in[_i].max()),
-                "excess_m3": float(3600 * (_v[_i] - _v_in[_i])),
-                "excess_m3s": float((_v[_i] - _v_in[_i]) / _q_in.shape[1]),
-                "vs_solver": float(_vs_sol[_i]),
-                "vs_solver_m3s": float(_offset[_i]),
+                "ratio": float(ratio[i]),
+                "inflow_peak": float(q_in[i].max()),
+                "excess_m3": float(v[i] - v_in[i]),
+                "excess_m3s": float((v[i] - v_in[i]) / duration),
+                "vs_solver": float(vs_sol[i]),
+                "vs_solver_m3s": float(offset[i]),
             },
         }
 
@@ -2084,14 +2233,14 @@ def _(
     fno_scores = [
         scores(_f["preds"]) | {
             "seed": _f["seed"],
-            "fine_rmse": _rmse(_f["preds"]["fine"], flood_sets["fine_out"]),
-            "fine_hourly_rmse": _rmse(_f["preds"]["fine_hourly"], flood_sets["fine_hourly_out"]),
-            "fine_ratio": _rmse(_f["preds"]["fine"], flood_sets["fine_out"])
-            / _rmse(_f["preds"]["fine_hourly"], flood_sets["fine_hourly_out"]),
+            "fine_rmse": rmse(_f["preds"]["fine"], flood_sets["fine_out"]),
+            "fine_hourly_rmse": rmse(_f["preds"]["fine_hourly"], flood_sets["fine_hourly_out"]),
+            "fine_ratio": rmse(_f["preds"]["fine"], flood_sets["fine_out"])
+            / rmse(_f["preds"]["fine_hourly"], flood_sets["fine_hourly_out"]),
             "train_seconds": _f["train_seconds"],
-            "test_seconds": _f["preds"]["test_seconds"],
+            "test_seconds": _f["test_seconds"],
             "val_final": _f["val_curve"][-1],
-            **water_balance(_f["preds"]["test"]),
+            **water_balance(_f["preds"]["test"], flood_sets),
             "parameters": _f["parameters"],
             # the share of the validation error lost over the last 30 epochs (all of them in
             # the reduced setting's 30), as the slides' script computes it
@@ -2677,30 +2826,28 @@ def _(mo, np, rec_fits, rec_x, rec_xt, rec_yt, recession, shown):
 
 @app.cell
 def _(
-    BASE,
+    flood_volume,
     FULL,
     flood_sets,
     fno_scores,
     fno_span,
     long_volume,
+    late_volume,
     mo,
     np,
     same,
     shown,
 ):
     # 5. The water balance after 72 hours: volume out / in for the 500 test floods
-    _vin = (flood_sets["test_in"] - BASE).sum(1)
-    _sv = (flood_sets["test_out"] - BASE).sum(1) / _vin
+    _sv = flood_volume(flood_sets["test_out"]) / flood_volume(flood_sets["test_in"])
     volume_72h = {"min": float(_sv.min()), "max": float(_sv.max())}
     assert same(volume_72h, "river/solver/volume_72h")
     assert shown(volume_72h["min"], "0.947") and shown(volume_72h["max"], "0.998")
     assert shown(100 * volume_72h["min"], "94.7") and shown(100 * volume_72h["max"], "99.8")
-    # The notes: the shortfall is mostly the method's, not water still on its way. On the 50
-    # floods routed for 200 hours more (§3): the share of each flood's shortfall at hour 72 that
-    # comes out later
-    _n = len(long_volume)
-    _extra = long_volume - _sv[:_n]
-    _later = np.clip(_extra, 0, None) / (1 - _sv[:_n])  # (round-off can make 0 a tiny negative)
+    # Fraction of the complete inflow still unaccounted for at hour 72
+    # that appears at the outlet over the following 200 hours.
+    _extra = late_volume
+    _later = np.maximum(_extra, 0) / (1 - long_volume + _extra)
     still_coming = {"extra_max": float(_extra.max()), "later_share_min": float(_later.min()),
                     "later_share_median": float(np.median(_later)),
                     "later_share_max": float(_later.max()),
@@ -2710,21 +2857,19 @@ def _(
     # still partly on its way
     assert _extra.min() > -1e-12 and _later.min() < 1e-9 and _extra.max() > 0.005
     assert np.median(_later) < 0.01  # for the median flood, the shortfall is lost, not late
-    assert same(still_coming["extra_max"], "river/solver/after_72h_max")  # 1.1% at most
-    assert shown(100 * still_coming["extra_max"], "1.1")
+    assert same(still_coming["extra_max"], "river/solver/after_72h_max")  # 1.2% at most
+    assert shown(100 * still_coming["extra_max"], "1.2")
     _mw = fno_span["most_water"]  # the flood with the most volume out / in, over seeds
-    if FULL:  # the table and notes (D17): absolute terms, and the FNO against the solver
+    if FULL:
         assert shown(fno_span["volume_min"], "0.946") and shown(fno_span["volume_max"], "1.070")
         assert shown(100 * fno_span["volume_max"], "107.0") and fno_span["volume_max"] > 1
         assert all(_s["volume"]["max"] > 1 for _s in fno_scores)
         assert shown(fno_span["volume_vs_solver_min"], "0.982")
-        assert shown(fno_span["volume_vs_solver_max"], "1.085")
+        assert shown(fno_span["volume_vs_solver_max"], "1.084")
         assert shown(fno_span["offset_vs_solver_m3s_min"], "-0.30")
         assert shown(fno_span["offset_vs_solver_m3s_max"], "0.31")
-        assert shown(_mw["inflow_peak"], "105") and shown(_mw["excess_m3"], "68011")
+        assert shown(_mw["inflow_peak"], "105") and shown(_mw["excess_m3"], "67621")
         assert shown(_mw["excess_m3s"], "0.26")
-        # "the size of the FNO's in-range error": the mean excess within its RMSE's range
-        assert fno_span["test_rmse"]["min"] <= _mw["excess_m3s"] <= fno_span["test_rmse"]["max"]
     _rows = "\n".join(f"| FNO, seed {_s['seed']}: volume out ÷ in | {_s['volume']['min']:.3f} | {_s['volume']['max']:.3f} |"
                       for _s in fno_scores)  # fmt: skip
     mo.md(f"""
@@ -2738,18 +2883,19 @@ def _(
     | FNO ÷ solver, flood by flood | {fno_span["volume_vs_solver_min"]:.3f} | {fno_span["volume_vs_solver_max"]:.3f} |
     | FNO − solver, mean flow, m³/s | {fno_span["offset_vs_solver_m3s_min"]:.2f} | {fno_span["offset_vs_solver_m3s_max"]:.2f} |
 
-    After 72 hours the solver has passed {100 * volume_72h["min"]:.1f}% to
-    {100 * volume_72h["max"]:.1f}% of each flood's volume. The shortfall is mostly the
-    method's, not water still on its way. Routed for 200 hours more (the 50 floods of §3), a flood
-    passes at most {100 * still_coming["extra_max"]:.1f} points more; of each flood's
-    shortfall at hour 72, between {100 * still_coming["later_share_min"]:.0f}% and
-    {100 * still_coming["later_share_max"]:.0f}% comes out later (median
-    {100 * still_coming["later_share_median"]:.0f}%), and the rest, up to
-    {100 * still_coming["lost_max"]:.1f}% of a flood, is lost. The FNO, on the same floods, passes up to
-    {100 * fno_span["volume_max"]:.1f}%: more water out than came in. In absolute terms that is
-    small: the flood with the most (an inflow peak of {_mw["inflow_peak"]:.0f} m³/s) gains
-    {_mw["excess_m3"]:,.0f} m³ over the 72 hours, a mean of {_mw["excess_m3s"]:.2f} m³/s, the size of
-    the FNO's in-range error ({fno_span["test_rmse"]["min"]:.2f}–{fno_span["test_rmse"]["max"]:.2f} m³/s). Flood by flood, the FNO's volume is
+    Integrating hourly flow above base by the trapezoidal rule gives 72 intervals.
+    The solver passes {100 * volume_72h["min"]:.1f}% to {100 * volume_72h["max"]:.1f}%
+    of the inflow over that window. For the first 50 floods, we extend the run by 200
+    hours and include the return to base flow in the total inflow. At most
+    {100 * still_coming["extra_max"]:.1f}% of that volume exits after hour 72.
+    Of the total inflow still unaccounted for at hour 72, the share that exits later
+    ranges from {100 * still_coming["later_share_min"]:.0f}% to
+    {100 * still_coming["later_share_max"]:.0f}% (median
+    {100 * still_coming["later_share_median"]:.0f}%). The remaining deficit reaches
+    {100 * still_coming["lost_max"]:.1f}% of total inflow. The FNO passes up to
+    {100 * fno_span["volume_max"]:.1f}% in 72 hours. The flood with the highest ratio
+    (inflow peak {_mw["inflow_peak"]:.0f} m³/s) gains {_mw["excess_m3"]:,.0f} m³,
+    a mean of {_mw["excess_m3s"]:.2f} m³/s. Across all test floods, the FNO volume is
     {fno_span["volume_vs_solver_min"]:.3f} to {fno_span["volume_vs_solver_max"]:.3f} times the solver's, a mean flow from
     {fno_span["offset_vs_solver_m3s_min"]:.2f} to {fno_span["offset_vs_solver_m3s_max"]:.2f} m³/s off. Nothing in its architecture
     conserves volume; a water-balance check catches it, as in Lecture 23, and a percentage on a
@@ -3004,9 +3150,10 @@ def _(T_START, compared, mo, time):
 
     **Exercises.** (1) Fit the integrated equation instead of the derivative: regress each
     30-minute change of the level on the candidate terms integrated over the same 30 minutes
-    (the trapezoid rule), and redo the 5-cm noise reveal. (2) Make the FNO conserve volume:
-    rescale each predicted outflow above base flow so its volume over 72 hours equals the
-    solver's share (or the inflow's), and redo the water-balance table and the in-range scores.
+    (the trapezoid rule), and redo the 5-cm noise reveal. (2) Rescale the predicted outflow
+    above base to match inflow volume over 72 hours. Recompute the scores and examine how
+    much water could still be in transit. Using each test flood's solver volume would
+    require knowing the answer at prediction time.
 
     ## Things to remember
 

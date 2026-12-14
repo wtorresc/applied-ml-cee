@@ -41,6 +41,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import TypedDict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -52,7 +53,7 @@ from torch import nn
 import aml_style
 import camels
 import title_art
-from common import parse_out_dir, rmse, seed_all, write_numbers
+from common import finite_float64, parse_out_dir, rmse, seed_all, write_numbers
 
 SEED = 24
 # The pond (assumed values)
@@ -143,6 +144,10 @@ def pond_level(t: np.ndarray, q_in: np.ndarray, rhs: Callable[[float, float], fl
     Raises:
         RuntimeError: If the integration fails.
     """
+    t = finite_float64(t, "sample times")
+    q_in = finite_float64(q_in, "inflows")
+    if t.ndim != 1 or t.size < 2 or np.any(np.diff(t) <= 0) or q_in.shape != t.shape:
+        raise ValueError("expected one inflow at each strictly increasing time")
     sol = solve_ivp(lambda tt, h: [rhs(float(np.interp(tt, t, q_in)), h[0])], (t[0], t[-1]),
                     [0.0], t_eval=t, rtol=1e-9, atol=1e-12, max_step=60.0)  # fmt: skip
     if not sol.success or sol.y.shape[1] != len(t):
@@ -194,14 +199,28 @@ def stlsq(
     Returns:
         The coefficients in the library's own units, (terms,), zero where dropped.
     """  # fmt: skip
-    keep = np.ones(theta.shape[1], bool) if keep is None else keep
+    theta = finite_float64(theta, "library")
+    y = finite_float64(y, "derivative")
+    if theta.ndim != 2 or y.shape != (len(theta),):
+        raise ValueError("expected one derivative per library row")
+    if not 0 <= lam <= 1 or type(iters) is not int or iters < 1:
+        raise ValueError("expected a relative threshold in [0, 1] and positive iteration count")
+    if keep is None:
+        keep = np.ones(theta.shape[1], bool)
+    elif keep.dtype != bool or keep.shape != (theta.shape[1],):
+        raise ValueError("expected a boolean mask of library columns")
     scale = np.linalg.norm(theta, axis=0)
+    active = keep & (scale > 0)
+    scale[scale == 0] = 1.0  # Zero columns carry no information and stay excluded.
     th = theta / scale
     xi = np.zeros(theta.shape[1])
-    xi[keep] = np.linalg.lstsq(th[:, keep], y, rcond=None)[0]
+    xi[active] = np.linalg.lstsq(th[:, active], y, rcond=None)[0]
     for _ in range(iters):
-        active = keep & (np.abs(xi) >= lam * np.abs(xi).max())
-        xi = np.zeros_like(xi)
+        retained = active & (np.abs(xi) >= lam * np.abs(xi).max())
+        if np.array_equal(retained, active):
+            break
+        active = retained
+        xi.fill(0)
         xi[active] = np.linalg.lstsq(th[:, active], y, rcond=None)[0]
     return xi / scale
 
@@ -217,6 +236,13 @@ def stack(t: np.ndarray, q: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.n
     Returns:
         The library (storms * times, terms) and dh/dt (storms * times,), m/s.
     """
+    t = finite_float64(t, "sample times")
+    q = finite_float64(q, "inflows")
+    h = finite_float64(h, "levels")
+    if t.ndim != 1 or len(t) < 2 or np.any(np.diff(t) <= 0):
+        raise ValueError("expected increasing sample times")
+    if q.ndim != 2 or q.shape != h.shape or q.shape[1] != len(t):
+        raise ValueError("expected aligned storm records")
     rows = np.vstack([library(qi, hi) for qi, hi in zip(q, h, strict=True)])
     dhdt = np.concatenate([np.gradient(hi, t) for hi in h])
     return rows, dhdt
@@ -491,6 +517,8 @@ def recession_stage(out_dir: Path) -> dict[str, object]:
     slope, icpt = np.polyfit(np.log(x), np.log(y), 1)  # recession analysis's log-log fit, a start
     (a_pl, b_pl), _ = curve_fit(lambda v, a, b: a * v**b, x, y, p0=(np.exp(icpt), slope))
 
+    slope_linear = float(np.sum(x * y) / np.sum(x * x))
+    sparse: list[dict[str, object]] = []
     out: dict[str, object] = {
         "gauge": camels.HOME,
         "days": {"train": int(split["train"].sum()), "test": int(split["test"].sum())},
@@ -500,15 +528,14 @@ def recession_stage(out_dir: Path) -> dict[str, object]:
             "b_log_fit": float(slope),
             "test_rmse": rmse(a_pl * xt**b_pl, yt),
         },
-        "linear": {"k": float(np.sum(x * y) / np.sum(x * x))},
+        "linear": {"k": slope_linear, "test_rmse": rmse(slope_linear * xt, yt)},
         "corr_max": float(np.max(np.abs(np.corrcoef(lib(x)[:, 1:].T) - np.eye(4)))),
-        "sindy": [],
+        "sindy": sparse,
     }
-    out["linear"]["test_rmse"] = rmse(out["linear"]["k"] * xt, yt)
     for lam in (0.0, 0.01, LAMBDA, 0.1, 0.3):
         xi = stlsq(lib(x), y, lam)
         kept = {n: float(c) for n, c in zip(REC_NAMES, xi, strict=True) if c != 0}
-        out["sindy"].append({"lam": lam, "terms": kept, "test_rmse": rmse(lib(xt) @ xi, yt)})
+        sparse.append({"lam": lam, "terms": kept, "test_rmse": rmse(lib(xt) @ xi, yt)})
     recession_figure(x, y, out, out_dir)
     return out
 
@@ -542,7 +569,16 @@ def route(q_in: np.ndarray, per_hour: int = 1, reach: float = REACH, sub: int = 
     Returns:
         Outflow at the downstream end, (batch, times).
     """
-    nr = int(round(LENGTH / reach))
+    q_in = finite_float64(q_in, "inflow hydrographs")
+    if q_in.ndim != 2 or q_in.shape[1] < 2 or np.any(q_in < 0):
+        raise ValueError("expected nonnegative hydrographs with at least two samples")
+    if type(per_hour) is not int or per_hour < 1 or type(sub) is not int or sub < 1:
+        raise ValueError("sampling rate and substeps must be positive integers")
+    if not np.isfinite(reach) or reach <= 0:
+        raise ValueError("reach length must be positive and finite")
+    nr = round(LENGTH / reach)
+    if nr < 1 or not np.isclose(nr * reach, LENGTH, rtol=1e-12, atol=0):
+        raise ValueError("reaches must span the channel exactly")
     dt = 3600 / per_hour / sub
     old = np.full((q_in.shape[0], nr + 1), BASE)
     out = np.empty_like(q_in)
@@ -641,7 +677,19 @@ def to_net(q: np.ndarray) -> torch.Tensor:
     return torch.tensor((q - BASE) / Q_SCALE, dtype=torch.float32)
 
 
-def fno_job(seed: int, data: dict[str, np.ndarray]) -> dict[str, object]:
+class OperatorRun(TypedDict):
+    """One fitted operator, with timings separate from predicted flows."""
+
+    seed: int
+    train_seconds: float
+    test_seconds: float
+    val_curve: list[float]
+    preds: dict[str, np.ndarray]
+    parameters: int
+    val_drop_last30: float
+
+
+def fno_job(seed: int, data: dict[str, np.ndarray]) -> OperatorRun:
     """Train one FNO (CPU, fixed threads) and predict every evaluation set.
 
     Args:
@@ -675,16 +723,18 @@ def fno_job(seed: int, data: dict[str, np.ndarray]) -> dict[str, object]:
         with torch.no_grad():
             val.append(Q_SCALE * float((net(xv) - yv).pow(2).mean().sqrt()))
     secs = time.perf_counter() - t0
-    preds = {}
+    preds: dict[str, np.ndarray] = {}
+    test_seconds = 0.0
     with torch.no_grad():
         for k in ("test", "big", "fine", "fine_hourly"):
             t1 = time.perf_counter()
             preds[k] = BASE + Q_SCALE * net(to_net(data[f"{k}_in"])).numpy().astype(float)
             if k == "test":
-                preds["test_seconds"] = time.perf_counter() - t1
+                test_seconds = time.perf_counter() - t1
     n_par = sum(p.numel() * (2 if p.is_complex() else 1) for p in net.parameters())  # real numbers
     still_falling = (val[-31] - val[-1]) / val[-31]  # share of the error lost in the last 30 epochs
     return {"seed": seed, "train_seconds": secs, "val_curve": val, "preds": preds,
+            "test_seconds": test_seconds,
             "parameters": n_par, "val_drop_last30": still_falling}  # fmt: skip
 
 
@@ -698,6 +748,9 @@ def lagged(q: np.ndarray, k: int) -> np.ndarray:
     Returns:
         (batch, times, k): lag 0 first, zero before the record starts.
     """
+    q = finite_float64(q, "hydrographs")
+    if q.ndim != 2 or type(k) is not int or not 1 <= k <= q.shape[1]:
+        raise ValueError("expected a positive lag count within each hydrograph")
     e = q - BASE
     return np.stack([np.pad(e, ((0, 0), (j, 0)))[:, : e.shape[1]] for j in range(k)], -1)
 
@@ -716,6 +769,9 @@ def unit_hydrograph(q_in: np.ndarray, q_out: np.ndarray, k: int) -> np.ndarray:
     Returns:
         The k weights.
     """
+    q_out = finite_float64(q_out, "outflow hydrographs")
+    if q_in.shape != q_out.shape:
+        raise ValueError("expected aligned inflow and outflow hydrographs")
     return np.linalg.lstsq(lagged(q_in, k).reshape(-1, k), (q_out - BASE).ravel(), rcond=None)[0]
 
 
@@ -738,7 +794,7 @@ def uh_search(data: dict[str, np.ndarray]) -> tuple[int, list[dict[str, float]]]
         u = unit_hydrograph(data["train_in"], data["train_out"], k)
         pred = BASE + lagged(data["val_in"], k) @ u
         tried[k] = rmse(pred, data["val_out"])
-    best = min(tried, key=tried.get)
+    best = min(tried, key=tried.__getitem__)
     return best, [{"hours": k, "val_rmse": v} for k, v in tried.items()]
 
 
@@ -771,6 +827,18 @@ def flood_sets() -> tuple[dict[str, np.ndarray], dict[str, float]]:
     return data, secs
 
 
+def flood_volume(q: np.ndarray) -> np.ndarray:
+    """Integrate hourly flow above base in cubic metres, one value per flood.
+
+    The 73 instantaneous readings bound 72 intervals. Linear interpolation
+    between readings matches the inflow interpolation in the routing solver.
+    """
+    q = finite_float64(q, "hourly flow")
+    if q.ndim != 2 or q.shape[1] < 2:
+        raise ValueError("expected at least two hourly readings per flood")
+    return np.asarray(np.trapezoid(q - BASE, dx=3600.0, axis=1))
+
+
 def solver_checks(data: dict[str, np.ndarray], secs: dict[str, float]) -> dict[str, object]:
     """The solver: its water balance, a finer grid, a finer step, lag and attenuation.
 
@@ -789,16 +857,18 @@ def solver_checks(data: dict[str, np.ndarray], secs: dict[str, float]) -> dict[s
     n_chk = min(50, N_TEST)
     test_in, test_out = data["test_in"][:n_chk], data["test_out"][:n_chk]
     long_in = np.concatenate([test_in, np.full((n_chk, 200), BASE)], axis=1)
-    long_vol = (route(long_in) - BASE).sum(1) / (long_in - BASE).sum(1)
-    vol_72h = (test_out - BASE).sum(1) / (test_in - BASE).sum(1)
+    extended = route(long_in)
+    long_vol = flood_volume(extended) / flood_volume(long_in)
+    # Count the outflow after hour 72 over the same total inflow for each flood.
+    later = flood_volume(extended[:, HOURS:]) / flood_volume(long_in)
     fine_grid = route(test_in, reach=REACH / 2, sub=2 * SUB)
     half_step = route(data["fine_in"], per_hour=2, sub=2 * FINE_SUB)  # 450 s instead of 900 s
-    sv = (data["test_out"] - BASE).sum(1) / (data["test_in"] - BASE).sum(1)
+    sv = flood_volume(data["test_out"]) / flood_volume(data["test_in"])
     return {
         "test_seconds": secs["test"],
         "step_s": STEP_S,
         "long_volume": {"min": float(long_vol.min()), "max": float(long_vol.max())},
-        "after_72h_max": float((long_vol - vol_72h).max()),  # share of the inflow, still to come
+        "after_72h_max": float(later.max()),  # share of the inflow, still to come
         "finer_grid_max_diff": float(np.abs(fine_grid - test_out).max()),
         "fine_half_step_rmse": rmse(half_step, data["fine_out"]),
         "lag_hours": {
@@ -831,10 +901,10 @@ def flood_scores(pred: dict[str, np.ndarray], data: dict[str, np.ndarray]) -> di
                                 "test_timing_h", "big_timing_h")}  # fmt: skip
 
 
-def water_balance(pred: np.ndarray, data: dict[str, np.ndarray]) -> dict[str, object]:
+def water_balance(pred: np.ndarray, data: dict[str, np.ndarray]) -> dict[str, dict[str, float]]:
     """An operator's volumes on the test floods: against the inflow, and against the solver.
 
-    Volumes are sums of the hourly flow above BASE over the 72 hours (times 3,600 s for m3).
+    Volumes integrate hourly readings above BASE over the 72 intervals.
 
     Args:
         pred: Predicted outflows on the test floods, (floods, times), m3/s.
@@ -847,9 +917,14 @@ def water_balance(pred: np.ndarray, data: dict[str, np.ndarray]) -> dict[str, ob
         mean flow over the record (m3/s), and its volume and mean flow against the solver's.
     """
     q_in, q_sol = data["test_in"], data["test_out"]
-    v_in, v_sol, v = ((a - BASE).sum(1) for a in (q_in, q_sol, pred))
+    if pred.shape != q_in.shape or pred.shape != q_sol.shape:
+        raise ValueError("expected predictions on the same floods and hours as the solver")
+    v_in, v_sol, v = (flood_volume(a) for a in (q_in, q_sol, pred))
+    if np.any(v_in <= 0) or np.any(v_sol <= 0):
+        raise ValueError("volume ratios need positive inflow and solver volumes")
+    duration = 3600 * (q_in.shape[1] - 1)
     ratio, vs_sol = v / v_in, v / v_sol
-    offset = (pred - q_sol).mean(1)  # m3/s over the record, per flood
+    offset = (v - v_sol) / duration
     i = int(np.argmax(ratio))
     return {
         "volume": {"min": float(ratio.min()), "max": float(ratio.max())},
@@ -858,15 +933,15 @@ def water_balance(pred: np.ndarray, data: dict[str, np.ndarray]) -> dict[str, ob
         "most_water": {
             "ratio": float(ratio[i]),
             "inflow_peak": float(q_in[i].max()),
-            "excess_m3": float(3600 * (v[i] - v_in[i])),
-            "excess_m3s": float((v[i] - v_in[i]) / q_in.shape[1]),
+            "excess_m3": float(v[i] - v_in[i]),
+            "excess_m3s": float((v[i] - v_in[i]) / duration),
             "vs_solver": float(vs_sol[i]),
             "vs_solver_m3s": float(offset[i]),
         },
     }
 
 
-def train_fnos(data: dict[str, np.ndarray]) -> list[dict[str, object]]:
+def train_fnos(data: dict[str, np.ndarray]) -> list[OperatorRun]:
     """FNO_SEEDS operators, one per worker process (spawned, so no state leaks between them).
 
     Args:
@@ -879,6 +954,25 @@ def train_fnos(data: dict[str, np.ndarray]) -> list[dict[str, object]]:
     with ProcessPoolExecutor(max_workers=WORKERS, mp_context=ctx) as ex:
         futs = [ex.submit(fno_job, SEED + s, data) for s in range(FNO_SEEDS)]
         return [f.result() for f in futs]
+
+
+def operator_scores(run: OperatorRun, data: dict[str, np.ndarray]) -> dict[str, float]:
+    """Score the same operator at both sampling rates and on larger floods."""
+    pred = run["preds"]
+    fine = rmse(pred["fine"], data["fine_out"])
+    hourly = rmse(pred["fine_hourly"], data["fine_hourly_out"])
+    return {
+        **flood_scores(pred, data),
+        "seed": run["seed"],
+        "fine_rmse": fine,
+        "fine_hourly_rmse": hourly,
+        "fine_ratio": fine / hourly,
+        "train_seconds": run["train_seconds"],
+        "test_seconds": run["test_seconds"],
+        "val_final": run["val_curve"][-1],
+        "parameters": run["parameters"],
+        "val_drop_last30": run["val_drop_last30"],
+    }
 
 
 def river_stage(out_dir: Path) -> dict[str, object]:
@@ -899,30 +993,18 @@ def river_stage(out_dir: Path) -> dict[str, object]:
     uh = {k: BASE + lagged(data[f"{k}_in"], k_uh) @ u for k in ("test", "big")}
     out["uh"] = {"hours": k_uh, "tried": uh_tried} | flood_scores(uh, data)
     fnos = train_fnos(data)
-    out["fno"] = [
-        flood_scores(f["preds"], data)
-        | {
-            "seed": f["seed"],
-            "fine_rmse": rmse(f["preds"]["fine"], data["fine_out"]),
-            "fine_hourly_rmse": rmse(f["preds"]["fine_hourly"], data["fine_hourly_out"]),
-            "fine_ratio": rmse(f["preds"]["fine"], data["fine_out"])
-            / rmse(f["preds"]["fine_hourly"], data["fine_hourly_out"]),
-            "train_seconds": f["train_seconds"],
-            "test_seconds": f["preds"]["test_seconds"],
-            "val_final": f["val_curve"][-1],
-        }
-        | water_balance(f["preds"]["test"], data)
-        | {"parameters": f["parameters"], "val_drop_last30": f["val_drop_last30"]}
-        for f in fnos
-    ]
+    scores = [operator_scores(run, data) for run in fnos]
+    balances = [water_balance(run["preds"]["test"], data) for run in fnos]
+    out["fno"] = [{**score, **balance} for score, balance in zip(scores, balances, strict=True)]
     keys = ("test_rmse", "big_rmse", "test_peak", "big_peak", "fine_rmse", "fine_hourly_rmse",
             "fine_ratio", "train_seconds", "test_seconds", "val_drop_last30")  # fmt: skip
-    span = {k: {"min": min(f[k] for f in out["fno"]), "max": max(f[k] for f in out["fno"])}
-            for k in keys}  # fmt: skip
+    span: dict[str, object] = {
+        k: {"min": min(f[k] for f in scores), "max": max(f[k] for f in scores)} for k in keys
+    }
     for k in ("volume", "volume_vs_solver", "offset_vs_solver_m3s"):
-        span[f"{k}_min"] = min(f[k]["min"] for f in out["fno"])
-        span[f"{k}_max"] = max(f[k]["max"] for f in out["fno"])
-    span["most_water"] = max((f["most_water"] for f in out["fno"]), key=lambda m: m["ratio"])
+        span[f"{k}_min"] = min(f[k]["min"] for f in balances)
+        span[f"{k}_max"] = max(f[k]["max"] for f in balances)
+    span["most_water"] = max((f["most_water"] for f in balances), key=lambda m: m["ratio"])
     out["fno_span"] = span
     fno_figure(data, fnos[0]["preds"], uh, out_dir)
     return out
