@@ -56,6 +56,21 @@ class BuildTest(unittest.TestCase):
                 check_estimators.findings(path), [f"{path}:2: LogisticRegression(...) without C"]
             )
 
+    def test_estimator_configuration_before_fit(self) -> None:
+        """Accept an explicit setting on a fresh estimator and flag late or missing settings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.py"
+            name = "HistGradientBoostingRegressor"
+            path.write_text(
+                f"{name}().set_params(early_stopping=False).fit(x, y)\n"
+                f"{name}().fit(x, y).set_params(early_stopping=False)\n"
+                f"{name}().set_params(max_iter=30)\n"
+            )
+            self.assertCountEqual(
+                check_estimators.findings(path),
+                [f"{path}:{line}: {name}(...) without early_stopping" for line in (2, 3)],
+            )
+
     def test_fraction(self) -> None:
         """Keep all of a compound denominator under the fraction bar."""
         fraction = ET.fromstring(

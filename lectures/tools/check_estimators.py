@@ -8,7 +8,8 @@ that is bagging, not a random forest; ``LinearSVC()`` minimizes the squared hing
 (``early_stopping="auto"``), so the number of trees depends on the data's size; PyTorch's
 ``AdamW()`` decays weights by 0.01 unless told otherwise; scikit-learn's ``LogisticRegression()``
 is penalized (L2, ``C=1.0``), so a slide's "logistic regression" may be ridge-penalized without
-saying so. Each call must state the parameter, so the code says which method it runs.
+saying so. State the parameter in the constructor or in a scikit-learn
+``.set_params(...)`` call directly on the new estimator, before fitting it.
 
 A call that passes ``**name`` is checked against the keys of the dict literal (or ``dict(...)``
 call) assigned to ``name`` in the same file, as marimo notebooks do with a settings cell; if
@@ -113,6 +114,15 @@ def findings(path: Path) -> list[str]:
     """Calls in ``path`` that leave a defining parameter to the library default."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     dicts = dict_keys(tree)
+    # Only a direct chain guarantees that these keywords apply before the first fit.
+    configured = {
+        call.func.value: {kw.arg for kw in call.keywords if kw.arg is not None}
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "set_params"
+        and isinstance(call.func.value, ast.Call)
+    }
     aliases = {
         alias.asname: alias.name
         for statement in ast.walk(tree)
@@ -136,6 +146,8 @@ def findings(path: Path) -> list[str]:
         if stated is None:
             continue
         stated |= {p for p, i in POSITION.get(name, {}).items() if i < len(node.args)}
+        if name != "AdamW":
+            stated.update(configured.get(node, set()))
         missing = [k for k in REQUIRED[name] if k not in stated]
         if missing:
             out.append(f"{path}:{node.lineno}: {name}(...) without {', '.join(missing)}")
