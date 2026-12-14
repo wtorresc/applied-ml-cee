@@ -94,8 +94,8 @@ def _():
     from matplotlib.colors import LogNorm
     from matplotlib.patheffects import withStroke
     from scipy.linalg import solve_banded
-    from scipy.optimize import brentq, least_squares
-    from scipy.special import erfc, erfcx
+    from scipy.optimize import least_squares, root_scalar
+    from scipy.special import erf, erfc, erfcx
     from torch import nn
 
     T_START = time.perf_counter()
@@ -356,7 +356,8 @@ def _():
         T_START,
         U0,
         WIDTH,
-        brentq,
+        root_scalar,
+        erf,
         erfc,
         erfcx,
         get_reusable_executor,
@@ -461,25 +462,90 @@ def _(
     SEED,
     SIGMA,
     U0,
-    brentq,
+    Callable,
+    erf,
+    root_scalar,
     least_squares,
     np,
 ):
-    def series_u(zeta: np.ndarray, tv: np.ndarray, terms: int = FD_TERMS) -> np.ndarray:
-        """Terzaghi's series: u / u0 at depth zeta = z / H and time factor T = c_v t / H^2."""
-        m = np.pi * (2 * np.arange(terms) + 1) / 2  # (K,)
-        zz, tt = np.broadcast_arrays(np.asarray(zeta, float), np.asarray(tv, float))
-        terms_ = (2 / m) * np.sin(m * zz[..., None]) * np.exp(-(m**2) * tt[..., None])  # (..., K)
-        return terms_.sum(-1)
+    def finite_float64(values: np.ndarray, name: str) -> np.ndarray:
+        """Convert a nonempty real array to double precision without rounding its values.
 
-    def series_degree(tv: np.ndarray, terms: int = FD_TERMS) -> np.ndarray:
+        Args:
+            values: Numeric inputs to a calculation in double precision.
+            name: Input name for error messages.
+
+        Returns:
+            A finite float64 array of the original shape.
+
+        Raises:
+            TypeError: If the array contains nonnumeric, complex or boolean values.
+            ValueError: If empty, nonfinite or not exactly representable in float64.
+        """
+        array = np.asarray(values)
+        if array.dtype.kind not in "iuf":
+            raise TypeError(f"{name} must contain real numbers")
+        if not array.size or not np.isfinite(array).all():
+            raise ValueError(f"{name} must be nonempty and finite")
+        return array.astype(np.float64, casting="same_value", copy=False)
+
+    EARLY_TIME = 1e-4  # use the early solution for both pressure and drainage
+
+    def diffusion_modes(terms: int) -> np.ndarray:
+        """Return the modes for a drained top and an impermeable base."""
+        if type(terms) is not int or terms < 1:
+            raise ValueError("expected a positive number of series terms")
+        return np.pi * (2 * np.arange(terms) + 1) / 2
+
+    def time_factors(tv: float | np.ndarray) -> np.ndarray:
+        """Require nonnegative finite time factors for the diffusion solution."""
+        values = finite_float64(np.asarray(tv), "time factors")
+        if np.any(values < 0):
+            raise ValueError("time factors must be nonnegative")
+        return values
+
+    def bracketed_root(
+        f: Callable[[float], float], lower: float, upper: float, *, xtol: float = 2e-12
+    ) -> float:
+        """Find a scalar crossing of a bracketed function by Brent's method."""
+        result = root_scalar(f, bracket=(lower, upper), method="brentq", xtol=xtol)
+        if not result.converged:
+            raise RuntimeError(f"root search failed: {result.flag}")
+        return float(result.root)
+
+    def series_u(
+        zeta: float | np.ndarray, tv: float | np.ndarray, terms: int = FD_TERMS
+    ) -> np.ndarray:
+        """Terzaghi's series: u / u0 at depth zeta = z / H and time factor T = c_v t / H^2."""
+        m = diffusion_modes(terms)
+        depth = finite_float64(np.asarray(zeta), "normalized depth")
+        if np.any((depth < 0) | (depth > 1)):
+            raise ValueError("normalized depths must lie in [0, 1]")
+        zz, tt = np.broadcast_arrays(depth, time_factors(tv))
+        terms_ = (2 / m) * np.sin(m * zz[..., None]) * np.exp(-(m**2) * tt[..., None])  # (..., K)
+        # The finite series cannot resolve the thin drainage layer close to T = 0.
+        # At the switch the base is 50 diffusion lengths from the drained edge.
+        scale = 2 * np.sqrt(np.where(tt > 0, tt, 1.0))
+        early = np.where(tt == 0, (zz > 0).astype(float), erf(zz / scale))
+        return np.where(tt < EARLY_TIME, early, terms_.sum(-1))
+
+    def series_degree(tv: float | np.ndarray, terms: int = FD_TERMS) -> np.ndarray:
         """Average degree of consolidation U(T) = 1 - mean over depth of u / u0."""
-        m = np.pi * (2 * np.arange(terms) + 1) / 2
-        return 1 - (2 / m**2 * np.exp(-(m**2) * np.asarray(tv, float)[..., None])).sum(-1)
+        m = diffusion_modes(terms)
+        t = time_factors(tv)
+        degree = 1 - (2 / m**2 * np.exp(-(m**2) * t[..., None])).sum(-1)
+        # The finite series has a nonzero intercept. At these early times the
+        # semi-infinite solution is accurate to double precision even at the base.
+        return np.where(t < EARLY_TIME, 2 * np.sqrt(t / np.pi), degree)
 
     def time_factor_at(degree: float) -> float:
         """The time factor T at which the average degree of consolidation reaches ``degree``."""
-        return float(brentq(lambda tv: series_degree(tv) - degree, 1e-6, 5.0, xtol=1e-14))
+        if not 0 <= degree < 1:
+            raise ValueError("a finite time requires a degree in [0, 1)")
+        if degree < 2 * np.sqrt(EARLY_TIME / np.pi):
+            return float(np.pi * degree**2 / 4)
+        upper = 5.0 if degree <= 0.99999 else 20.0
+        return bracketed_root(lambda tv: float(series_degree(tv)) - degree, 1e-6, upper, xtol=1e-14)
 
     def readings(draw: int) -> dict[str, np.ndarray]:
         """The piezometer readings of one noise draw (draw 0 is the site's)."""
@@ -497,6 +563,9 @@ def _(
         return float(np.exp(least_squares(resid, [0.0], xtol=1e-14, ftol=1e-14).x[0]))
 
     return (
+        bracketed_root,
+        finite_float64,
+        time_factors,
         readings,
         series_degree,
         series_fit,
@@ -826,7 +895,7 @@ def _(
         return CV * T_MAX / H**2
 
     def train(
-        params: list[torch.Tensor],
+        params: list[torch.nn.Parameter],
         loss_fn: Callable[[], torch.Tensor],
         after_adam: Callable[[], None] | None = None,
     ) -> float:
@@ -834,7 +903,7 @@ def _(
         opt = torch.optim.Adam(params, lr=ADAM_LR)
         for _ in range(ADAM_STEPS):
             opt.zero_grad(set_to_none=True)
-            loss_fn().backward()
+            loss_fn().backward(inputs=params)
             opt.step()
         if after_adam is not None:
             after_adam()
@@ -850,11 +919,14 @@ def _(
         def closure() -> torch.Tensor:
             lb.zero_grad(set_to_none=True)
             loss = loss_fn()
-            loss.backward()
+            loss.backward(inputs=params)
             return loss
 
         lb.step(closure)
-        return float(loss_fn().detach())
+        final = float(loss_fn().detach())
+        if not np.isfinite(final):
+            raise ValueError("training ended with nonfinite loss")
+        return final
 
     def fit_consolidation(
         seed: int,
@@ -883,7 +955,9 @@ def _(
         t0 = time.perf_counter()
         torch.manual_seed(seed)
         net = Net(hard_top=physics)
-        log_k = nn.Parameter(torch.tensor(0.0 if learn_k else np.log(k_true())))
+        log_k = nn.Parameter(
+            torch.tensor(0.0 if learn_k else np.log(k_true())), requires_grad=learn_k
+        )
         p = sample_points(seed, window)
         zr = torch.tensor(p["z_res"], requires_grad=True)
         sr = torch.tensor(p["s_res"], requires_grad=True)
@@ -914,7 +988,7 @@ def _(
 
 
 @app.cell
-def _(H, T_MAX, U0, brentq, d, exact_grid, field_grid, np, torch):
+def _(H, T_MAX, U0, bracketed_root, d, exact_grid, field_grid, np, torch):
     def degree_field(net: torch.nn.Module, t_years: np.ndarray) -> np.ndarray:
         """U(t) = 1 - mean over depth of the network's u / u0 (trapezoid, 401 depths)."""
         zq = torch.linspace(0, 1, 401)
@@ -941,7 +1015,7 @@ def _(H, T_MAX, U0, brentq, d, exact_grid, field_grid, np, torch):
 
     def time_to(net: torch.nn.Module, degree: float) -> float | None:
         """When the network's own field reaches ``degree`` (years), or None within the window."""
-        ts = np.linspace(0.01, T_MAX, 500)
+        ts = np.r_[0.0, np.linspace(0.01, T_MAX, 500)]
         u = degree_field(net, ts)
         above = np.nonzero(u >= degree)[0]
         if len(above) == 0:
@@ -949,8 +1023,8 @@ def _(H, T_MAX, U0, brentq, d, exact_grid, field_grid, np, torch):
         i = above[0]
         if i == 0:
             return float(ts[0])
-        return float(
-            brentq(lambda tv: degree_field(net, np.array([tv]))[0] - degree, ts[i - 1], ts[i])
+        return bracketed_root(
+            lambda tv: float(degree_field(net, np.array([tv]))[0]) - degree, ts[i - 1], ts[i]
         )
 
     def predict(net: torch.nn.Module) -> np.ndarray:
@@ -1350,13 +1424,20 @@ def _(mo):
 
 
 @app.cell
-def _(erfc, erfcx, np):
-    def ogata_banks(x: np.ndarray, tau: np.ndarray, pe: float) -> np.ndarray:
+def _(erfc, erfcx, np, finite_float64, time_factors):
+    def ogata_banks(x: float | np.ndarray, tau: float | np.ndarray, pe: float) -> np.ndarray:
         """Concentration for a continuous release at X = 0 (Ogata & Banks, 1961), overflow-safe."""
-        x, tau = np.broadcast_arrays(np.asarray(x, float), np.asarray(tau, float))
-        s = 2 * np.sqrt(np.maximum(tau, 1e-300) / pe)
-        a = (x + tau) / s
-        out = 0.5 * (erfc((x - tau) / s) + np.exp(pe * x - a**2) * erfcx(a))
+        if not np.isfinite(pe) or pe <= 0:
+            raise ValueError("Peclet number must be finite and positive")
+        x, tau = np.broadcast_arrays(finite_float64(np.asarray(x), "position"), time_factors(tau))
+        if np.any(x < 0):
+            raise ValueError("positions must be downstream of the inlet")
+        # NumPy evaluates both branches. Use the same positive time throughout
+        # the unused branch at tau = 0 so that pe*x - a**2 stays nonpositive.
+        t = np.where(tau > 0, tau, 1.0)
+        s = 2 * np.sqrt(t / pe)
+        a = (x + t) / s
+        out = 0.5 * (erfc((x - t) / s) + np.exp(pe * x - a**2) * erfcx(a))
         return np.where(tau > 0, out, (x == 0).astype(float))
 
     return (ogata_banks,)
@@ -1465,6 +1546,8 @@ def _(
 ):
     def fd_step(nz: int, dt: float) -> tuple[np.ndarray, np.ndarray]:
         """One Crank-Nicolson step of u_T = u_ZZ as a matrix on nodes 1..nz, and the nodes 0..nz."""
+        if type(nz) is not int or nz < 2 or not np.isfinite(dt) or dt < 0:
+            raise ValueError("expected at least two cells and a nonnegative finite time step")
         dz = 1 / nz
         n = nz  # unknowns at nodes 1..nz (node 0 is drained)
         lap = np.diag(np.full(n, -2.0)) + np.diag(np.ones(n - 1), 1) + np.diag(np.ones(n - 1), -1)
@@ -1480,6 +1563,8 @@ def _(
         Returns:
             The nodes Z (nz + 1,) and u / u0 at T = t_factor, (nz + 1,).
         """
+        if type(nt) is not int or nt < 1:
+            raise ValueError("expected a positive number of time steps")
         step, z = fd_step(nz, t_factor / nt)
         u = np.linalg.matrix_power(step, nt) @ np.ones(nz)
         return z, np.r_[0.0, u]
@@ -2418,23 +2503,27 @@ def _(
     np,
     ogata_banks,
     setup_worker,
+    finite_float64,
+    time_factors,
     solve_banded,
     time,
     torch,
     train,
 ):
     def fd_transport(pe: float, taus: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        """Crank-Nicolson with central differences, cell Peclet 0.25, for the river.
+        """Crank-Nicolson with central differences, cell Peclet at most 0.25, for the river.
 
         Args:
             pe: Peclet number.
-            taus: Output times, multiples of 0.01.
+            taus: Strictly increasing positive output times on the integration grid.
 
         Returns:
             Nodes X (nx + 1,), concentrations at ``taus`` (len(taus), nx + 1), seconds.
         """
         t0 = time.perf_counter()
-        nx = max(400, 4 * int(pe))
+        if not np.isfinite(pe) or pe <= 0:
+            raise ValueError("Peclet number must be finite and positive")
+        nx = max(400, int(np.ceil(4 * pe)))
         dx = 1 / nx
         per = max(10, int(np.ceil(0.01 / dx)))  # steps per 0.01 of tau: Courant at most 1
         dt = 0.01 / per
@@ -2449,7 +2538,13 @@ def _(
         ab[2, :-1] = -0.5 * dt * lo
         c = np.zeros(nx + 1)
         out, k = [], 0
-        targets = np.rint(np.asarray(taus) / dt).astype(int)
+        times = time_factors(taus)
+        if times.ndim != 1 or times[0] <= 0 or np.any(np.diff(times) <= 0):
+            raise ValueError("output times must be positive and strictly increasing")
+        steps = np.rint(times / dt)
+        if np.any(np.diff(steps) <= 0) or not np.allclose(steps * dt, times, atol=0, rtol=1e-12):
+            raise ValueError("output times must lie on the integration grid")
+        targets = steps.astype(np.intp, casting="same_value")
         for step in range(1, targets.max() + 1):
             tau = step * dt
             right_new = float(ogata_banks(1.0, tau, pe))
@@ -2470,7 +2565,11 @@ def _(
         return np.linspace(0, 1, 1001), np.round(np.arange(5, 76) / 100, 2)
 
     def first_crossing(ts: np.ndarray, c: np.ndarray, th: float) -> float | None:
-        """The first time ``c`` reaches ``th``, or None."""
+        """Return the first sampled threshold hit, or None if no sample reaches it."""
+        ts = finite_float64(ts, "sample times")
+        c = finite_float64(c, "concentrations")
+        if ts.ndim != 1 or ts.shape != c.shape or np.any(np.diff(ts) <= 0) or not np.isfinite(th):
+            raise ValueError("expected one concentration per ordered time and a finite threshold")
         hit = np.nonzero(c >= th)[0]
         return float(ts[hit[0]]) if len(hit) else None
 
@@ -2496,6 +2595,10 @@ def _(
         setup_worker()
         t0 = time.perf_counter()
         torch.manual_seed(seed)
+        if mode not in ("plain", "refine", "random"):
+            raise ValueError(f"unknown sampling mode {mode!r}")
+        if not np.isfinite(pe) or pe <= 0 or not float(pe).is_integer():
+            raise ValueError("the seeded experiment requires a positive integer Peclet number")
         rng = np.random.default_rng([seed, int(pe)])
         net = Net(hard_top=False)
         pts = {
@@ -2529,7 +2632,6 @@ def _(
             pts["x"] = torch.cat([pts["x"].detach(), xc.detach()[pick]]).requires_grad_(True)
             pts["s"] = torch.cat([pts["s"].detach(), sc.detach()[pick]]).requires_grad_(True)
 
-        assert mode in ("plain", "refine", "random"), mode
         loss = train(list(net.parameters()), loss_fn, None if mode == "plain" else add_points)
         secs = time.perf_counter() - t0
         xs, taus = transport_grid()
@@ -2593,14 +2695,16 @@ def _(
 
 
 @app.cell
-def _(SHOW_TAU, brentq, mo, np, ogata_banks):
+def _(SHOW_TAU, bracketed_root, mo, np, ogata_banks):
     # "The front's width shrinks like 1/sqrt(Pe)": the exact profile's 10%-90% width at
     # tau = 0.1, and how it grows with time (sharpest at the earliest time scored, 0.05)
     def front_width(pe: float, tau: float) -> float:
         """Distance between c = 0.9 and c = 0.1 on the exact profile at ``tau``."""
 
         def at(level: float) -> float:
-            return brentq(lambda x: float(ogata_banks(x, tau, pe)) - level, 0.0, 1.0, xtol=1e-14)
+            return bracketed_root(
+                lambda x: float(ogata_banks(x, tau, pe)) - level, 0.0, 1.0, xtol=1e-14
+            )
 
         return at(0.1) - at(0.9)
 
